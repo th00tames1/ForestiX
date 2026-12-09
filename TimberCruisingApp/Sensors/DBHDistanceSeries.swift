@@ -9,6 +9,7 @@ public struct DBHDistanceSeries: Codable, Equatable, Sendable {
     /// Untyped historical reference. Never infer an instrument for an old record.
     public let referenceCM: Double?
     public let tapeCM, caliperCM: Double?
+    public let clinometerHeightM, laserHeightM: Double?
     // Optional for developer sessions started by an older build (DBH only).
     public let includeHeight: Bool?
     public static let heightPreference = "tc.distanceValidation.includeHeight"
@@ -16,10 +17,13 @@ public struct DBHDistanceSeries: Codable, Equatable, Sendable {
     public static let activePreference = "tc.distanceValidation.active.v1"
     public static func fromMeasure(developer:Bool, enabled:Bool) -> Bool { developer && enabled }
     /// Resuming must never rebind previously captured stations to the chooser's next tree.
-    public static func startOrResume(saved:Data,tree:String,tape:String = "",caliper:String = "",full:Bool,includeHeight:Bool) throws -> Self {
+    public static func startOrResume(saved:Data,tree:String,tape:String = "",caliper:String = "",full:Bool,includeHeight:Bool,
+                                     clinometer: String = "", laser: String = "", heightInFeet: Bool = false) throws -> Self {
         if !saved.isEmpty { return try JSONDecoder().decode(Self.self,from:saved) }
         return try Self(treeID:tree,includeHeight:full || includeHeight,
-                        tapeCM:DistanceValidationLog.parse(tape),caliperCM:DistanceValidationLog.parse(caliper))
+                        tapeCM:DistanceValidationLog.parse(tape),caliperCM:DistanceValidationLog.parse(caliper),
+                        clinometerHeightM:DistanceValidationLog.parseHeight(clinometer,inFeet:heightInFeet),
+                        laserHeightM:DistanceValidationLog.parseHeight(laser,inFeet:heightInFeet))
     }
     // Nearest whole tape inch, except the last one stays inside 5 m.
     public static func tapeInches(_ station: Int) -> Int {
@@ -35,13 +39,18 @@ public struct DBHDistanceSeries: Codable, Equatable, Sendable {
             .appendingPathComponent(directoryName, isDirectory: true)
     }
     public init(treeID: String, referenceCM: Double? = nil, includeHeight: Bool = false,
-                tapeCM:Double? = nil, caliperCM:Double? = nil) throws {
+                tapeCM:Double? = nil, caliperCM:Double? = nil,
+                clinometerHeightM:Double? = nil, laserHeightM:Double? = nil) throws {
         let tree = treeID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tree.isEmpty else { throw FieldStudyError.invalid("Enter a tree ID.") }
         guard [referenceCM,tapeCM,caliperCM].compactMap({$0}).allSatisfy({$0.isFinite && $0>0}) else {
             throw FieldStudyError.invalid("Enter a positive reference diameter or leave it blank.")
         }
         self.tapeCM=tapeCM; self.caliperCM=caliperCM
+        guard [clinometerHeightM,laserHeightM].compactMap({$0}).allSatisfy({$0.isFinite && $0>0}) else {
+            throw FieldStudyError.invalid("Enter a positive reference height or leave it blank.")
+        }
+        self.clinometerHeightM=clinometerHeightM; self.laserHeightM=laserHeightM
         self.id = UUID(); self.treeID = tree; self.referenceCM = referenceCM; self.includeHeight = includeHeight
     }
     func folder(_ root: URL) -> URL { root.appendingPathComponent(id.uuidString.lowercased()) }
@@ -102,6 +111,7 @@ public struct DBHDistanceSeries: Codable, Equatable, Sendable {
             "recorded_at":ISO8601DateFormatter().string(from: Date()),
             "measurement_id":measurementID, "tree_id":treeID, "reference_dbh_cm":referenceCM as Any? ?? null,
             "dtape_dbh_cm_at_start":tapeCM as Any? ?? null, "caliper_dbh_cm_at_start":caliperCM as Any? ?? null,
+            "clinometer_height_m_at_start":clinometerHeightM as Any? ?? null, "laser_height_m_at_start":laserHeightM as Any? ?? null,
             "target_distance_m":station, "sensor_center_distance_m":Self.centreDistance(frame,size:size) as Any? ?? null,
             "tape_mark_inches":Self.tapeInches(station),"tape_mark_m":Double(Self.tapeInches(station))*0.0254,
             "auto_dbh_cm":cm as Any? ?? null, "viewport_size":[size.width,size.height],

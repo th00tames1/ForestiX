@@ -54,7 +54,7 @@ fun DbhDistanceValidationScreen(nav:NavController) {
         Column(Modifier.fillMaxSize().systemBarsPadding().padding(20.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
             Text("${active.treeID} · 5 of 5 stations saved")
             if(active.includeHeight)Text("Height saved")
-            Text("Review or add reference diameters in the Field Log.")
+            Text("Review or add reference measurements in the Field Log.")
             Text("Export: Raw captures → Complete field-study ZIP.")
             Button(onClick=endTree){Text("Done")}
             if(notice.isNotEmpty())Text(notice)

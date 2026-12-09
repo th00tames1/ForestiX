@@ -59,31 +59,48 @@ class DbhDistanceSeriesTest {
         val first=DistanceValidationLog.list(root).single{it.id==s.id.toString()}
         assertNull(first.tape);assertNull(first.caliper);assertEquals(1,first.stations.size)
         val mf=File(root,"${s.id}/1m/station.json");val bytes=mf.readBytes()
-        DistanceValidationLog.update(first,"12,3","11.9",root)
+        assertNull(first.clinometerHeightM);assertNull(first.laserHeightM)
+        DistanceValidationLog.update(first,"12,3","11.9",root,clinometer="30,25",laser="31.5")
         assertTrue(runCatching{DistanceValidationLog.update(first,"222","",root)}.isFailure)
         for(n in 2..5)s.save(root,n,f,p,w,h,null,true,emptyList())
         val trees=DistanceValidationLog.list(root);assertEquals(2,trees.size)
         val saved=trees.single{it.id==first.id};val legacy=trees.single{it.id!=first.id}
         assertEquals(5,saved.stations.size);assertEquals(12.3,saved.tape!!,0.0);assertEquals(11.9,saved.caliper!!,0.0)
+        assertEquals(30.25,saved.clinometerHeightM!!,0.0);assertEquals(31.5,saved.laserHeightM!!,0.0)
         assertEquals(45.3,legacy.legacy!!,0.0);assertNull(legacy.tape);assertNull(legacy.caliper)
+        assertNull(legacy.clinometerHeightM);assertNull(legacy.laserHeightM)
         val out=FieldStudyExport.build(FieldStudyArchive(File(tmp.root,"study")),File(tmp.root,"raw"),emptyList(),
             outputDirectory=File(tmp.root,"out"),applicationDirectories=listOf(DbhDistanceSeries.DIRECTORY to root))
         ZipFile(out.file).use{z->val csv=z.getInputStream(z.getEntry("dbh_distance_validation.csv")).bufferedReader().use{it.readText()}
             assertEquals(5,csv.lines().count{it.contains("\"12.3\",\"11.9\"")});assertEquals(4,csv.lines().count{it.contains("\"not_captured\"")})
-            assertTrue(csv.contains("\"Tree,17\""))}
+            assertTrue(csv.contains("\"Tree,17\""))
+            assertTrue(csv.contains("clinometer_height_m,laser_height_m"))
+            assertEquals(5,csv.lines().count{it.contains("\"30.25\",\"31.5\"")})}
         assertArrayEquals(bytes,mf.readBytes())
         DistanceValidationLog.update(saved,"","11.8",root);assertNull(DistanceValidationLog.list(root).single{it.id==first.id}.tape)
     }
     @Test fun captureTimeReferencesCanBeClearedWithoutRestoringOldValues(){
         val root=File(tmp.root,"validation");val f=frame(start);val p=photo(f)
-        val s=DbhDistanceSeries.startOrResume(null,"Tree1","25.5",false,false,"24.3")
+        val s=DbhDistanceSeries.startOrResume(null,"Tree1","25.5",false,false,"24.3",
+            clinometer="100",laser="125",heightInFeet=true)
+        assertEquals(s,DbhDistanceSeries.startOrResume(s.encodeSession(),"Other","",true,true))
         s.save(root,1,f,p,w,h,null,true,emptyList())
         val original=DistanceValidationLog.list(root).single()
         assertEquals(25.5,original.tape!!,0.0);assertEquals(24.3,original.caliper!!,0.0)
+        assertEquals(30.48,original.clinometerHeightM!!,0.00001)
+        assertEquals(38.1,original.laserHeightM!!,0.00001)
+        assertEquals(100.0,DistanceValidationLog.heightInput(original.clinometerHeightM,true).toDouble(),0.00001)
         assertTrue(runCatching{DistanceValidationLog.update(original,"NaN","",root)}.isFailure)
-        DistanceValidationLog.update(original,"","",root)
+        assertTrue(runCatching{DistanceValidationLog.update(original,"","",root,laser="0")}.isFailure)
+        // A diameter-only edit from an older build has no height override.
+        File(root,"${s.id}/references.json").writeText(
+            """{"session_id":"${s.id}","tree_id":"Tree1","revision":"${UUID.randomUUID()}"}""")
+        val old=DistanceValidationLog.list(root).single()
+        assertEquals(original.clinometerHeightM,old.clinometerHeightM)
+        DistanceValidationLog.update(old,"","",root,clinometer="")
         s.save(root,2,f,p,w,h,null,true,emptyList())
         val edited=DistanceValidationLog.list(root).single()
+        assertNull(edited.clinometerHeightM);assertEquals(original.laserHeightM,edited.laserHeightM)
         assertNull(edited.tape);assertNull(edited.caliper);assertNotNull(edited.revision);assertNull(edited.issue);assertEquals(2,edited.stations.size)
     }
     @Test fun allFiveMissesAreNullResumeOnceAndExportRealInputs(){

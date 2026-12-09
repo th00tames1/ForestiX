@@ -287,7 +287,7 @@ cancelled, superseded, Undo, corrupt and partial records. No repair is run.
 audit.json reports integrity issues; a ZIP is NOT proof of analysis readiness.
 measurement_index.csv: displayed/captured result, NOT a replacement replay.
 reference_index.csv includes every original GT/comparison revision and unit.
-dbh_distance_validation.csv joins 1–5 m stations to the latest D-tape and caliper diameters (cm) by session UUID. Blank numeric fields are missing, not zero; not_captured differs from a saved station with no Auto DBH. Earlier untyped references remain in legacy_reference_dbh_cm.
+dbh_distance_validation.csv joins 1–5 m stations to the latest D-tape and caliper diameters (cm) and clinometer and laser heights (m) by session UUID. height_m is the app measurement, not a reference. Blank numeric fields are missing, not zero; not_captured differs from a saved station with no Auto DBH. Earlier untyped references remain in legacy_reference_dbh_cm.
 field-study/ includes full protocol, scope, UI-flow and Undo snapshots.
 application/ contains application-store snapshots; formats are named by platform.
 Journal metadata is an atomic read-only snapshot. Application-store snapshots

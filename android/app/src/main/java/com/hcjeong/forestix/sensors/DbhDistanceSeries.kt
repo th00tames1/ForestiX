@@ -10,9 +10,9 @@ import java.util.UUID
 /** Each station is published by one same-volume directory rename. Only the
  * committed tree is exported; private staging is never counted as progress. */
 data class DbhDistanceSeries(val id:UUID,val treeID:String,val referenceCM:Double?=null,val includeHeight:Boolean=false,
-    val tapeCM:Double?=null,val caliperCM:Double?=null) {
+    val tapeCM:Double?=null,val caliperCM:Double?=null,val clinometerHeightM:Double?=null,val laserHeightM:Double?=null) {
     init { require(treeID.isNotBlank()){"Enter a tree ID."}
-        require(listOfNotNull(referenceCM,tapeCM,caliperCM).all{it.isFinite() && it>0}) }
+        require(listOfNotNull(referenceCM,tapeCM,caliperCM,clinometerHeightM,laserHeightM).all{it.isFinite() && it>0}) }
     companion object {
         const val DIRECTORY=DistanceStationIntegrity.DIRECTORY
         private val commitLock=Any()
@@ -24,12 +24,16 @@ data class DbhDistanceSeries(val id:UUID,val treeID:String,val referenceCM:Doubl
             return DbhDistanceSeries(UUID.fromString(o.getValue("id").jsonPrimitive.content),
                 o.getValue("tree").jsonPrimitive.content,o["cm"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double,
                 o["height"]?.jsonPrimitive?.boolean ?: false,o["dtape"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double,
-                o["caliper"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double)
+                o["caliper"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double,
+                o["clinometerHeightM"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double,
+                o["laserHeightM"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double)
         }
-        fun startOrResume(saved:String?,tree:String,tape:String,full:Boolean,includeHeight:Boolean,caliper:String=""):DbhDistanceSeries {
+        fun startOrResume(saved:String?,tree:String,tape:String,full:Boolean,includeHeight:Boolean,caliper:String="",
+            clinometer:String="",laser:String="",heightInFeet:Boolean=false):DbhDistanceSeries {
             if(saved!=null)return decodeSession(saved)
             return DbhDistanceSeries(UUID.randomUUID(),tree.trim(),null,full || includeHeight,
-                DistanceValidationLog.parse(tape),DistanceValidationLog.parse(caliper))
+                DistanceValidationLog.parse(tape),DistanceValidationLog.parse(caliper),
+                DistanceValidationLog.parseHeight(clinometer,heightInFeet),DistanceValidationLog.parseHeight(laser,heightInFeet))
         }
         fun tapeInches(station:Int)=listOf(39,79,118,157,196)[station-1]
         fun mark(station:Int):String { val i=tapeInches(station); return "$station m · ${i/12} ft ${i%12} in" }
@@ -45,7 +49,8 @@ data class DbhDistanceSeries(val id:UUID,val treeID:String,val referenceCM:Doubl
         }
     }
     fun encodeSession()=buildJsonObject{put("id",id.toString());put("tree",treeID);put("cm",JsonPrimitive(referenceCM))
-        put("dtape",JsonPrimitive(tapeCM));put("caliper",JsonPrimitive(caliperCM));put("height",includeHeight)}.toString()
+        put("dtape",JsonPrimitive(tapeCM));put("caliper",JsonPrimitive(caliperCM));put("height",includeHeight)
+        put("clinometerHeightM",JsonPrimitive(clinometerHeightM));put("laserHeightM",JsonPrimitive(laserHeightM))}.toString()
     fun next(root:File,startingAt:Int=1):Int?=(startingAt..5).firstOrNull{
         DistanceStationIntegrity.problem(File(root,"$id/${it}m"),id.toString(),it,treeID)!=null
     }
@@ -102,6 +107,7 @@ data class DbhDistanceSeries(val id:UUID,val treeID:String,val referenceCM:Doubl
                 put("recorded_at",java.time.Instant.now().toString())
                 put("measurement_id",measurementID);put("tree_id",treeID);put("reference_dbh_cm",JsonPrimitive(referenceCM))
                 put("dtape_dbh_cm_at_start",JsonPrimitive(tapeCM));put("caliper_dbh_cm_at_start",JsonPrimitive(caliperCM))
+                put("clinometer_height_m_at_start",JsonPrimitive(clinometerHeightM));put("laser_height_m_at_start",JsonPrimitive(laserHeightM))
                 put("target_distance_m",station);put("sensor_center_distance_m",JsonPrimitive(centreDistance(frame,w,h)))
                 put("tape_mark_inches",tapeInches(station));put("tape_mark_m",tapeInches(station)*0.0254)
                 put("auto_dbh_cm",JsonPrimitive(cm));put("viewport_size",JsonArray(listOf(JsonPrimitive(w),JsonPrimitive(h))))

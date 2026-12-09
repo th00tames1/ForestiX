@@ -179,6 +179,8 @@ public struct MapHomeScreen: View {
     @AppStorage(DBHDistanceSeries.heightPreference) private var includeDistanceHeight = false
     @State private var distanceReference = ""
     @State private var distanceCaliper = ""
+    @State private var distanceClinometer = ""
+    @State private var distanceLaser = ""
     @State private var distanceInputError: String?
     @State private var presentingDistanceSeries = false
     private var useDistanceSeries: Bool { DBHDistanceSeries.fromMeasure(developer:settings.developerMode,enabled:distanceMode) }
@@ -1917,7 +1919,15 @@ public struct MapHomeScreen: View {
                         #if os(iOS)
                         .keyboardType(.decimalPad)
                         #endif
-                    Text("Reference diameters are optional.").font(.caption).foregroundStyle(.secondary)
+                    let heightUnit = settings.unitSystem == .imperial ? "ft" : "m"
+                    HStack {
+                        TextField("Clinometer (\(heightUnit))", text: $distanceClinometer)
+                        TextField("Laser (\(heightUnit))", text: $distanceLaser)
+                    }.textFieldStyle(.roundedBorder)
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
+                    Text("Reference measurements are optional.").font(.caption).foregroundStyle(.secondary)
                 }
                 if let distanceInputError { Text(distanceInputError).font(.caption).foregroundStyle(.secondary) }
             }
@@ -1980,6 +1990,7 @@ public struct MapHomeScreen: View {
             // which shows the inheritance rather than hiding it.
             chooserTreeName = suggestedTreeName
             distanceReference = ""; distanceCaliper = ""; distanceInputError = nil
+            distanceClinometer = ""; distanceLaser = ""
             let species = suggestedSpecies
             chooserSpeciesCode = species.code
             chooserSpeciesConfirmed = species.confirmed
@@ -1994,10 +2005,11 @@ public struct MapHomeScreen: View {
         guard useDistanceSeries else { return }
         do {
             let series = try DBHDistanceSeries.startOrResume(saved: distanceSession,tree:chooserTreeName,
-                tape:distanceReference,caliper:distanceCaliper,full:full,includeHeight:includeDistanceHeight)
+                tape:distanceReference,caliper:distanceCaliper,full:full,includeHeight:includeDistanceHeight,
+                clinometer:distanceClinometer,laser:distanceLaser,heightInFeet:settings.unitSystem == .imperial)
             if distanceSession.isEmpty { distanceSession = try JSONEncoder().encode(series) }
             pendingChoice = .distanceSeries; presentingChooser = false
-        } catch { distanceInputError = distanceSession.isEmpty ? "Enter a tree ID. Leave unknown diameters blank or enter positive cm." : "Saved session cannot be read." }
+        } catch { distanceInputError = distanceSession.isEmpty ? error.localizedDescription : "Saved session cannot be read." }
     }
 
     private func chooserRow(_ title: String,

@@ -3,6 +3,7 @@ import Models
 import Sensors
 
 struct DistanceValidationLogSection: View {
+    @EnvironmentObject private var settings: AppSettings
     let records:[DistanceValidationLog.Tree]
     let didSave:()->Void
     @State private var selected:DistanceValidationLog.Tree?
@@ -16,22 +17,31 @@ struct DistanceValidationLogSection: View {
                         Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary) }
                 }
             }
-        }.sheet(item:$selected){t in NavigationStack{DistanceValidationDetail(tree:t,didSave:didSave)}}
+        }.sheet(item:$selected){t in
+            NavigationStack {
+                DistanceValidationDetail(tree:t,heightInFeet:settings.unitSystem == .imperial,didSave:didSave)
+            }
+        }
     }
 }
 
 private struct DistanceValidationDetail:View {
     let tree:DistanceValidationLog.Tree
+    let heightInFeet: Bool
     let didSave:()->Void
     @Environment(\.dismiss) private var dismiss
     @State private var tape:String
     @State private var caliper:String
+    @State private var clinometer: String
+    @State private var laser: String
     @State private var saving=false
     @State private var error:String?
-    init(tree:DistanceValidationLog.Tree,didSave:@escaping ()->Void){
-        self.tree=tree;self.didSave=didSave
+    init(tree:DistanceValidationLog.Tree,heightInFeet:Bool,didSave:@escaping ()->Void){
+        self.tree=tree;self.heightInFeet=heightInFeet;self.didSave=didSave
         _tape=State(initialValue:tree.tape.map{String($0)} ?? "")
         _caliper=State(initialValue:tree.caliper.map{String($0)} ?? "")
+        _clinometer=State(initialValue:DistanceValidationLog.heightInput(tree.clinometerHeightM,inFeet:heightInFeet))
+        _laser=State(initialValue:DistanceValidationLog.heightInput(tree.laserHeightM,inFeet:heightInFeet))
     }
     var body:some View {
         Form {
@@ -48,12 +58,20 @@ private struct DistanceValidationDetail:View {
                 referenceField("Caliper (cm)",$caliper)
                 if let legacy=tree.legacy {LabeledContent("Earlier reference (method unknown)",value:"\(legacy) cm")}
             }
+            Section("Reference heights · optional") {
+                let unit = heightInFeet ? "ft" : "m"
+                referenceField("Clinometer (\(unit))", $clinometer)
+                referenceField("Laser (\(unit))", $laser)
+            }
             if let warning=tree.issue ?? error { Text(warning).foregroundStyle(.red) }
             Button(saving ? "Saving…" : "Save references") {
-                let a=tape,b=caliper;saving=true;error=nil
+                let a=tape,b=caliper,c=clinometer,d=laser,feet=heightInFeet;saving=true;error=nil
                 Task {
                     do {
-                        try await Task.detached(priority:.utility){try DistanceValidationLog.update(tree,tape:a,caliper:b,root:DBHDistanceSeries.root)}.value
+                        try await Task.detached(priority:.utility){
+                            try DistanceValidationLog.update(tree,tape:a,caliper:b,root:DBHDistanceSeries.root,
+                                                             clinometer:c,laser:d,heightInFeet:feet)
+                        }.value
                         didSave();dismiss()
                     } catch {self.error=error.localizedDescription}
                     saving=false

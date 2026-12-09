@@ -44,7 +44,7 @@ struct DBHDistanceValidationScreen: View {
                     Form {
                         Text("\(series.treeID) · 5 of 5 stations saved")
                         if series.includeHeight == true { Text("Height saved") }
-                        Text("Review or add reference diameters in Field Log → Quick Measure.")
+                        Text("Review or add reference measurements in Field Log → Quick Measure.")
                         Text("Export: Raw captures → Complete field-study ZIP.")
                         Button("Done") { finish() }
                     }

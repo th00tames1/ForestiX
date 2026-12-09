@@ -1868,8 +1868,13 @@ private fun MeasureChooserSheet(
     val validating=DbhDistanceSeries.fromMeasure(developer,distanceMode)
     val saved=if(validating)prefs.getString("active",null) else null
     val active=remember(saved){saved?.let{runCatching{DbhDistanceSeries.decodeSession(it)}.getOrNull()}}
+    val settings by LocalAppEnvironment.current.settings.state.collectAsStateWithLifecycle()
+    val heightInFeet = settings.unitSystem == UnitSystem.IMPERIAL
+    val heightUnit = if (heightInFeet) "ft" else "m"
     var reference by rememberSaveable { mutableStateOf("") };var entryError by remember { mutableStateOf<String?>(null) }
     var caliper by rememberSaveable { mutableStateOf("") }
+    var clinometer by rememberSaveable(heightInFeet) { mutableStateOf("") }
+    var laser by rememberSaveable(heightInFeet) { mutableStateOf("") }
     // Named BEFORE the scan, not after: the cruiser is standing at the tree
     // when they open this sheet, and typing its tag then is one action rather
     // than a second trip through the details sheet once the number is already
@@ -1948,7 +1953,13 @@ private fun MeasureChooserSheet(
                         OutlinedTextField(caliper,{caliper=it;entryError=null},Modifier.weight(1f),singleLine=true,label={Text("Caliper (cm)")},
                             keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
                     }
-                    Text("Reference diameters are optional.",style=MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                        OutlinedTextField(clinometer,{clinometer=it;entryError=null},Modifier.weight(1f),singleLine=true,
+                            label={Text("Clinometer ($heightUnit)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
+                        OutlinedTextField(laser,{laser=it;entryError=null},Modifier.weight(1f),singleLine=true,
+                            label={Text("Laser ($heightUnit)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
+                    }
+                    Text("Reference measurements are optional.",style=MaterialTheme.typography.bodySmall)
                 }
                 entryError?.let{Text(it,color=colors.textPrimary)}
             }
@@ -1956,7 +1967,8 @@ private fun MeasureChooserSheet(
                 if(!validating){onChoose(if(full)"${Routes.DBH}?chain=true" else Routes.DBH,true,treeName,speciesCode);return}
                 try{
                     val previous=prefs.getString("active",null)
-                    val s=DbhDistanceSeries.startOrResume(previous,treeName,reference,full,prefs.getBoolean(DbhDistanceSeries.HEIGHT_PREF,false),caliper)
+                    val s=DbhDistanceSeries.startOrResume(previous,treeName,reference,full,
+                        prefs.getBoolean(DbhDistanceSeries.HEIGHT_PREF,false),caliper,clinometer,laser,heightInFeet)
                     if(previous==null)check(prefs.edit().putString("active",s.encodeSession()).commit()){"Session could not be saved."}
                     onChoose(Routes.DBH_DISTANCE_VALIDATION,false,null,null)
                 }catch(e:Exception){entryError=e.message}

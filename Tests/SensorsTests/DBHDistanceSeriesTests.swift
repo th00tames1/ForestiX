@@ -47,19 +47,25 @@ final class DBHDistanceSeriesTests: XCTestCase {
         let first=try XCTUnwrap(DistanceValidationLog.list(root).first{$0.id==s.id.uuidString.lowercased()})
         XCTAssertNil(first.tape);XCTAssertNil(first.caliper);XCTAssertEqual(first.stations.count,1)
         let mf=s.folder(root).appendingPathComponent("1m/station.json"), bytes=try Data(contentsOf:mf)
-        try DistanceValidationLog.update(first,tape:"12,3",caliper:"11.9",root:root)
+        XCTAssertNil(first.clinometerHeightM);XCTAssertNil(first.laserHeightM)
+        try DistanceValidationLog.update(first,tape:"12,3",caliper:"11.9",root:root,
+                                         clinometer:"30,25",laser:"31.5")
         XCTAssertThrowsError(try DistanceValidationLog.update(first,tape:"222",caliper:"",root:root))
         for n in 2...5 {_=try s.save(station:n,frame:f,photo:p,size:size,observation:nil,inferenceRan:true,root:root)}
         let trees=try DistanceValidationLog.list(root);XCTAssertEqual(trees.count,2)
         let saved=try XCTUnwrap(trees.first{$0.id==first.id}), legacy=try XCTUnwrap(trees.first{$0.id != first.id})
         XCTAssertEqual(saved.stations.count,5);XCTAssertEqual(saved.tape,12.3);XCTAssertEqual(saved.caliper,11.9)
+        XCTAssertEqual(saved.clinometerHeightM,30.25);XCTAssertEqual(saved.laserHeightM,31.5)
         XCTAssertEqual(legacy.legacy,45.3);XCTAssertNil(legacy.tape);XCTAssertNil(legacy.caliper)
+        XCTAssertNil(legacy.clinometerHeightM);XCTAssertNil(legacy.laserHeightM)
         let out=try FieldStudyExport.build(archive:FieldStudyArchive(root:base.appendingPathComponent("study")),
             rawRoot:base.appendingPathComponent("raw"),results:[],outputDirectory:base.appendingPathComponent("out"),
             applicationDirectories:[(DBHDistanceSeries.directoryName,root)])
         let zip=try Data(contentsOf:out.url), entry=try XCTUnwrap(ZipReader.entries(in:zip).first{$0.name=="dbh_distance_validation.csv"})
         let csv=String(decoding:try ZipReader.extract(entry,from:zip),as:UTF8.self)
         XCTAssertEqual(csv.components(separatedBy:"\"12.3\",\"11.9\"").count-1,5)
+        XCTAssertTrue(csv.contains("clinometer_height_m,laser_height_m"))
+        XCTAssertEqual(csv.components(separatedBy:"\"30.25\",\"31.5\"").count-1,5)
         XCTAssertEqual(csv.components(separatedBy:"\"not_captured\"").count-1,4)
         XCTAssertTrue(csv.contains("\"Tree,17\""));XCTAssertEqual(try Data(contentsOf:mf),bytes)
         try DistanceValidationLog.update(saved,tape:"",caliper:"11.8",root:root)
@@ -67,15 +73,30 @@ final class DBHDistanceSeriesTests: XCTestCase {
     }
     func testCaptureTimeReferencesCanBeClearedWithoutRestoringOldValues() throws {
         let root=try base().appendingPathComponent("validation"),(f,p)=inputs()
-        let s=try DBHDistanceSeries.startOrResume(saved:Data(),tree:"Tree1",tape:"25.5",caliper:"24.3",full:false,includeHeight:false)
+        let s=try DBHDistanceSeries.startOrResume(saved:Data(),tree:"Tree1",tape:"25.5",caliper:"24.3",full:false,includeHeight:false,
+                                                  clinometer:"100",laser:"125",heightInFeet:true)
+        let resumed = try DBHDistanceSeries.startOrResume(saved:JSONEncoder().encode(s),tree:"Other",full:true,includeHeight:true)
+        XCTAssertEqual(resumed,s)
         _=try s.save(station:1,frame:f,photo:p,size:size,observation:nil,inferenceRan:true,root:root)
         let original=try XCTUnwrap(DistanceValidationLog.list(root).first)
         XCTAssertEqual(original.tape,25.5);XCTAssertEqual(original.caliper,24.3)
+        XCTAssertEqual(try XCTUnwrap(original.clinometerHeightM),30.48,accuracy:0.00001)
+        XCTAssertEqual(try XCTUnwrap(original.laserHeightM),38.1,accuracy:0.00001)
+        XCTAssertEqual(Double(DistanceValidationLog.heightInput(original.clinometerHeightM,inFeet:true)),100)
         XCTAssertThrowsError(try DistanceValidationLog.update(original,tape:"NaN",caliper:"",root:root))
-        try DistanceValidationLog.update(original,tape:"",caliper:"",root:root)
+        XCTAssertThrowsError(try DistanceValidationLog.update(original,tape:"",caliper:"",root:root,laser:"0"))
+        // A diameter-only edit from an older build has no height override.
+        let oldEdit = """
+            {"session_id":"\(original.id)","tree_id":"Tree1","revision":"\(UUID().uuidString)"}
+            """
+        try Data(oldEdit.utf8).write(to:s.folder(root).appendingPathComponent("references.json"))
+        let old = try XCTUnwrap(DistanceValidationLog.list(root).first)
+        XCTAssertEqual(old.clinometerHeightM,original.clinometerHeightM)
+        try DistanceValidationLog.update(old,tape:"",caliper:"",root:root,clinometer:"")
         _=try s.save(station:2,frame:f,photo:p,size:size,observation:nil,inferenceRan:true,root:root)
         let edited=try XCTUnwrap(DistanceValidationLog.list(root).first)
         XCTAssertNil(edited.tape);XCTAssertNil(edited.caliper);XCTAssertNotNil(edited.revision)
+        XCTAssertNil(edited.clinometerHeightM);XCTAssertEqual(edited.laserHeightM,original.laserHeightM)
         XCTAssertNil(edited.issue);XCTAssertEqual(edited.stations.count,2)
     }
     func testFiveMissesResumeAndExportWithOriginalBytes() throws {

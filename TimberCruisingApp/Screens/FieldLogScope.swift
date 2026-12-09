@@ -38,14 +38,31 @@ import SwiftUI
 import Models
 
 public enum FieldLogScope: Equatable, Hashable {
-    /// Both worlds, every plot.
-    case everything
+    case allQuick, allCruise
     /// One cruise project — all of its plots.
     case cruiseProject(UUID)
     /// One cruise plot.
     case cruisePlot(UUID)
     /// One quick-measure plot.
     case quickPlot(UUID)
+
+    var isQuick: Bool {
+        switch self {
+        case .allQuick, .quickPlot: return true
+        case .allCruise, .cruiseProject, .cruisePlot: return false
+        }
+    }
+
+    var emptyMessage: String {
+        switch self {
+        case .allCruise: return "No cruise trees recorded yet."
+        case .cruiseProject: return "No trees recorded in this project yet."
+        case .allQuick: return "No quick measurements yet."
+        case .quickPlot, .cruisePlot: return FieldLogWords.emptyScope
+        }
+    }
+
+    var allInSource: Self { isQuick ? .allQuick : .allCruise }
 }
 
 // MARK: - Fixed vocabulary
@@ -56,18 +73,12 @@ public enum FieldLogScope: Equatable, Hashable {
 public enum FieldLogWords {
     /// Filter sheet title.
     public static let filterTitle = "Show"
-    public static let everything = "Everything"
+    static let quick = "Quick Measure"
+    static let cruise = "Cruise Projects"
     public static let cruiseProjectsHeader = "Cruise projects"
     public static let quickPlotsHeader = "Quick measurement plots"
     /// A project row that means "every plot in it".
     public static let allPlots = "All plots"
-    /// What the PROJECT half of a quick-measure row's heading says. Not a
-    /// placeholder — it is the fact: quick measurements are filed under no
-    /// project at all.
-    public static let noProject = "No project"
-    /// Explains the split, in the cruiser's terms, above the list.
-    public static let worldsCaption =
-        "Cruise trees belong to a project and a plot. Quick measurements belong to a plot only — they are not part of any project."
     /// Scope has no rows (as opposed to the whole log being empty).
     public static let emptyScope = "Nothing recorded in this plot yet."
     /// The hint on a cruise section's heading, which opens that plot.
@@ -179,7 +190,7 @@ public struct FieldLogSection: Identifiable, Equatable {
     /// changes the prefix. The header needs the id to open the plot's own
     /// detail sheet, so the section states it.
     public var cruisePlotID: UUID?
-    public let projectLabel: String
+    public let projectLabel: String?
     public let plotLabel: String
     /// Editable quick-measure rows. Empty on a cruise section.
     public let quickRows: [FieldLogRowModel]
@@ -196,7 +207,7 @@ public struct FieldLogSection: Identifiable, Equatable {
     public let measuredAt: Date
 
     public var heading: String {
-        projectLabel + FieldLogWords.headingSeparator + plotLabel
+        projectLabel.map { $0 + FieldLogWords.headingSeparator + plotLabel } ?? plotLabel
     }
 
     public var isEmpty: Bool { quickRows.isEmpty && cruiseRows.isEmpty }
@@ -281,7 +292,7 @@ public final class FieldLogCruiseFeed: ObservableObject {
     // MARK: Sections
 
     /// Cruise sections in scope, most recently STARTED plot first. A plot
-    /// with no trees is dropped from `.everything` and from a whole-project
+    /// with no trees is dropped from `.allCruise` and from a whole-project
     /// scope (there is nothing to read), but KEPT when the cruiser asked for
     /// that one plot —
     /// there the empty section is the answer to their question.
@@ -291,10 +302,10 @@ public final class FieldLogCruiseFeed: ObservableObject {
             for plot in plotsByProject[project.id] ?? [] {
                 let keep: Bool
                 switch scope {
-                case .everything:               keep = true
+                case .allCruise:                keep = true
                 case .cruiseProject(let id):    keep = id == project.id
                 case .cruisePlot(let id):       keep = id == plot.id
-                case .quickPlot:                keep = false
+                case .allQuick, .quickPlot:     keep = false
                 }
                 guard keep else { continue }
                 let rows = rowsByPlot[plot.id] ?? []

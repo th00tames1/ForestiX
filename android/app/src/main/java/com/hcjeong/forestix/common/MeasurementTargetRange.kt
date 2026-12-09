@@ -5,6 +5,8 @@ import kotlin.math.sqrt
 /** Live AR placement admission only. No estimator or historical replay changes. */
 object MeasurementTargetRange {
     const val MINIMUM_METERS = 0.5f
+    // Initial trunk placement only; never cap the base/top sighting distance.
+    const val HEIGHT_ANCHOR_MAX_METERS = 5.0f
     enum class Rejection { UNAVAILABLE, TOO_CLOSE, TOO_FAR }
     fun rejection(distanceMeters: Float?, maximumMeters: Float? = null): Rejection? {
         val d = distanceMeters ?: return Rejection.UNAVAILABLE

@@ -110,7 +110,7 @@ public final class HeightScanViewModel: ObservableObject {
     /// it the LiDAR mesh / estimated-plane depth is unreliable, so the
     /// capture "+" goes inert and the status line asks the cruiser to
     /// move closer. Same value on Android.
-    public static let anchorMaxRangeM: Float = 4.0
+    public static let anchorMaxRangeM = MeasurementTargetRange.heightAnchorMaximumMeters
 
     // MARK: - Walk-off integrity (field round 9 — the vanishing anchor)
 
@@ -1018,7 +1018,7 @@ public final class HeightScanViewModel: ObservableObject {
     /// pre-armed inert "+" states — whenever the raycast missed (no LiDAR
     /// mesh / plane in that direction yet, sky) or the hit is beyond
     /// `anchorMaxRangeM`, where depth is unreliable. The anchor-stage status
-    /// line continuously shows "Move closer — stand within 4 m of the trunk,
+    /// line continuously shows "Move closer — stand within 5 m of the trunk,
     /// then tap +." in exactly those conditions, so no banner fires for them.
     /// Refusing the anchor is much better than silently substituting the
     /// camera position, which would leave the trunk-to-cruiser offset baked

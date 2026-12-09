@@ -15,8 +15,13 @@ final class MeasurementTargetRangeTests: XCTestCase {
         XCTAssertEqual(MeasurementTargetRange.rejection(distanceMeters: 0),.tooClose)
     }
     func testExistingMaximumIsStillInclusive() {
-        XCTAssertNil(MeasurementTargetRange.rejection(distanceMeters: 4,maximumMeters: 4))
-        XCTAssertEqual(MeasurementTargetRange.rejection(distanceMeters: Float(4).nextUp,maximumMeters: 4),.tooFar)
+        let max = MeasurementTargetRange.heightAnchorMaximumMeters
+        XCTAssertEqual(max, 5)
+        XCTAssertEqual(MeasurementTargetRange.rejection(distanceMeters: Float(0.5).nextDown, maximumMeters: max), .tooClose)
+        for d: Float in [0.5, 4, 4.5, 5] {
+            XCTAssertNil(MeasurementTargetRange.rejection(distanceMeters: d, maximumMeters: max))
+        }
+        XCTAssertEqual(MeasurementTargetRange.rejection(distanceMeters: Float(5).nextUp, maximumMeters: max), .tooFar)
         XCTAssertNil(MeasurementTargetRange.rejection(distanceMeters: 6,maximumMeters: 6))
         XCTAssertEqual(MeasurementTargetRange.rejection(distanceMeters: 6.01,maximumMeters: 6),.tooFar)
     }
@@ -30,7 +35,7 @@ final class MeasurementTargetRangeTests: XCTestCase {
     func testFarHeightSightingsDoNotInheritTheShortAnchorMaximum() {
         XCTAssertNil(MeasurementTargetRange.rejection(distanceMeters: 30))
         XCTAssertNil(MeasurementTargetRange.rejection(distanceMeters: 60))
-        XCTAssertEqual(MeasurementTargetRange.rejection(distanceMeters: 30,maximumMeters: 4),.tooFar)
+        XCTAssertEqual(MeasurementTargetRange.rejection(distanceMeters: 30,maximumMeters: MeasurementTargetRange.heightAnchorMaximumMeters),.tooFar)
     }
     func testDisplayUnitsCannotChangeTheGate() {
         XCTAssertEqual(MeasurementTargetRange.tooCloseMessage(imperial: false),"Move back — keep at least 0.5 m from the target.")

@@ -5,6 +5,8 @@ import Foundation
 /// short-range anchor maximum for distant height base/top sightings.
 public enum MeasurementTargetRange {
     public static let minimumMeters: Float = 0.5
+    /// Initial trunk placement only; never cap the base/top sighting distance.
+    public static let heightAnchorMaximumMeters: Float = 5.0
     public enum Rejection: Equatable, Sendable { case unavailable, tooClose, tooFar }
 
     public static func rejection(distanceMeters: Float?, maximumMeters: Float? = nil) -> Rejection? {

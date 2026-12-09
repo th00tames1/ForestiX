@@ -192,7 +192,7 @@ public struct HeightScanScreen: View {
     /// the reading had been saved.
     @State private var heightSaveFailure: String?
     /// Live camera→crosshair raycast distance sampled while the anchor
-    /// stage is active — drives the ≤ 4 m anchor range gate's status
+    /// stage is active — drives the ≤ 5 m anchor range gate's status
     /// line. nil while the raycast misses (sky, no mesh/plane yet,
     /// tracking not ready), which also counts as "gate not satisfied".
     @State private var anchorAimDistanceM: Float?
@@ -1020,7 +1020,7 @@ public struct HeightScanScreen: View {
     }
 
     /// True while the anchor stage's crosshair rests on a raycast hit
-    /// within the ≤ 4 m range gate — the only condition under which the
+    /// within the ≤ 5 m range gate — the only condition under which the
     /// "+" will actually capture the anchor.
     private var anchorWithinGate: Bool {
         guard let d = anchorAimDistanceM else { return false }
@@ -1080,7 +1080,7 @@ public struct HeightScanScreen: View {
         case .idle, .anchorSet:
             return anchorWithinGate
                 ? "Aim at the trunk at eye level, then tap +."
-                // The gate stays the metric ≤ 4 m the view model applies — it
+                // The gate stays the metric ≤ 5 m the view model applies — it
                 // is a property of how far a plane can be reliably anchored,
                 // not a preference. The SENTENCE follows the cruiser's units,
                 // and reads the same constant the gate does.
@@ -1869,9 +1869,9 @@ public struct HeightScanScreen: View {
     /// crosshair at the trunk's base, and taps. The screen-centre
     /// raycast (LiDAR mesh first, plane fallback) returns the 3D
     /// world point of that trunk-base; the view model stores it as
-    /// the anchor. The view model's ≤ 4 m range gate makes the tap an
+    /// the anchor. The view model's ≤ 5 m range gate makes the tap an
     /// inert no-op while the raycast misses or hits beyond the gate —
-    /// the status line ("Move closer — anchor within 4 m of the
+    /// the status line ("Move closer — anchor within 5 m of the
     /// trunk.") explains how to reframe.
     private func anchorTap() {
         raycaster.preferLiDARMesh = settings.measurementSource == .lidar
@@ -1880,7 +1880,7 @@ public struct HeightScanScreen: View {
         configureRawCapture()
         let hitType = settings.measurementSource == .lidar ? "lidarMesh" : "estimatedPlane"
         // The ANCHOR-specific raycast, not the general one: it applies the
-        // ≤ 4 m gate and the plane facing test inside the selection, so a
+        // ≤ 5 m gate and the plane facing test inside the selection, so a
         // grazed ground plane can no longer consume the tap and leave the "+"
         // looking broken. See `ARCenterRaycaster.screenCenterAnchorHit`. The
         // view model's own range gate below is unchanged and still authoritative.

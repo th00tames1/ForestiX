@@ -20,6 +20,7 @@ import com.google.ar.core.Plane
 import com.google.ar.core.Point
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
+import com.hcjeong.forestix.common.HeightSampleFreshness
 import com.hcjeong.forestix.sensors.ArDepthFrame
 import com.hcjeong.forestix.sensors.DbhDepthInputPolicy
 import com.hcjeong.forestix.sensors.DbhDepthTrace
@@ -82,6 +83,7 @@ class ArController {
     @Volatile var captureRawDepth: Boolean = false
 
     fun onUpdate(session: Session, frame: Frame) {
+        val previousHeightFrame = if (this.session === session) heightFrame else null
         this.session = session
         this.frame = frame
         val received = System.nanoTime()
@@ -98,7 +100,10 @@ class ArController {
             FloatArray(16).also { pose.toMatrix(it, 0) },
             frame.timestamp, if (observer == null) null else ArSessionHub.heightAnchorWorld(requireTracking = true),
         )
-        heightFrame = heightSample to received
+        val firstReceived = previousHeightFrame?.takeIf {
+            it.first.timestampNanos == heightSample.timestampNanos
+        }?.second ?: received
+        heightFrame = heightSample to firstReceived
         observer?.invoke(heightSample.takeIf { it.trackingNormal })
         if (frame.camera.trackingState != TrackingState.TRACKING) trackedNormalSinceWatch = false
     }
@@ -296,12 +301,30 @@ class ArController {
     /// plane is ~88° off and can never anchor). Sparse Point hits never
     /// anchor. `lastCenterHitInfo` reports what was accepted, or the first
     /// rejection with its reason ("plane 31.2m rejected") for the dev HUD.
-    fun screenCenterAnchorHit(maxDistM: Float): Vec3? {
+    internal data class HeightAnchorHit(val point: Vec3, val camera: HeightCameraSnapshot, val kind: String) {
+        val horizontalRangeM: Float
+            get() = kotlin.math.hypot(camera.position.x - point.x, camera.position.z - point.z)
+
+        fun rangeRejection(maxDistM: Float): MeasurementTargetRange.Rejection? {
+            val eye = camera.position
+            val range = MeasurementTargetRange.distance(eye.x, eye.y, eye.z, point.x, point.y, point.z)
+            return MeasurementTargetRange.rejection(range, maxDistM)
+        }
+    }
+
+    internal fun screenCenterAnchorHit(maxDistM: Float): HeightAnchorHit? {
         lastPlacementRangeRejection = null
-        if (!ready()) { lastCenterHitInfo = null; return null }
-        val f = frame ?: return null
+        lastCenterHitInfo = null
+        if (viewWidthPx <= 1 || viewHeightPx <= 1) return null
+        val f = trackingFrame() ?: return null
+        // Pair the hit with the camera pose from the same frame.
+        val sighting = heightCameraSnapshot()?.takeIf { it.timestampNanos == f.timestamp } ?: return null
+        val cameraPosition = sighting.position
+        fun accepted(point: FloatArray, kind: String): HeightAnchorHit? {
+            if (point.any { !it.isFinite() }) return null
+            return HeightAnchorHit(Vec3(point[0], point[1], point[2]), sighting, kind)
+        }
         val hits = try { f.hitTest(viewWidthPx / 2f, viewHeightPx / 2f) } catch (_: Throwable) { return null }
-        val camT = f.camera.pose.translation
         var rejected: String? = null
         for (h in hits) {
             val trackable = h.trackable
@@ -320,8 +343,7 @@ class ArController {
                     if (d <= maxDistM) {
                         lastCenterHitInfo = String.format(Locale.US, "depth %.2fm", d)
                         lastPlacementRangeRejection = null
-                        val t = h.hitPose.translation
-                        return Vec3(t[0], t[1], t[2])
+                        return accepted(h.hitPose.translation, "depth")
                     }
                     if (rejected == null) rejected = String.format(Locale.US, "depth %.1fm rejected", d)
                 }
@@ -334,14 +356,16 @@ class ArController {
                     // within 30° of the REVERSE ray. dot(n, ray) ≤ −cos30°.
                     val t = h.hitPose.translation
                     val n = h.hitPose.yAxis
-                    val rx = t[0] - camT[0]; val ry = t[1] - camT[1]; val rz = t[2] - camT[2]
+                    val rx = t[0] - cameraPosition.x
+                    val ry = t[1] - cameraPosition.y
+                    val rz = t[2] - cameraPosition.z
                     val len = sqrt(rx * rx + ry * ry + rz * rz)
                     if (len < 1e-4f) continue
                     val dot = (n[0] * rx + n[1] * ry + n[2] * rz) / len
                     if (dot <= -0.866f) {
                         lastCenterHitInfo = String.format(Locale.US, "plane %.2fm", d)
                         lastPlacementRangeRejection = null
-                        return Vec3(t[0], t[1], t[2])
+                        return accepted(t, "plane")
                     }
                     if (rejected == null) rejected = String.format(Locale.US, "plane %.1fm oblique", d)
                 }
@@ -394,7 +418,7 @@ class ArController {
         val q = heightFrame ?: return null
         val age = (System.nanoTime() - q.second) / 1e9
         val s = q.first
-        if (!s.trackingNormal || !com.hcjeong.forestix.common.HeightSampleFreshness.isRecent(age) ||
+        if (!s.trackingNormal || !HeightSampleFreshness.isRecent(age) ||
             !s.position.x.isFinite() || !s.position.y.isFinite() || !s.position.z.isFinite() ||
             !s.elevationRad.isFinite()) return null
         return s

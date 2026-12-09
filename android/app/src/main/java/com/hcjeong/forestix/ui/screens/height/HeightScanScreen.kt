@@ -355,6 +355,14 @@ fun HeightScanScreen(
     // "Move closer" status line and keeps the anchor "+" inert.
     var anchorAimOk by remember { mutableStateOf(false) }
     var anchorTooClose by remember { mutableStateOf(false) }
+    // Preview and tap use the same raycast. On tap read the current frame,
+    // never a cached preview hit or a run of earlier depth frames.
+    fun currentAnchorHit(): ArController.HeightAnchorHit? {
+        val hit = controller.screenCenterAnchorHit(ANCHOR_MAX_M)
+        anchorAimOk = hit != null
+        anchorTooClose = controller.lastPlacementRangeRejection == MeasurementTargetRange.Rejection.TOO_CLOSE
+        return hit
+    }
     // Walk-off integrity. `trackingLive` is the CURRENT camera state (drives
     // the live "hold still" line); `trackingDropped` latches for the whole
     // measurement, because a dropout that has since recovered still means the
@@ -443,7 +451,11 @@ fun HeightScanScreen(
     DisposableEffect(rawLifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, _ ->
             rawResumed = rawLifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
-            if (!rawResumed) { poseSpeedGuard.interrupt(); publishPoseState() }
+            if (!rawResumed) {
+                anchorAimOk = false
+                poseSpeedGuard.interrupt()
+                publishPoseState()
+            }
         }
         rawLifecycleOwner.lifecycle.addObserver(observer)
         onDispose { rawLifecycleOwner.lifecycle.removeObserver(observer) }
@@ -734,13 +746,15 @@ fun HeightScanScreen(
     // for the "+" to do anything, and the status line shows the locked
     // "Move closer" copy otherwise. Also feeds the dev HUD's hit line with
     // accept/reject readouts ("plane 31.2m rejected").
-    LaunchedEffect(stage) {
-        if (stage != Stage.ANCHOR) return@LaunchedEffect
+    LaunchedEffect(stage, rawResumed, manualOpen) {
+        if (stage != Stage.ANCHOR || !rawResumed || manualOpen) {
+            anchorAimOk = false
+            return@LaunchedEffect
+        }
         while (true) {
-            anchorAimOk = controller.screenCenterAnchorHit(ANCHOR_MAX_M) != null
-            anchorTooClose = controller.lastPlacementRangeRejection == MeasurementTargetRange.Rejection.TOO_CLOSE
+            currentAnchorHit()
             devHitInfo = controller.lastCenterHitInfo
-            delay(250)
+            delay(180)
         }
     }
 
@@ -1014,38 +1028,16 @@ fun HeightScanScreen(
                 // Gated anchor (locked spec): DepthPoint or ray-facing Plane
                 // within 4 m only. No valid hit → the "+" is INERT — the
                 // status line already shows the locked "Move closer" copy.
-                val hit = controller.screenCenterAnchorHit(ANCHOR_MAX_M) ?: run {
-                    anchorTooClose = controller.lastPlacementRangeRejection == MeasurementTargetRange.Rejection.TOO_CLOSE
+                val candidate = currentAnchorHit()
+                if (candidate == null) {
                     if (anchorTooClose) failure = MeasurementTargetRange.tooCloseMessage(settings.unitSystem == UnitSystem.IMPERIAL)
                     fieldCapture.refuse(id, if (anchorTooClose) "target_too_close" else "no_anchor_hit"); return
                 }
-                // BOTH walk-panel reference values come from the camera pose,
-                // and they are read BEFORE the anchor is placed so a refusal
-                // leaves nothing behind to clean up.
-                //
-                // `?: 0f` used to stand here and invented a start distance of
-                // zero — the one fallback pattern this round exists to remove.
-                // It is nearly unreachable (`screenCenterAnchorHit` has just
-                // succeeded, which needs a frame), but `frame` is @Volatile and
-                // replaced by the render thread, and a measurement that is
-                // WRONG is worse than one that refuses. iOS refuses at the same
-                // point for the same reason (`anchorHereNow` requires
-                // `currentCameraTranslation()`), with this same sentence — held
-                // there as `HeightScanViewModel.cameraNotReadyText`. That claim
-                // used to be aspirational: iOS folded the missing pose in with
-                // the INERT cases above and returned in silence, so the cruiser
-                // tapped "+" over and over with the eye-level prompt still on
-                // screen. Same order on both platforms now: missing hit is
-                // inert, missing pose speaks.
-                val placement = controller.heightCameraSnapshot()
-                val standing = placement?.position
-                if (standing == null) {
-                    failure = CAMERA_NOT_READY
-                    fieldCapture.refuse(id, "no_camera_pose")
-                    return
-                }
-                val anchorDistance = MeasurementTargetRange.distance(standing.x,standing.y,standing.z,hit.x,hit.y,hit.z)
-                val anchorRangeFailure = MeasurementTargetRange.rejection(anchorDistance,ANCHOR_MAX_M)
+                // First accepted raycast + camera pose are from one frame.
+                val hit = candidate.point
+                val placement = candidate.camera
+                val standing = placement.position
+                val anchorRangeFailure = candidate.rangeRejection(ANCHOR_MAX_M)
                 if (anchorRangeFailure != null) {
                     failure = when (anchorRangeFailure) {
                         MeasurementTargetRange.Rejection.TOO_CLOSE -> MeasurementTargetRange.tooCloseMessage(settings.unitSystem == UnitSystem.IMPERIAL)
@@ -1077,19 +1069,18 @@ fun HeightScanScreen(
                 poseSpeedGuard.observe(standing, placement.timestampNanos/1e9, hit)
                 publishPoseState()
                 initialStandingOffset = standing - hit
-                val d0 = kotlin.math.hypot(standing.x-hit.x, standing.z-hit.z)
+                val d0 = candidate.horizontalRangeM
                 anchorInitialDistM = d0
                 dhLive = d0
                 walkedLive = 0f
                 // Raw-capture: latch the anchor pose + hit provenance and
                 // start a fresh 5 Hz pose trail from this instant.
                 if (rawCaptureArmed) {
-                    anchorPose = controller.currentCameraPose()
-                    anchorHitType = controller.lastCenterHitInfo?.substringBefore(' ') ?: "unknown"
+                    anchorPose = placement.poseMatrix
+                    anchorHitType = candidate.kind
                     poseSamples.clear()
                     anchorTimeMs = System.currentTimeMillis()
-                    val nativeAnchor = controller.heightCameraSnapshot()
-                    rawIMU?.begin(id,nativeAnchor?.timestampNanos,nativeAnchor?.poseMatrix)
+                    rawIMU?.begin(id,placement.timestampNanos,placement.poseMatrix)
                     val (fr,rgb) = captureAim()
                     anchorAimFrame = fr; anchorAimRgb = rgb
                 }
@@ -1959,10 +1950,10 @@ fun HeightScanScreen(
                     // cruiser's units, and reads the same constant the gate
                     // does.
                     if (anchorTooClose) MeasurementTargetRange.tooCloseMessage(settings.unitSystem == UnitSystem.IMPERIAL)
-                    else "Move closer — stand within " +
+                    else "Aim at the trunk from within " +
                         MeasurementFormatter.guidanceDistance(
                             ANCHOR_MAX_M.toDouble(), settings.unitSystem) +
-                        " of the trunk, then tap +."
+                        " and tap +."
                 scanHintKey != null && !showScanHint -> null
                 stage == Stage.ANCHOR -> "Aim at the trunk at eye level, then tap +."
                 stage == Stage.WALKING -> "Walk away, then turn back to aim at the base and tap +."

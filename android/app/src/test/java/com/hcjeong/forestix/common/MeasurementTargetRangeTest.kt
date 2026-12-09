@@ -28,7 +28,7 @@ class MeasurementTargetRangeTest {
     }
     @Test fun farHeightSightingsDoNotInheritAnchorMaximum() {
         assertNull(MeasurementTargetRange.rejection(30f));assertNull(MeasurementTargetRange.rejection(60f))
-        assertEquals(MeasurementTargetRange.Rejection.TOO_FAR,MeasurementTargetRange.rejection(30f,4f))
+        assertEquals(MeasurementTargetRange.Rejection.TOO_FAR,MeasurementTargetRange.rejection(30f,MeasurementTargetRange.HEIGHT_ANCHOR_MAX_METERS))
     }
     @Test fun displayUnitsDoNotChangeMetricGate() {
         assertEquals("Move back — keep at least 0.5 m from the target.",MeasurementTargetRange.tooCloseMessage(false))

@@ -128,7 +128,7 @@ public final class ARCenterRaycaster: ObservableObject {
     ///     merely grazes it counts as a hit. A ground plane met at ~2° of
     ///     incidence is not a surface the cruiser aimed at; a trunk face met
     ///     near-perpendicular is.
-    ///   • THE RANGE GATE LIVES SOMEWHERE ELSE. `anchorHereNow` checks ≤ 4 m
+    ///   • THE RANGE GATE LIVES SOMEWHERE ELSE. `anchorHereNow` checks the initial trunk range
     ///     AFTER this returns, so a 31 m ground hit does not fall through to
     ///     the next candidate — it consumes the tap and the "+" does nothing.
     ///     That silent no-op IS the re-shooting.

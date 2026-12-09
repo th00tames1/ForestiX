@@ -144,11 +144,11 @@ private enum class Stage { ANCHOR, WALKING, AIM_BASE, AIM_TOP, COMPUTED, REJECTE
 private enum class CrownStep { NONE, LEFT, RIGHT, TOP, BOTTOM, DONE }
 
 /// Anchor range gate (locked spec, iOS applies the same): the trunk anchor
-/// may only be captured from a hit ≤ 4 m away. Field round 8: with no
+/// may only be captured from a hit ≤ 5 m away. Field round 8: with no
 /// DepthPoint available, a near-horizontal eye-level aim intersected the
 /// detected GROUND plane 12–44 m out and the walk-off readout started at
 /// that phantom distance.
-private const val ANCHOR_MAX_M = 4.0f
+private const val ANCHOR_MAX_M = MeasurementTargetRange.HEIGHT_ANCHOR_MAX_METERS
 
 /// Hard cap on the raw-capture 5 Hz pose trail (iOS parity): ~2 minutes of
 /// walk-off. Without it a session parked on the aim stage grew the manifest
@@ -1026,7 +1026,7 @@ fun HeightScanScreen(
             Stage.ANCHOR -> {
                 val id = fieldCapture.tryBegin(rawCaptureArmed, aiEnabled = false) ?: return
                 // Gated anchor (locked spec): DepthPoint or ray-facing Plane
-                // within 4 m only. No valid hit → the "+" is INERT — the
+                // within 5 m only. No valid hit → the "+" is INERT — the
                 // status line already shows the locked "Move closer" copy.
                 val candidate = currentAnchorHit()
                 if (candidate == null) {
@@ -1944,7 +1944,7 @@ fun HeightScanScreen(
                 // Locked spec: while no gated hit exists the "+" is
                 // inert and this exact copy explains why.
                 stage == Stage.ANCHOR && !anchorAimOk ->
-                    // The gate stays the metric <= 4 m the hit test applies —
+                    // The gate stays the metric <= 5 m the hit test applies —
                     // it is a property of how far a plane can be reliably
                     // anchored, not a preference. The SENTENCE follows the
                     // cruiser's units, and reads the same constant the gate

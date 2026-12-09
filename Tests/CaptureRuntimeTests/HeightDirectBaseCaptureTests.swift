@@ -8,6 +8,11 @@ import Sensors
 #endif
 
 final class HeightDirectBaseCaptureTests: XCTestCase {
+    @MainActor func testInitialHeightAnchorAndDBHShareFiveMeterUpperLimit() {
+        XCTAssertEqual(HeightScanViewModel.anchorMaxRangeM, 5)
+        XCTAssertEqual(HeightScanViewModel.anchorMaxRangeM, DBHEstimator.usableTapDepthM.upperBound)
+    }
+
     @MainActor func testFirstTapAfterWalkCapturesBaseAndKeepsOriginalHeightMath() throws {
         let pitch = IMUPitchBuffer()
         let vm = HeightScanViewModel(calibration: .identity, pitchBuffer: pitch)

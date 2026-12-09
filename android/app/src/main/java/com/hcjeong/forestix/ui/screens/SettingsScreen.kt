@@ -632,7 +632,7 @@ fun SettingsScreen(nav: NavController) {
                     // internals but keep NOTHING for the validation corpus.
                     if (!settings.rawCaptureEnabled) {
                         Text(
-                            "NOT RECORDING — measurements are not being stored for replay.",
+                            "Regular measurements are not being recorded. Distance validation saves its own inputs.",
                             style = type.caption, color = colors.confidenceWarn,
                         )
                     }
@@ -645,6 +645,18 @@ fun SettingsScreen(nav: NavController) {
                     val rawUnreadable = rawInv.unparseable
                     val rawBytes = remember(storeRefresh) { RawCaptureStore.totalSizeBytes(context) }
                     val rawFree = remember(storeRefresh) { RawCaptureStore.freeSpaceBytes(context) }
+                    val distancePrefs=remember{context.getSharedPreferences("dbh-distance-validation",android.content.Context.MODE_PRIVATE)}
+                    var walkHeight by remember{mutableStateOf(distancePrefs.getBoolean("includeHeight",false))}
+                    val modeKey=com.hcjeong.forestix.sensors.DbhDistanceSeries.MODE_PREF
+                    var distanceMode by remember{mutableStateOf(distancePrefs.getBoolean(modeKey,false))}
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                        Text("1–5 m DBH validation in Measure",Modifier.weight(1f),style=type.body)
+                        Switch(checked=distanceMode,onCheckedChange={distanceMode=it;distancePrefs.edit().putBoolean(modeKey,it).apply()})
+                    }
+                    if(distanceMode)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                        Text("Include height in DBH distance validation",Modifier.weight(1f),style=type.body)
+                        Switch(checked=walkHeight,onCheckedChange={walkHeight=it;distancePrefs.edit().putBoolean("includeHeight",it).apply()})
+                    }
                     FormDivider()
                     Row(
                         Modifier.fillMaxWidth().clickableNoRipple { nav.navigate(Routes.RAW_CAPTURES) },

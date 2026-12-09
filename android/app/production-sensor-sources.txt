@@ -9,6 +9,7 @@ DbhDepthComparisonIO.kt
 DbhDepthInputPolicy.kt
 DbhDepthReadiness.kt
 DbhDepthTrace.kt
+DbhDistanceSeries.kt
 DbhEstimator.kt
 DbhMeasurementDepth.kt
 DbhMeasurementRangeGuidance.kt

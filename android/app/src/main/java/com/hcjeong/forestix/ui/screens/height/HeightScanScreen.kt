@@ -261,6 +261,10 @@ fun HeightScanScreen(
     nav: NavController,
     treeOverride: Int? = null,
     chainedFromDiameter: Boolean = false,
+    distanceSeries: com.hcjeong.forestix.sensors.DbhDistanceSeries? = null,
+    stationPanel: (@Composable ()->Unit)? = null,
+    onValidationHeightSaved: ()->Unit = {},
+    onEndValidation: ()->Unit = {},
 ) {
     val back = com.hcjeong.forestix.ui.rememberSafeBack(nav)
     val env = LocalAppEnvironment.current
@@ -276,7 +280,7 @@ fun HeightScanScreen(
     // PendingTreeNumber; otherwise the next free number is used. The slot
     // is consumed unconditionally so a stale lock can never leak into a
     // later capture session.
-    val pendingLock = remember { PendingTreeNumber.consume() }
+    val pendingLock = remember { if(distanceSeries==null)PendingTreeNumber.consume() else null }
     var pendingTree by remember {
         mutableStateOf(
             treeOverride ?: pendingLock?.number ?: env.history.suggestedNextTreeNumber,
@@ -296,7 +300,7 @@ fun HeightScanScreen(
         "application.plot_id" to (CruiseCapture.target?.plotId?.toString()
             ?: pendingLock?.plotID?.toString() ?: env.history.activePlotID.value?.toString().orEmpty()),
         "application.tree_number" to pendingTree.toString(),
-    ),targetOverride=pendingLock?.fieldTarget,useGlobalTarget=CruiseCapture.isActive&&pendingLock?.fieldTargetLocked!=true,uiFlow=pendingLock?.uiFlow,scopeOverride=pendingLock?.fieldScope)
+    ),targetOverride=pendingLock?.fieldTarget,useGlobalTarget=distanceSeries==null&&CruiseCapture.isActive&&pendingLock?.fieldTargetLocked!=true,uiFlow=pendingLock?.uiFlow,scopeOverride=pendingLock?.fieldScope)
     var accepting by remember { mutableStateOf(false) }
     DisposableEffect(pendingLock?.fieldTarget?.id){
         onDispose{pendingLock?.fieldTarget?.id?.let{id->if(env.fieldStudy.state.value.selectedTargetId==id)env.fieldStudy.selectTarget(null)}}
@@ -893,10 +897,10 @@ fun HeightScanScreen(
         }
         val cruise = CruiseCapture.target
         val ctx = RawCaptureStore.CaptureContext(
-            mode = if (cruise != null) "cruise" else "quick",
-            projectId = cruise?.projectId?.toString(),
-            plotId = cruise?.plotId?.toString() ?: pendingLock?.plotID?.toString() ?: env.history.activePlotID.value?.toString(),
-            treeNumber = pendingTree,
+            mode = if(distanceSeries!=null)"distance_validation" else if (cruise != null) "cruise" else "quick",
+            projectId = cruise?.projectId?.toString().takeIf{distanceSeries==null},
+            plotId = (cruise?.plotId?.toString() ?: pendingLock?.plotID?.toString() ?: env.history.activePlotID.value?.toString()).takeIf{distanceSeries==null},
+            treeNumber = pendingTree.takeIf{distanceSeries==null},
             // Same freshness gate as the accept path — a bundle must not
             // claim a position the app would refuse to draw.
             gps = freshFixOrNull(
@@ -1024,7 +1028,8 @@ fun HeightScanScreen(
         if (stage != Stage.ANCHOR && !fieldCapture.continueCapture()) return
         when (stage) {
             Stage.ANCHOR -> {
-                val id = fieldCapture.tryBegin(rawCaptureArmed, aiEnabled = false) ?: return
+                val id = if(distanceSeries!=null)fieldCapture.beginDistanceHeight(rawCaptureArmed)
+                    else fieldCapture.tryBegin(rawCaptureArmed, aiEnabled = false) ?: return
                 // Gated anchor (locked spec): DepthPoint or ray-facing Plane
                 // within 5 m only. No valid hit → the "+" is INERT — the
                 // status line already shows the locked "Move closer" copy.
@@ -1303,6 +1308,23 @@ fun HeightScanScreen(
         // inline, and stays red everywhere it is recorded.
         if (accepting || !HeightEstimator.canAccept(r)) return
         val measurementId = fieldCapture.currentId ?: return
+        if(distanceSeries!=null){
+            accepting=true
+            val photo=heldPhoto
+            scope.launch {
+                try {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        distanceSeries.saveHeight(java.io.File(context.filesDir,com.hcjeong.forestix.sensors.DbhDistanceSeries.DIRECTORY),r,measurementId,photo)
+                    }
+                    heldPhoto=null
+                    fieldCapture.resultSaved(measurementId,measurementId,"distance_validation")
+                    if(rawCaptureArmed)runCatching { RawCaptureStore.markAccepted(context,measurementId) }
+                    onValidationHeightSaved()
+                }catch(e:Exception){failure="Height not saved: ${e.localizedMessage}"}
+                finally{accepting=false}
+            }
+            return
+        }
         var acceptedResearchFields: Map<String, String>? = null
         var acceptedCrown: QuickMeasureEntry? = null
         // (No Activity cast here any more — the photo is taken at the top
@@ -1675,6 +1697,7 @@ fun HeightScanScreen(
         crownStep == CrownStep.TOP -> "Aim at HIGHEST branch"
         crownStep == CrownStep.BOTTOM -> "Aim at LOWEST branch"
         crownStep == CrownStep.DONE -> null
+        stage == Stage.ANCHOR && distanceSeries!=null -> "Set trunk anchor at "+com.hcjeong.forestix.sensors.DbhDistanceSeries.mark(1)
         stage == Stage.ANCHOR -> "Aim at trunk (eye level)"
         // WHAT THE WALK ACTUALLY NEEDS is live VIO, not a particular aim.
         // The trunk anchor is a bare world anchor
@@ -1732,14 +1755,27 @@ fun HeightScanScreen(
             // overlay landed (`enableDepth = !placed, planeRenderer =
             // !placed`); the height screen was simply never given the same
             // treatment.
-            enableDepth = stage == Stage.ANCHOR || rawCaptureArmed,
+            enableDepth = distanceSeries!=null || stage == Stage.ANCHOR || rawCaptureArmed,
             planeRenderer = false,
             // Active sampling plot (if any) as a subdued, non-interactive
             // overlay under the height markers.
             plotOverlay = ArSessionHub.PlotOverlay.SUBDUED,
         )
+        if(stage==Stage.WALKING && stationPanel!=null){
+            stationPanel();return@Box
+        }
+        if(distanceSeries!=null){
+            var ending by remember{mutableStateOf(false)}
+            androidx.compose.material3.TextButton(onClick={ending=true},enabled=!accepting,modifier=Modifier.align(Alignment.TopEnd)){
+                Text("End tree")
+            }
+            if(ending)androidx.compose.material3.AlertDialog(onDismissRequest={ending=false},title={Text("End this tree early?")},
+                text={Text("Saved stations are kept. Uncaptured measurements will have no record.")},
+                confirmButton={androidx.compose.material3.TextButton(onClick={ending=false;onEndValidation()}){Text("End this tree")}},
+                dismissButton={androidx.compose.material3.TextButton(onClick={ending=false}){Text("Continue")}})
+        }
         crosshairLabel?.let { label -> HeightAimCrosshair(label) }
-        if(!hidingChromeForCapture&&!manualOpen&&!crownActive){
+        if(distanceSeries==null&&!hidingChromeForCapture&&!manualOpen&&!crownActive){
             FieldStudyCameraTargets(controller,canSelect=stage==Stage.ANCHOR&&!CruiseCapture.isActive&&pendingLock?.fieldTargetLocked!=true,capture=fieldCapture,
                 onSelect=if(CruiseCapture.isActive||pendingLock?.fieldTargetLocked==true)null else {id,label->
                     fieldTargetSwitch.request(id,label,researchTrueText.isNotEmpty()||metaNote.isNotEmpty()||metaDamage.isNotEmpty()||metaSpecies!=null){
@@ -1823,7 +1859,7 @@ fun HeightScanScreen(
         // above the row (iOS MeasureShutterRow wiring 1:1).
         if (showCapture && !hidingChromeForCapture) MeasureShutterBar(
             onCapture = { if (crownActive) captureCrown() else captureHeight() },
-            left = if (stage == Stage.ANCHOR && !crownActive) {
+            left = if (distanceSeries==null && stage == Stage.ANCHOR && !crownActive) {
                 {
                     MeasureCircleButton(icon = Icons.Filled.Keyboard, caption = "Manual") {
                         manualOpen = true; manualText = ""
@@ -2218,7 +2254,7 @@ fun HeightScanScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         // Crown control: start it, or restart it once done.
-                        if (crownStep == CrownStep.NONE) {
+                        if (distanceSeries==null && crownStep == CrownStep.NONE) {
                             ForestixWhiteButton("Measure crown", modifier = Modifier.fillMaxWidth(), enabled = !accepting) {
                                 crownStep = CrownStep.LEFT
                             }
@@ -2262,7 +2298,7 @@ fun HeightScanScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         ForestixWhiteButton("Retake", modifier = Modifier.weight(1f), enabled = !accepting) { resetAll() }
-                        ForestixWhiteButton("Manual", modifier = Modifier.weight(1f), enabled = !accepting) {
+                        if(distanceSeries==null)ForestixWhiteButton("Manual", modifier = Modifier.weight(1f), enabled = !accepting) {
                             resetAll(); manualOpen = true; manualText = ""
                         }
                         ForestixProminentButton(

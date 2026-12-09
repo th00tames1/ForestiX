@@ -19,6 +19,13 @@ final class HeightDirectBaseCaptureTests: XCTestCase {
         vm.anchorHere(anchorPointWorld: .zero, standingPointWorld: .init(1, 0, 0))
         let id = vm.measurementId
         XCTAssertEqual(vm.state, .walking)
+        // Five station pauses are part of the SAME walk, not five new origins.
+        for station in 1...5 {
+            vm.updateLiveHint(standingPointWorld:.init(Float(station),0,0))
+            XCTAssertEqual(vm.measurementId,id)
+            XCTAssertEqual(vm.state,.walking)
+            XCTAssertEqual(vm.dhMeters,Float(station),accuracy:0.001)
+        }
         pitch.append(timestamp: 10, pitchRad: -0.1)
         vm.captureBase(at: 10, standingPointWorld: .init(10, 0, 0))
         XCTAssertEqual(vm.state, .aimTopArmed)

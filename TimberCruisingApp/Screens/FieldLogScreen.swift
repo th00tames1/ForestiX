@@ -91,6 +91,9 @@ public struct FieldLogScreen: View {
     /// layout pass is the same mistake `FieldLogCruiseFeed` exists to avoid.
     @State private var summary: FieldLogSummary?
     @State private var showingSummaryDetail = false
+    @State private var validationTrees:[DistanceValidationLog.Tree]=[]
+    @State private var validationReadError:String?
+    @State private var validationRefresh=0
     /// The cruise plot whose details the cruiser is editing, from a section
     /// heading. Item 8's second door: the first is the cruising map.
     @State private var editingPlotDetail: UUID?
@@ -245,7 +248,8 @@ public struct FieldLogScreen: View {
     /// swallowed the card in exactly the case it was most wanted: a plot just
     /// planned, opened to check its design before the first tree goes in.
     private var showsWholeLogEmptyState: Bool {
-        logIsEmpty && scope == .everything
+        logIsEmpty && scope == .everything &&
+            (!settings.developerMode || (validationTrees.isEmpty && validationReadError == nil))
     }
 
     public var body: some View {
@@ -258,6 +262,13 @@ public struct FieldLogScreen: View {
             moveHost
         }
         .background(ForestixPalette.canvas.ignoresSafeArea())
+        .task(id:"\(settings.developerMode)-\(validationRefresh)") {
+            guard settings.developerMode else { validationTrees=[]; validationReadError=nil; return }
+            do {
+                let trees=try await Task.detached(priority:.utility){try DistanceValidationLog.list(DBHDistanceSeries.root)}.value
+                guard !Task.isCancelled else{return};validationTrees=trees;validationReadError=nil
+            } catch {if !Task.isCancelled{validationReadError="Could not load DBH validation records."}}
+        }
         .onAppear {
             cruiseFeed.load(environment: environment)
             rebuildSummary()
@@ -757,6 +768,10 @@ public struct FieldLogScreen: View {
 
     private var populatedList: some View {
         List {
+            if settings.developerMode,scope == .everything,selection == nil {
+                if let validationReadError {Text(validationReadError)}
+                if !validationTrees.isEmpty {DistanceValidationLogSection(records:validationTrees){validationRefresh += 1}}
+            }
             // The summary card — the computed values for WHATEVER THE FILTER
             // IS SHOWING, quick plot or cruise plot or cruise project, and
             // under "Everything" the log's counts. It is always present when
@@ -808,7 +823,7 @@ public struct FieldLogScreen: View {
                 }
             }
 
-            if sections.isEmpty {
+            if sections.isEmpty && !(settings.developerMode && scope == .everything && (!validationTrees.isEmpty || validationReadError != nil)) {
                 Section {
                     Text(FieldLogWords.emptyScope)
                         .font(ForestixType.caption)

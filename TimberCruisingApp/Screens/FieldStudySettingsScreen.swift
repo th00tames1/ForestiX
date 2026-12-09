@@ -143,7 +143,7 @@ public struct FieldStudySettingsScreen: View {
             do {
                 let output = try await FieldStudyExportApplication.build(environment: environment)
                 exportURL = output.url
-                message = "Exported \(output.report.measurementCount) attempts, \(output.report.referenceCount) reference observations and \(output.report.rawBundleCount) raw bundles. Integrity issues: \(output.report.issues.count). See audit.json."
+                message = output.report.distanceWarning ?? "Exported \(output.report.measurementCount) attempts, \(output.report.referenceCount) reference observations and \(output.report.rawBundleCount) raw bundles. Integrity issues: \(output.report.issues.count). See audit.json."
             } catch { message = "Export failed: "+error.localizedDescription }
             exporting = false
         }

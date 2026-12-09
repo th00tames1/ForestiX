@@ -174,6 +174,15 @@ public struct MapHomeScreen: View {
 
     // Measurement covers.
     @State private var presentingDBHScan = false
+    @AppStorage(DBHDistanceSeries.modePreference) private var distanceMode = false
+    @AppStorage(DBHDistanceSeries.activePreference) private var distanceSession = Data()
+    @AppStorage(DBHDistanceSeries.heightPreference) private var includeDistanceHeight = false
+    @State private var distanceReference = ""
+    @State private var distanceCaliper = ""
+    @State private var distanceInputError: String?
+    @State private var presentingDistanceSeries = false
+    private var useDistanceSeries: Bool { DBHDistanceSeries.fromMeasure(developer:settings.developerMode,enabled:distanceMode) }
+    private var activeDistanceTree: String? { (try? JSONDecoder().decode(DBHDistanceSeries.self,from:distanceSession))?.treeID }
     @State private var presentingHeightScan = false
     @State private var presentingDistance = false
     @State private var presentingSampling = false
@@ -494,7 +503,7 @@ public struct MapHomeScreen: View {
     }
 
     private enum MeasureChoice {
-        case fullMeasurement, dbh, height, distance, sampling
+        case fullMeasurement, dbh, height, distance, sampling, distanceSeries
     }
 
     /// Which field-log row the peek's "Details" is showing. A wrapper only
@@ -662,7 +671,10 @@ public struct MapHomeScreen: View {
             mapLifecycle
             .navigationBarHidden(true)
             .portraitFullScreenCover(isPresented: $presentingDBHScan,
-                             onDismiss: continueChainAfterDBH) { dbhCover }
+                             onDismiss: continueChainAfterDBH) {
+                if presentingDistanceSeries { NavigationStack { DBHDistanceValidationScreen() } }
+                else { dbhCover }
+            }
             .portraitFullScreenCover(isPresented: $presentingHeightScan,
                              onDismiss: { fullMeasurementChain = false; clearFieldMeasurementScope() }) { heightCover }
             .portraitFullScreenCover(isPresented: $presentingDistance) {
@@ -1853,7 +1865,7 @@ public struct MapHomeScreen: View {
     }
 
     private var measureChooser: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        ScrollView { VStack(alignment: .leading, spacing: 0) {
             // Scoped from a tree pin the header drops "(NEXT)" — this is
             // THAT tree, not the next free number.
             Text(chooserTreeOverride == nil
@@ -1892,9 +1904,31 @@ public struct MapHomeScreen: View {
             }
             .padding(.bottom, ForestixSpace.sm)
 
-            chooserRow("Full measurement", "DBH → Height, one tree",
+            if settings.developerMode {
+                Toggle("1–5 m DBH validation", isOn: $distanceMode)
+                    .accessibilityIdentifier("mapHome.choose.distanceValidation")
+            }
+            if useDistanceSeries {
+                if activeDistanceTree == nil {
+                    HStack {
+                        TextField("D-tape (cm)",text:$distanceReference)
+                        TextField("Caliper (cm)",text:$distanceCaliper)
+                    }.textFieldStyle(.roundedBorder)
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
+                    Text("Reference diameters are optional.").font(.caption).foregroundStyle(.secondary)
+                }
+                if let distanceInputError { Text(distanceInputError).font(.caption).foregroundStyle(.secondary) }
+            }
+            if useDistanceSeries, let tree = activeDistanceTree {
+                chooserRow("Resume validation",tree,icon:"ruler",accessibilityID:"mapHome.choose.resumeValidation",
+                    divided:true,emphasized:true) { chooseDistanceSeries(full:false) }
+            } else {
+            chooserRow("Full measurement", useDistanceSeries ? "1–5 m DBH + height" : "DBH → Height, one tree",
                        icon: "tree", accessibilityID: "mapHome.choose.full",
                        divided: true, emphasized: true) {
+                if useDistanceSeries { chooseDistanceSeries(full:true); return }
                 lockChooserTree()
                 pendingChoice = .fullMeasurement
                 presentingChooser = false
@@ -1904,12 +1938,14 @@ public struct MapHomeScreen: View {
             // AR caliper — were removed from the app (Models/Tree.swift
             // keeps them decode-only), so the sheet was advertising
             // measurements Forestix can no longer take.
-            chooserRow("Diameter (DBH)", "Scan the trunk with the camera",
+            chooserRow("Diameter (DBH)", useDistanceSeries ? "1–5 m DBH validation" : "Scan the trunk with the camera",
                        icon: "ruler", accessibilityID: "mapHome.choose.dbh",
                        divided: true) {
+                if useDistanceSeries { chooseDistanceSeries(full:false); return }
                 lockChooserTree()
                 pendingChoice = .dbh
                 presentingChooser = false
+            }
             }
             chooserRow("Height", "Walk back, aim at the base and the top",
                        icon: "arrow.up.and.down", accessibilityID: "mapHome.choose.height",
@@ -1931,7 +1967,9 @@ public struct MapHomeScreen: View {
                 presentingChooser = false
             }
             Spacer(minLength: 0)
-        }
+        } }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollDismissesKeyboard(.interactively)
         .onAppear {
             // Re-seeded on every presentation: both follow the LOG, so a
             // reading saved since the sheet last closed moves the suggestions
@@ -1941,14 +1979,25 @@ public struct MapHomeScreen: View {
             // in the app. It is inherited now and marked provisional instead,
             // which shows the inheritance rather than hiding it.
             chooserTreeName = suggestedTreeName
+            distanceReference = ""; distanceCaliper = ""; distanceInputError = nil
             let species = suggestedSpecies
             chooserSpeciesCode = species.code
             chooserSpeciesConfirmed = species.confirmed
         }
         .padding(.horizontal, ForestixSpace.md)
-        .presentationDetents([.height(530)])
+        .presentationDetents(useDistanceSeries ? [.height(650), .large] : settings.developerMode ? [.height(580), .large] : [.height(530)])
         .presentationDragIndicator(.visible)
         .presentationBackground(ForestixPalette.surface)
+    }
+
+    private func chooseDistanceSeries(full:Bool) {
+        guard useDistanceSeries else { return }
+        do {
+            let series = try DBHDistanceSeries.startOrResume(saved: distanceSession,tree:chooserTreeName,
+                tape:distanceReference,caliper:distanceCaliper,full:full,includeHeight:includeDistanceHeight)
+            if distanceSession.isEmpty { distanceSession = try JSONEncoder().encode(series) }
+            pendingChoice = .distanceSeries; presentingChooser = false
+        } catch { distanceInputError = distanceSession.isEmpty ? "Enter a tree ID. Leave unknown diameters blank or enter positive cm." : "Saved session cannot be read." }
     }
 
     private func chooserRow(_ title: String,
@@ -2047,6 +2096,7 @@ public struct MapHomeScreen: View {
         fieldMeasurementScope = nil
         fullMeasurementChain = (choice == .fullMeasurement)
         switch choice {
+        case .distanceSeries: presentingDistanceSeries = true; presentingDBHScan = true
         case .fullMeasurement,
              .dbh:      fieldQuickUIFlow = FieldUIFlowClock(kind: .dbh); presentingDBHScan = true
         case .height:   fieldQuickUIFlow = FieldUIFlowClock(kind: .height); presentingHeightScan = true
@@ -2061,6 +2111,7 @@ public struct MapHomeScreen: View {
     /// continuation dialog in this mode. Closing the DBH cover without
     /// accepting cancels the chain.
     private func continueChainAfterDBH() {
+        if presentingDistanceSeries { presentingDistanceSeries = false; return }
         if chainHeightPending {
             chainHeightPending = false
             fieldQuickUIFlow = FieldUIFlowClock(kind: .height)

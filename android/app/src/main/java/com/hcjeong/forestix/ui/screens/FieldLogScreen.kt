@@ -123,6 +123,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -197,6 +198,8 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import com.hcjeong.forestix.data.fieldstudy.DistanceValidationLog
+import com.hcjeong.forestix.data.fieldstudy.DistanceStationIntegrity
 import kotlinx.coroutines.ensureActive
 import com.hcjeong.forestix.data.fieldstudy.FieldResultTargetBinding
 import com.hcjeong.forestix.data.fieldstudy.FieldStudyException
@@ -218,6 +221,18 @@ fun FieldLogScreen(
     val activePlotID by env.history.activePlotID.collectAsStateWithLifecycle()
     val nearCapacity by env.history.isNearCapacity.collectAsStateWithLifecycle()
     val settings by env.settings.state.collectAsStateWithLifecycle()
+    val validationRoot=remember(context){java.io.File(context.filesDir,DistanceStationIntegrity.DIRECTORY)}
+    var validationRefresh by remember{mutableStateOf(0)}
+    var validationTrees by remember{mutableStateOf(emptyList<DistanceValidationLog.Tree>())}
+    var validationError by remember{mutableStateOf<String?>(null)}
+    var validationDetail by remember{mutableStateOf<DistanceValidationLog.Tree?>(null)}
+    LaunchedEffect(settings.developerMode,validationRefresh){
+        if(!settings.developerMode){validationTrees=emptyList();validationDetail=null;validationError=null}
+        else try{validationTrees=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){DistanceValidationLog.list(validationRoot)};validationError=null}
+        catch(e:CancellationException){throw e}catch(_:Exception){validationError="Could not load DBH validation records."}
+    }
+    if(settings.developerMode)validationDetail?.let{t->ValidationTreeDetail(t,validationRoot,close={validationDetail=null},
+        saved={validationDetail=null;validationRefresh++})}
     var menuOpen by remember { mutableStateOf(false) }
     /// The row whose detail sheet is open, held by ID rather than by value:
     /// an edit made in the sheet changes the store, and a snapshot taken
@@ -341,7 +356,8 @@ fun FieldLogScreen(
     /// the card in the case it was most wanted: a plot just planned, opened to
     /// check its design before the first tree goes in. Mirrors iOS
     /// `showsWholeLogEmptyState`.
-    val showsWholeLogEmptyState = logIsEmpty && logScope is FieldLogScope.Everything
+    val showsWholeLogEmptyState = logIsEmpty && logScope is FieldLogScope.Everything &&
+        (!settings.developerMode || (validationTrees.isEmpty() && validationError == null))
 
     val rows = remember(entries) { fieldLogRows(entries) }
 
@@ -581,6 +597,13 @@ fun FieldLogScreen(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(ForestixSpace.md),
             ) {
+                if(settings.developerMode && logScope is FieldLogScope.Everything && selection==null){
+                    validationError?.let{msg->item{Text(msg)}}
+                    if(validationTrees.isNotEmpty()){
+                        item{Text("1–5 m DBH validation",style=MaterialTheme.typography.titleSmall)}
+                        itemsIndexed(validationTrees,key={_,t->"validation-"+t.id}){_,t->ValidationTreeRow(t){validationDetail=t}}
+                    }
+                }
                 // The summary card — the computed values for WHATEVER THE
                 // FILTER IS SHOWING, quick plot or cruise plot or cruise
                 // project, and under Everything the log's counts. It is always
@@ -643,7 +666,7 @@ fun FieldLogScreen(
                     }
                 }
 
-                if (sections.isEmpty()) {
+                if (sections.isEmpty() && !(settings.developerMode && logScope is FieldLogScope.Everything && (validationTrees.isNotEmpty() || validationError != null))) {
                     item(key = "emptyScope") {
                         Text(
                             FieldLogWords.EMPTY_SCOPE,

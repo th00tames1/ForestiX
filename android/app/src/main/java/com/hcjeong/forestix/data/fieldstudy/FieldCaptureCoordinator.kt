@@ -63,6 +63,13 @@ class FieldCaptureCoordinator(private val store:FieldStudyStore,private val kind
     fun foreground(active:Boolean){session.setForeground(active,clock());persist()}
     fun tryBegin(rawRequested:Boolean,aiEnabled:Boolean,typed:Boolean=false):String?=try{begin(rawRequested,aiEnabled,typed)}
         catch(e:Exception){protocolFailure(e);null}
+    /** Independent distance-validation tree, never associated with the selected field-study target. */
+    fun beginDistanceHeight(rawRequested:Boolean):String {
+        val id=UUID.randomUUID().toString(); currentId=id
+        session=FieldMeasurementSession(clock())
+        session.begin(id,FieldStudyConfiguration(),null,kind,runtime,emptyList(),rawRequested,false,false,clock(),null,null)
+        return id
+    }
     private fun protocolFailure(e:Exception):String{
         val message="Capture not started: ${e.message}"
         synchronized(failureGuard){failures["protocol"]=message;_error.value=message};return message

@@ -39,7 +39,7 @@ enum FieldStudyExportApplication {
             }
             return try FieldStudyExport.build(archive: archive,rawRoot: RawCaptureStore.rootDirectory,results: results,
                 applicationPayloads: payloads,outputDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("FieldStudyExports",isDirectory: true),applicationFiles: files,
-                applicationDirectories: [("measure-photos",photos)])
+                applicationDirectories: [("measure-photos",photos),(DBHDistanceSeries.directoryName,DBHDistanceSeries.root)])
         }.value
     }
 }

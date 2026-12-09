@@ -54,7 +54,7 @@ public struct HeightScanScreen: View {
     /// peek went on showing DBH alone with nothing anywhere saying the
     /// reading had been dropped. A `false` keeps the result on screen and
     /// names the failure; Accept can be tapped again.
-    public var onAccept: (HeightResult, ScanMetadata) -> Bool = { _, _ in true }
+    public var onAccept: @MainActor (HeightResult, ScanMetadata) async -> Bool = { _, _ in true }
     /// Fires when the cruiser measures the crown inside this Height
     /// session and accepts. `widthM` / `heightM` are at real scale because
     /// the canopy points are forward-projected to the tree's walk-off
@@ -67,6 +67,9 @@ public struct HeightScanScreen: View {
     /// to the tally, already targeting the next tree. nil elsewhere, and the
     /// button is not rendered at all.
     public var onSkip: (() -> Void)?
+    // Replace only the walking controls, never the AR view or its tracked anchor.
+    private let distanceValidation: Bool
+    private let stationPanel: ((ARCenterRaycaster) -> AnyView)?
 
     public struct ScanMetadata {
         public var speciesCode: String?
@@ -240,7 +243,7 @@ public struct HeightScanScreen: View {
 
     public init(viewModel: @autoclosure @escaping () -> HeightScanViewModel,
                 onResult: @escaping (HeightResult) -> Void = { _ in },
-                onAccept: @escaping (HeightResult, ScanMetadata) -> Bool = { _, _ in true },
+                onAccept: @escaping @MainActor (HeightResult, ScanMetadata) async -> Bool = { _, _ in true },
                 onCrown: @escaping (Double, Double) -> Void = { _, _ in },
                 onSkip: (() -> Void)? = nil,
                 cruisePlotInfo: PlotMiniMapInfo? = nil,
@@ -255,6 +258,8 @@ public struct HeightScanScreen: View {
                 onSelectFieldTarget: ((String) async throws -> Void)? = nil,
                 treeName: String? = nil,
                 initialSpeciesCode: String? = nil,
+                distanceValidation: Bool = false,
+                stationPanel: ((ARCenterRaycaster) -> AnyView)? = nil,
                 onEditPlot: (() -> Void)? = nil) {
         _viewModel = StateObject(wrappedValue: viewModel())
         // Seeded from the measure chooser's species control when it was used,
@@ -276,6 +281,8 @@ public struct HeightScanScreen: View {
         self.onSelectFieldTarget = onSelectFieldTarget
         self.treeName = treeName
         self.onEditPlot = onEditPlot
+        self.distanceValidation = distanceValidation
+        self.stationPanel = stationPanel
     }
 
     /// What the top-right mini-map shows: the cruise plot when the
@@ -333,6 +340,9 @@ public struct HeightScanScreen: View {
                              + viewModel.sceneMarkers + crownMarkers,
                          raycaster: raycaster)
                 .ignoresSafeArea()
+            if viewModel.state == .walking, let stationPanel {
+                stationPanel(raycaster)
+            } else {
             overlayChrome
             if !hidingChromeForCapture {
                 VStack(spacing: 4) {
@@ -342,7 +352,7 @@ public struct HeightScanScreen: View {
                 }.frame(maxWidth: .infinity,maxHeight: .infinity,alignment: .top)
                     .padding(.top,110).zIndex(20)
             }
-            if !hidingChromeForCapture, !crownActive {
+            if !distanceValidation, !hidingChromeForCapture, !crownActive {
                 FieldStudyCameraTargets(raycaster: raycaster,canSelect: anchorAiming && allowsFieldTargetSelection,capture: fieldCapture,
                     onSelect: onSelectFieldTarget == nil ? nil : selectFieldTarget)
             }
@@ -460,6 +470,7 @@ public struct HeightScanScreen: View {
                     }
                 }
             }
+        }
         }
         // FIELD REPORT F3 — the live internals HUD is NO LONGER RENDERED.
         // It covered the AR view and collided with the mini-map. The
@@ -628,7 +639,7 @@ public struct HeightScanScreen: View {
                     // from a saved one (the cover closed either way), which is
                     // how a measured height ended up missing from the tree
                     // peek with nothing on screen to say so.
-                    if onAccept(r, meta) {
+                    if await onAccept(r, meta) {
                         heightSaveFailure = nil
                         // The reading owns the file now — release it WITHOUT
                         // deleting, so the screen's own exit can't take the
@@ -652,13 +663,13 @@ public struct HeightScanScreen: View {
                     // minted synchronously at compute, so this works even when
                     // Accept beats the detached writer — and the field is not
                     // cleared until the value is durable.
-                    recordResearchRow(r)
+                    if !distanceValidation { recordResearchRow(r) }
                     applyTypedTruth()
                     // Match the measurement screen's Back action only AFTER
                     // its durable save and raw adoption have been confirmed.
                     // This also finishes a Full measurement without leaving
                     // its saved Height result waiting for a manual Back tap.
-                    dismiss()
+                    if !distanceValidation { dismiss() }
                 }
             }
         }
@@ -800,7 +811,7 @@ public struct HeightScanScreen: View {
         case .none:   break
         }
         switch viewModel.state {
-        case .idle, .anchorSet: return "Aim at trunk (eye level)"
+        case .idle, .anchorSet: return distanceValidation ? "Set trunk anchor at "+DBHDistanceSeries.mark(1) : "Aim at trunk (eye level)"
         // WHAT THE WALK ACTUALLY NEEDS is live VIO, not a particular aim.
         // The trunk anchor is a bare world anchor (`addWorldAnchor`), not
         // attached to a trackable, and the walk reads only tracking state
@@ -932,7 +943,7 @@ public struct HeightScanScreen: View {
 
     /// Manual flanks left during the anchor stage only.
     private var showsManualFlank: Bool {
-        showsManualRailButton && !crownActive
+        !distanceValidation && showsManualRailButton && !crownActive
     }
 
     /// Retake flanks right once there is a measurement in progress to
@@ -1750,7 +1761,7 @@ public struct HeightScanScreen: View {
                 // in cruise-scoped sessions — the cruise Tree model has no
                 // crown fields, so a crown measured here would be silently
                 // dropped (Android gates identically).
-                if cruisePlotInfo == nil {
+                if cruisePlotInfo == nil && !distanceValidation {
                     if crownStep == .none {
                         Button("Measure crown") { crownStep = .left }
                             .buttonStyle(.forestixARSecondary)
@@ -1801,7 +1812,7 @@ public struct HeightScanScreen: View {
                 // depend on the height tier at all (it is four raycast
                 // taps scaled by d_h), so the same gate as `.computed`
                 // applies and nothing else changes.
-                if cruisePlotInfo == nil {
+                if cruisePlotInfo == nil && !distanceValidation {
                     if crownStep == .none {
                         Button("Measure crown") { crownStep = .left }
                             .buttonStyle(.forestixARSecondary)
@@ -1822,12 +1833,13 @@ public struct HeightScanScreen: View {
                     // with a sighting the cruiser has just decided against.
                     // (Android's Manual button goes through `resetAll()`,
                     // which discards for the same reason.)
-                    Button("Manual") {
+                    if !distanceValidation { Button("Manual") {
                         discardHeldPhoto()
                         viewModel.enterManualEntry()
                     }
                         .buttonStyle(.forestixARSecondary)
                         .frame(maxWidth: .infinity)
+                    }
                     Button("Accept") {
                         // Hand the crown up BEFORE the height, exactly as
                         // the `.computed` row does — an Accept that
@@ -1895,6 +1907,13 @@ public struct HeightScanScreen: View {
     /// on any join-key change, and again at the anchor tap that opens a
     /// measurement, so the bundle carries the tree it actually documents.
     private func configureRawCapture() {
+        if distanceValidation {
+            viewModel.rawCaptureEnabled = settings.developerMode && settings.rawCaptureEnabled
+            viewModel.rawCaptureContext = RawCaptureContext(mode:"distance_validation",projectID:nil,plotID:nil,treeNumber:nil,units:settings.unitSystem.rawValue)
+            viewModel.rawCaptureGPS = Self.currentGPS()
+            viewModel.unitSystem = settings.unitSystem
+            return
+        }
         fieldCapture.configure(store: fieldStudyStore,kind: .height,settings: settings,calibration: viewModel.calibration,context: [
             "application.mode": cruisePlotInfo != nil ? "cruise" : "quick",
             "application.project_id": projectID ?? "", "application.plot_id": (cruisePlotInfo?.plotID ?? quickPlotID)?.uuidString ?? "",

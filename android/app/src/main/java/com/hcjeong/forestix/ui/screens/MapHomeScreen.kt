@@ -91,6 +91,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Switch
+import com.hcjeong.forestix.sensors.DbhDistanceSeries
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -880,6 +885,7 @@ fun MapHomeScreen(nav: NavController) {
         val scopedSpecies = chooserTreeOverride
             ?.let { env.history.speciesCode(it, env.history.activePlotID.value) }
         MeasureChooserSheet(
+            developer=settings.developerMode,
             nextTree = env.history.suggestedNextTreeNumber,
             treeOverride = chooserTreeOverride,
             // A tree the peek card scoped to already has its name; only a NEW
@@ -1830,6 +1836,7 @@ internal fun PeekActionButton(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MeasureChooserSheet(
+    developer:Boolean,
     nextTree: Int,
     /// Non-null when the peek card scoped the sheet to an existing tree —
     /// the header drops "(NEXT)" and the tree-bound rows lock to it.
@@ -1855,6 +1862,14 @@ private fun MeasureChooserSheet(
 ) {
     val colors = Forestix.colors
     val type = Forestix.type
+    val context=LocalContext.current
+    val prefs=remember(context){context.getSharedPreferences("dbh-distance-validation",android.content.Context.MODE_PRIVATE)}
+    var distanceMode by remember(prefs){mutableStateOf(prefs.getBoolean(DbhDistanceSeries.MODE_PREF,false))}
+    val validating=DbhDistanceSeries.fromMeasure(developer,distanceMode)
+    val saved=if(validating)prefs.getString("active",null) else null
+    val active=remember(saved){saved?.let{runCatching{DbhDistanceSeries.decodeSession(it)}.getOrNull()}}
+    var reference by rememberSaveable { mutableStateOf("") };var entryError by remember { mutableStateOf<String?>(null) }
+    var caliper by rememberSaveable { mutableStateOf("") }
     // Named BEFORE the scan, not after: the cruiser is standing at the tree
     // when they open this sheet, and typing its tag then is one action rather
     // than a second trip through the details sheet once the number is already
@@ -1872,12 +1887,13 @@ private fun MeasureChooserSheet(
     var speciesConfirmed by remember(suggestedSpecies) {
         mutableStateOf(suggestedSpeciesConfirmed)
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
+    val chooserSheet = rememberModalBottomSheetState(skipPartiallyExpanded = developer)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = chooserSheet, containerColor = colors.surface) {
         Column(
             Modifier
                 .padding(horizontal = ForestixSpace.md)
                 .padding(bottom = ForestixSpace.xl)
-                .imePadding(),
+                .imePadding().verticalScroll(rememberScrollState()),
         ) {
             Text(
                 treeOverride?.let { "MEASURE · TREE $it" }
@@ -1899,7 +1915,7 @@ private fun MeasureChooserSheet(
                 // cruiser retypes every tree. Same string on both platforms.
                 OutlinedTextField(
                     value = treeName,
-                    onValueChange = { treeName = it },
+                    onValueChange = { treeName = it; entryError = null },
                     placeholder = { Text("e.g. Tree1") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
@@ -1920,19 +1936,48 @@ private fun MeasureChooserSheet(
                     provisional = !speciesConfirmed,
                 )
             }
+            if(developer)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                Text("1–5 m DBH validation",Modifier.weight(1f))
+                Switch(checked=distanceMode,onCheckedChange={distanceMode=it;prefs.edit().putBoolean(DbhDistanceSeries.MODE_PREF,it).apply()})
+            }
+            if(validating){
+                if(active==null){
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                        OutlinedTextField(reference,{reference=it;entryError=null},Modifier.weight(1f),singleLine=true,label={Text("D-tape (cm)")},
+                            keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
+                        OutlinedTextField(caliper,{caliper=it;entryError=null},Modifier.weight(1f),singleLine=true,label={Text("Caliper (cm)")},
+                            keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
+                    }
+                    Text("Reference diameters are optional.",style=MaterialTheme.typography.bodySmall)
+                }
+                entryError?.let{Text(it,color=colors.textPrimary)}
+            }
+            fun chooseDiameter(full:Boolean){
+                if(!validating){onChoose(if(full)"${Routes.DBH}?chain=true" else Routes.DBH,true,treeName,speciesCode);return}
+                try{
+                    val previous=prefs.getString("active",null)
+                    val s=DbhDistanceSeries.startOrResume(previous,treeName,reference,full,prefs.getBoolean(DbhDistanceSeries.HEIGHT_PREF,false),caliper)
+                    if(previous==null)check(prefs.edit().putString("active",s.encodeSession()).commit()){"Session could not be saved."}
+                    onChoose(Routes.DBH_DISTANCE_VALIDATION,false,null,null)
+                }catch(e:Exception){entryError=e.message}
+            }
             // Field fix: the chained DBH → Height capture is the common
             // whole-tree workflow, so it leads the sheet (emphasised icon
             // tile). "dbh?chain=true" tells DBH Accept to jump straight to
             // Height on the same tree instead of the continuation dialog.
+            if(validating && active!=null){
+                ChoiceRow(Icons.Filled.Straighten,"Resume validation",active.treeID,emphasized=true){chooseDiameter(false)}
+            }else{
             ChoiceRow(
                 Icons.Filled.Park,
                 "Full measurement",
-                "DBH → Height, one tree",
+                if(validating)"1–5 m DBH + height" else "DBH → Height, one tree",
                 emphasized = true,
-            ) { onChoose("${Routes.DBH}?chain=true", true, treeName, speciesCode) }
+            ) { chooseDiameter(true) }
             HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
-            ChoiceRow(Icons.Filled.Straighten, "Diameter (DBH)", "Scan the trunk with the camera") {
-                onChoose(Routes.DBH, true, treeName, speciesCode)
+            ChoiceRow(Icons.Filled.Straighten, "Diameter (DBH)", if(validating)"1–5 m DBH validation" else "Scan the trunk with the camera") {
+                chooseDiameter(false)
+            }
             }
             HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
             ChoiceRow(Icons.Filled.Height, "Height", "Walk back, aim at the base and the top") {

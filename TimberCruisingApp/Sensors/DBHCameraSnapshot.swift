@@ -76,8 +76,8 @@ public struct DBHSnapshotCaptureService: Sendable {
         self.acquire = acquire; self.infer = infer
         self.processingTimeout = processingTimeout; self.worker = worker
     }
-    @MainActor public static func live(session: ARKitSessionManager) -> Self {
-        Self(acquire: { session.captureDBHSnapshot() }, worker: liveWorker, infer: { input,viewport,id,recordAI,started in
+    @MainActor public static func live(session: ARKitSessionManager, requireSceneDepth: Bool = false) -> Self {
+        Self(acquire: { session.captureDBHSnapshot(requireSceneDepth: requireSceneDepth) }, worker: liveWorker, infer: { input,viewport,id,recordAI,started in
             #if canImport(OnnxRuntimeBindings)
             return try YoloBoundaryAligner.withShared { model in
                 if recordAI {

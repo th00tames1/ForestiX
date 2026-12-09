@@ -810,7 +810,7 @@ public final class DBHScanViewModel: ObservableObject {
 
     // MARK: - Lifecycle
 
-    public func onAppear() {
+    public func onAppear(ownsSession: Bool = true) {
         if segmentationEnabled { startSegmentationFeed() }
         // Always start the AR session — even on non-LiDAR devices we want
         // the camera feed to render so the cruiser can see what they're
@@ -819,7 +819,7 @@ public final class DBHScanViewModel: ObservableObject {
         // call on any device. The DBH configuration keeps the depth
         // stream + VIO features + scene reconstruction on; applied with
         // no reset options, so world anchors survive screen entry.
-        session.attach(client: arClientID, configuration: .dbhScan)
+        if ownsSession { session.attach(client: arClientID, configuration: .dbhScan) }
         subscribeToDepth()
 
         // A fresh appearance gets a fresh acquisition clock, so the hint
@@ -839,7 +839,7 @@ public final class DBHScanViewModel: ObservableObject {
         state = isLiDARSupported ? .aligning : .manualEntry
     }
 
-    public func onDisappear() {
+    public func onDisappear(ownsSession: Bool = true) {
         snapshotCaptureTask?.cancel(); snapshotCaptureTask = nil
         pauseSegmentationFeed()
         clearLiveAutoLock()
@@ -862,7 +862,7 @@ public final class DBHScanViewModel: ObservableObject {
             captureSampleIndex = 0
             state = .aligning
         }
-        session.detach(client: arClientID)
+        if ownsSession { session.detach(client: arClientID) }
     }
 
     private func subscribeToDepth() {

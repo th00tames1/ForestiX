@@ -35,6 +35,12 @@ public struct FieldStudyExportReport: Codable,Sendable {
     public let applicationResultCount: Int
     public let issues: [FieldExportIssue]
     public let integrityPassed: Bool
+    public var distanceWarning: String? {
+        let bad = issues.filter { $0.code == "incomplete_distance_station" }
+        guard let first = bad.first else { return nil }
+        let place = first.path.split(separator:"/").suffix(2).joined(separator:"/")
+        return "ZIP retained. Incomplete DBH station: "+place+(bad.count > 1 ? " (+\(bad.count-1) more)." : ".")+" Not verified for analysis."
+    }
     public init(exportId: String,createdAt: String,measurementCount: Int,referenceCount: Int,rawBundleCount: Int,applicationResultCount: Int,issues: [FieldExportIssue]) {
         schema = 1; self.exportId = exportId; self.createdAt = createdAt; self.measurementCount = measurementCount; self.referenceCount = referenceCount
         self.rawBundleCount = rawBundleCount; self.applicationResultCount = applicationResultCount; self.issues = issues; integrityPassed = issues.isEmpty
@@ -137,6 +143,12 @@ public enum FieldStudyExport {
             try add("application/result_index.json",FieldStudyJSON.encoder().encode(results))
             let inventory = Dictionary(uniqueKeysWithValues: files.map { ($0.path,$0) })
             var audited = try audit(metadata: metadata,raw: raw,proofs: inventory,results: results)
+            for (name,root,_) in appDirectories where name == DistanceStationIntegrity.directory {
+                audited.issues += try DistanceStationIntegrity.audit(root:root,inventory:inventory)
+                let trees=try DistanceValidationLog.list(root)
+                for t in trees where t.issue != nil {audited.issues.append(.init("invalid_distance_metadata","application/"+name+"/"+t.id))}
+                try add("dbh_distance_validation.csv",Data(DistanceValidationLog.csv(trees).utf8))
+            }
             for (_,data) in applicationPayloads { if let json = try? JSONSerialization.jsonObject(with: data) { checkPhotos(json,proofs: inventory,issues: &audited.issues) } }
             for archived in audited.replacements { if let data = archived.snapshot.payloadJSON.data(using: .utf8),let json = try? JSONSerialization.jsonObject(with: data) { checkPhotos(json,proofs: inventory,issues: &audited.issues) } }
             for archived in audited.inventoryReplacements { if let data = archived.snapshot.payloadJSON.data(using: .utf8),let json = try? JSONSerialization.jsonObject(with: data) { checkPhotos(json,proofs: inventory,issues: &audited.issues) } }
@@ -410,6 +422,7 @@ public enum FieldStudyExport {
     audit.json reports integrity issues; a ZIP is NOT proof of analysis readiness.
     measurement_index.csv: displayed/captured result, NOT a replacement replay.
     reference_index.csv includes every original GT/comparison revision and unit.
+    dbh_distance_validation.csv joins 1–5 m stations to the latest D-tape and caliper diameters (cm) by session UUID. Blank numeric fields are missing, not zero; not_captured differs from a saved station with no Auto DBH. Earlier untyped references remain in legacy_reference_dbh_cm.
     field-study/ includes full protocol, scope, UI-flow and Undo snapshots.
     application/ contains application-store snapshots; formats are named by platform.
     Journal metadata is an atomic read-only snapshot. Application-store snapshots

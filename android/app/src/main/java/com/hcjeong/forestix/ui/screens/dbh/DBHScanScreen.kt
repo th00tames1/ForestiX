@@ -316,7 +316,9 @@ private const val TRUTH_NO_BUNDLE_OWNER = "no-bundle"
 /// ("dbh?chain=true"): Accept saves the diameter, skips the continuation
 /// dialog, and goes straight to Height on the same tree.
 @Composable
-fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
+fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
+    ownsCamera:Boolean=true,stationBusy:Boolean=false,
+    stationShutter:(@Composable androidx.compose.foundation.layout.BoxScope.(@Composable ()->Unit)->Unit)?=null) {
     val back = com.hcjeong.forestix.ui.rememberSafeBack(nav)
     val env = LocalAppEnvironment.current
     val context = LocalContext.current
@@ -333,7 +335,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
     // — over via PendingTreeNumber. Consume it once so the accepted reading
     // lands on the promised tree; otherwise pick the next free number (iOS
     // pendingTreeNumber parity).
-    val pendingLock = remember { PendingTreeNumber.consume() }
+    val pendingLock = remember { if(stationShutter==null)PendingTreeNumber.consume() else null }
     var pendingTree by remember {
         mutableStateOf(pendingLock?.number ?: env.history.suggestedNextTreeNumber)
     }
@@ -406,7 +408,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
 
     val settings by env.settings.state.collectAsStateWithLifecycle()
     val studyState by env.fieldStudy.state.collectAsStateWithLifecycle()
-    val recordAIInputs = settings.developerMode && settings.rawCaptureEnabled && studyState.configuration.preserveAiInputs
+    val recordAIInputs = stationShutter==null && settings.developerMode && settings.rawCaptureEnabled && studyState.configuration.preserveAiInputs
     val currentRecordAIInputs by rememberUpdatedState(recordAIInputs)
     // Project calibration — identity for plain quick-measure (iOS parity),
     // the active project's wall/cylinder fits when launched from the
@@ -847,7 +849,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
     // While armed the shared controller keeps the native u16 depth on each
     // acquired frame so a burst can be serialized for offline replay; reset
     // on leave so no other screen inherits the cost.
-    val rawCaptureArmed = settings.developerMode && settings.rawCaptureEnabled
+    val rawCaptureArmed = stationShutter==null && settings.developerMode && settings.rawCaptureEnabled
     // REF-COUNTED arm (see ArSessionHub.armRawDepth). A plain
     // `onDispose { controller.captureRawDepth = false }` used to disarm the
     // process-wide controller from the OUTGOING screen during the
@@ -2585,7 +2587,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
         // depthBlocked mid-session, detaching this host — which pauses the
         // shared session while the blocker is displayed (other screens'
         // attach/resume semantics unchanged).
-        if (!depthBlocked) ArCameraView(
+        if (!depthBlocked && ownsCamera) ArCameraView(
             controller,
             dbhMarkers,
             // The DBH scan is depth-only, so always prefer depth hits over
@@ -2599,7 +2601,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
             // overlay so the cruiser can see the boundary while measuring.
             plotOverlay = ArSessionHub.PlotOverlay.SUBDUED,
         )
-        if(!depthBlocked&&!hidingChromeForCapture&&!manualOpen&&!groundPlacementActive&&stage==Stage.AIMING){
+        if(stationShutter==null&&!depthBlocked&&!hidingChromeForCapture&&!manualOpen&&!groundPlacementActive&&stage==Stage.AIMING){
             FieldStudyCameraTargets(controller,canSelect=!accepting&&(CruiseCapture.isActive||pendingLock?.fieldTargetLocked!=true),capture=fieldCapture,
                 onSelect=if(!CruiseCapture.isActive&&pendingLock?.fieldTargetLocked==true)null else {id,label->
                     fieldTargetSwitch.request(id,label,researchTrueText.isNotEmpty()||metaNote.isNotEmpty()||metaDamage.isNotEmpty()||metaSpecies!=null||bhGuide.stage!=BreastHeightGuide.Stage.OFF){
@@ -2681,7 +2683,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
                 }
             }
         }
-        if ((adjustMode || (segmentationDroveTheBracket && liveStemGuideExtent != null)) && stage == Stage.AIMING && !groundPlacementActive) {
+        if (stationShutter==null && (adjustMode || (segmentationDroveTheBracket && liveStemGuideExtent != null)) && stage == Stage.AIMING && !groundPlacementActive) {
             Box(
                 Modifier
                     .fillMaxSize()
@@ -2753,7 +2755,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
             )
         }
 
-        if (!hidingChromeForCapture) MeasureBackButton { if (!accepting) back() }
+        if (!hidingChromeForCapture) MeasureBackButton { if (!accepting && !stationBusy) back() }
 
         // Plot mini-map — top-right, same row as the GPS badge: the active
         // cruise plot (ring + YOU + measured trees) or the quick sampling
@@ -2781,7 +2783,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
                     CruiseRoutes.editPlot(c.projectId.toString(), c.plotId.toString()))
             }
         } ?: { nav.navigate(Routes.SAMPLING) }
-        if (!hidingChromeForCapture) ScanPlotMiniMap(onEditPlot = if(pendingLock?.fieldTarget==null&&pendingLock?.fieldTargetLocked!=true)onEditPlot else null)
+        if (stationShutter==null && !hidingChromeForCapture) ScanPlotMiniMap(onEditPlot = if(pendingLock?.fieldTarget==null&&pendingLock?.fieldTargetLocked!=true)onEditPlot else null)
 
         // Top strip: GPS pill leading, the cruise tally target ("Tree #8", or
         // the cruiser's name for it) centred in what is left.
@@ -2839,7 +2841,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
         // for recording and the recorder is not actually armed. There is no
         // persistent REC pill — `armed` reads the hub's REAL ref-counted
         // arm (never the Settings wish) so that mismatch is still caught.
-        if (!hidingChromeForCapture) {
+        if (stationShutter==null && !hidingChromeForCapture) {
             RawCaptureBadge(
                 armed = ArSessionHub.rawDepthArmed,
                 requested = rawCaptureArmed,
@@ -3150,7 +3152,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
         // pill. Shutter flanks are Type and Auto/Adjust, so the ground
         // button stays centred here and remains the way to place
         // a base without letting go of the phone.
-        val showBhGuidePill = stage == Stage.AIMING && !depthBlocked &&
+        val showBhGuidePill = stationShutter==null && stage == Stage.AIMING && !depthBlocked &&
             !manualOpen && !hidingChromeForCapture
         val aboveBottomBlock: (@Composable () -> Unit)? =
             if (undoToast != null || showBhGuidePill) {
@@ -3214,7 +3216,14 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false) {
         // U2 — bottom-centre shutter row for the AIMING states: "Type"
         // left, shutter centre, "Adjust" right, the live DBH/distance
         // readouts in the strip directly above.
-        if (stage == Stage.AIMING && !depthBlocked && !hidingChromeForCapture && !manualOpen) {
+        if(stationShutter!=null && !depthBlocked){
+            stationShutter {
+                if(!adjustMode && segmentationOn)DbhLiveValueSlot {
+                    if(segmentationDroveTheBracket)LivePreviewBadge(adjustShown,adjustPreview?.locked==true,settings.unitSystem)
+                    else LivePreviewBadge(preview,locked,settings.unitSystem)
+                }
+            }
+        } else if (stage == Stage.AIMING && !depthBlocked && !hidingChromeForCapture && !manualOpen) {
             MeasureShutterBar(
                 // A SEGMENTED CAPTURE IS A BRACKET CAPTURE — the same two
                 // handles going into the same estimate, so it must go down

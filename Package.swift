@@ -127,7 +127,7 @@ let package = Package(
                 "AIBoundaryProvenance.swift", "ARKitSessionManager.swift",
                 "BoundaryAlignment.swift", "CircleFit/KasaFit.swift",
                 "CircleFit/RANSACCircle.swift", "CircleFit/TaubinFit.swift",
-                "DBHCameraSnapshot.swift", "DBHEstimator.swift",
+                "DBHCameraSnapshot.swift", "DBHDistanceSeries.swift", "DBHEstimator.swift",
                 "DBHMeasurementDepth.swift", "DistanceSmoother.swift",
                 "HeightEstimator.swift", "IMUHelpers.swift", "LiDARCalibration.swift",
                 "LiveAutoCadence.swift", "LiveStemTracking.swift", "PLYExporter.swift",

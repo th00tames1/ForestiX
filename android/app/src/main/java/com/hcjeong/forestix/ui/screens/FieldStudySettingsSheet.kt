@@ -114,7 +114,7 @@ fun FieldStudySettingsSheet(onDismiss:()->Unit) {
                 OutlinedButton(onClick={exporting=true;exportArtifact=null;message=null
                     scope.launch{try{
                         val artifact=FieldStudyExportApplication.build(context,env);exportArtifact=artifact
-                        message="Exported ${artifact.report.measurementCount} attempts, ${artifact.report.referenceCount} reference observations and ${artifact.report.rawBundleCount} raw bundles. Integrity issues: ${artifact.report.issues.size}. See audit.json."
+                        message=artifact.report.distanceWarning ?: "Exported ${artifact.report.measurementCount} attempts, ${artifact.report.referenceCount} reference observations and ${artifact.report.rawBundleCount} raw bundles. Integrity issues: ${artifact.report.issues.size}. See audit.json."
                     }catch(e:Exception){message="Export failed: ${e.message?:"Archive unavailable"}"}finally{exporting=false}}},
                     enabled=state.loaded&&!saving&&!exporting){Text(if(exporting)"Exporting…"else"Export records, raw and integrity audit")}
                 Text("Includes records and raw files. Missing files are listed in audit.json.",style=type.caption,color=colors.textSecondary)

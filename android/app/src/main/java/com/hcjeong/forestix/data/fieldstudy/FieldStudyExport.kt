@@ -24,6 +24,11 @@ data class FieldExportFileProof(val path:String,val bytes:Long,val sha256:String
 data class FieldStudyExportReport(val exportId:String,val createdAt:String,val measurementCount:Int,val referenceCount:Int,
     val rawBundleCount:Int,val applicationResultCount:Int,val issues:List<FieldExportIssue>){
     val integrityPassed get()=issues.isEmpty()
+    val distanceWarning:String? get(){
+        val bad=issues.filter{it.code=="incomplete_distance_station"};val first=bad.firstOrNull()?:return null
+        val place=first.path.split('/').takeLast(2).joinToString("/")
+        return "ZIP retained. Incomplete DBH station: "+place+(if(bad.size>1)" (+${bad.size-1} more)." else ".")+" Not verified for analysis."
+    }
     fun json()=buildJsonObject{put("schema",1);put("export_id",exportId);put("created_at",createdAt)
         put("measurement_count",measurementCount);put("reference_count",referenceCount);put("raw_bundle_count",rawBundleCount)
         put("application_result_count",applicationResultCount);put("integrity_passed",integrityPassed)
@@ -96,8 +101,14 @@ object FieldStudyExport {
                 check(raw==FieldExportFileTree.files(rawRoot)){"Raw files changed during export; retry after recording finishes"}
                 for((name,data) in applicationPayloads){fieldRequire(name.isNotEmpty()&&!name.contains('/')&&!name.contains('\\')&&name!="."&&name!="..","application export name");add("application/$name",data)}
                 add("application/result_index.json",JsonArray(results.map{it.json()}).toString().toByteArray(Charsets.UTF_8))
-                val audit=audit(metadata,raw,proofs.associateBy{it.path},results)
                 val proofByPath=proofs.associateBy{it.path}
+                val audit=audit(metadata,raw,proofByPath,results)
+                for((name,root,_) in directories)if(name==DistanceStationIntegrity.DIRECTORY){
+                    audit.issues+=DistanceStationIntegrity.audit(root,proofByPath)
+                    val trees=DistanceValidationLog.list(root)
+                    trees.filter{it.issue!=null}.forEach{audit.issues+=FieldExportIssue("invalid_distance_metadata","application/$name/${it.id}")}
+                    add("dbh_distance_validation.csv",DistanceValidationLog.csv(trees).toByteArray(Charsets.UTF_8))
+                }
                 for((_,data) in applicationPayloads)runCatching{Json.parseToJsonElement(data.toString(Charsets.UTF_8))}.getOrNull()?.let{checkPhotos(it,proofByPath,audit.issues)}
                 for(entry in audit.replacements)checkPhotos(Json.parseToJsonElement(entry.snapshot.payloadJSON),proofByPath,audit.issues)
                 for(entry in audit.inventoryReplacements)checkPhotos(Json.parseToJsonElement(entry.snapshot.payloadJSON),proofByPath,audit.issues)
@@ -276,6 +287,7 @@ cancelled, superseded, Undo, corrupt and partial records. No repair is run.
 audit.json reports integrity issues; a ZIP is NOT proof of analysis readiness.
 measurement_index.csv: displayed/captured result, NOT a replacement replay.
 reference_index.csv includes every original GT/comparison revision and unit.
+dbh_distance_validation.csv joins 1–5 m stations to the latest D-tape and caliper diameters (cm) by session UUID. Blank numeric fields are missing, not zero; not_captured differs from a saved station with no Auto DBH. Earlier untyped references remain in legacy_reference_dbh_cm.
 field-study/ includes full protocol, scope, UI-flow and Undo snapshots.
 application/ contains application-store snapshots; formats are named by platform.
 Journal metadata is an atomic read-only snapshot. Application-store snapshots

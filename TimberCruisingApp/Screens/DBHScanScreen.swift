@@ -139,7 +139,10 @@ public struct DBHScanScreen: View {
     /// Bridge that turns SwiftUI screen taps into world-space rays / hits
     /// against the live ARView; also the source of the camera pitch logged
     /// with every research row.
-    @StateObject private var raycaster = ARCenterRaycaster()
+    @StateObject private var raycaster: ARCenterRaycaster
+    private let ownsCamera: Bool
+    private let stationControls: (() -> AnyView)?
+    private let stationBusy: Bool
 
     /// BREAST-HEIGHT GUIDE (developer mode + Settings toggle) — the
     /// drawn answer to "how do you know that was read at breast height?".
@@ -329,7 +332,13 @@ public struct DBHScanScreen: View {
                 allowsFieldTargetSelection: Bool = true,
                 onSelectFieldTarget: ((String) async throws -> Void)? = nil,
                 initialSpeciesCode: String? = nil,
-                onEditPlot: (() -> Void)? = nil) {
+                onEditPlot: (() -> Void)? = nil,
+                ownsCamera: Bool = true, sharedRaycaster: ARCenterRaycaster? = nil,
+                stationBusy: Bool = false, stationControls: (() -> AnyView)? = nil) {
+        self.ownsCamera = ownsCamera
+        self.stationControls = stationControls
+        self.stationBusy = stationBusy
+        _raycaster = StateObject(wrappedValue: sharedRaycaster ?? ARCenterRaycaster())
         _viewModel = StateObject(wrappedValue: viewModel())
         // Seeded from the measure chooser's species control when it was used,
         // so the details chip already reads the species the cruiser picked at
@@ -455,13 +464,13 @@ public struct DBHScanScreen: View {
             // diameter answers the question for good. Height keeps it off
             // entirely. The subdued sampling-plot overlay (if a plot is
             // active) renders under the cylinder.
-            ARCameraView(manager: viewModel.session,
+            if ownsCamera { ARCameraView(manager: viewModel.session,
                          debugMeshOverlay: showsScanMesh,
                          sceneMarkers: plotOverlayMarkers
                              + bhGuideMarkers
                              + (bhGroundPlacementActive ? [] : cylinderMarkers),
                          raycaster: raycaster)
-                .ignoresSafeArea()
+                .ignoresSafeArea() }
 
             // TAP THE GROUND AT THE FOOT OF THE TREE.
             //
@@ -491,7 +500,7 @@ public struct DBHScanScreen: View {
 
             GeometryReader { geo in
                 ZStack {
-                    if !hidingChromeForCapture {
+                    if stationControls == nil, !hidingChromeForCapture {
                         VStack(spacing: 4) {
                             FieldScanIdentityBadge(coordinator: fieldCapture,kind: .dbh).allowsHitTesting(false)
                             FieldReferencePeek(capture: fieldCapture,kind: .dbh)
@@ -499,7 +508,7 @@ public struct DBHScanScreen: View {
                         }.frame(maxWidth: .infinity,maxHeight: .infinity,alignment: .top)
                             .padding(.top,110).zIndex(20)
                     }
-                    if isAiming, !hidingChromeForCapture, !bhGroundPlacementActive {
+                    if stationControls == nil, isAiming, !hidingChromeForCapture, !bhGroundPlacementActive {
                         FieldStudyCameraTargets(raycaster: raycaster,canSelect: allowsFieldTargetSelection,capture: fieldCapture,
                             onSelect: onSelectFieldTarget == nil ? nil : selectFieldTarget)
                     }
@@ -620,6 +629,7 @@ public struct DBHScanScreen: View {
                 // places and the guide row would sample the wrong height.
                 .ignoresSafeArea()
                 .coordinateSpace(name: Self.adjustSpaceName)
+                .allowsHitTesting(stationControls == nil)
             }
 
             // Everything below is 2D chrome — hidden as one block while
@@ -672,7 +682,7 @@ public struct DBHScanScreen: View {
                     // AR anchor marks its centre, so there is no ring to
                     // draw. Say that, and offer the one act that produces a
                     // centre worth drawing. See `plotCentreNeedsPin`.
-                    if showsPinCentreOffer {
+                    if stationControls == nil && showsPinCentreOffer {
                         PlotPinCentreCard(
                             failure: pinCentreFailure,
                             onPin: pinPlotCentre,
@@ -689,7 +699,7 @@ public struct DBHScanScreen: View {
                 // ADJUST (it's clear of the centre handles), hidden with the
                 // rest of the 2D chrome during the Accept snapshot blackout.
                 // The cruise border chip renders directly under the card.
-                if let info = miniMapInfo {
+                if stationControls == nil, let info = miniMapInfo {
                     VStack(spacing: 0) {
                         HStack {
                             Spacer()
@@ -711,7 +721,7 @@ public struct DBHScanScreen: View {
                 // Floating back button — full-bleed chrome exit (the system
                 // nav bar is hidden on the AR screens). In the cruise tally
                 // loop this is also the loop exit back to the cruise map.
-                MeasureBackButtonRow()
+                MeasureBackButtonRow().disabled(stationBusy)
 
                 // Bottom block (U2): while AIMING the camera-app shutter
                 // row sits bottom-centre — Type left, Adjust right — with
@@ -726,11 +736,14 @@ public struct DBHScanScreen: View {
                     if let saved = tallyToastLabel {
                         tallyUndoToast(saved)
                     }
-                    if isAiming {
+                    if isAiming && stationControls == nil {
                         autoMessageSlot
                     }
                     if bhGuideChromeVisible { bhGuideButton }
-                    if isAiming {
+                    if let stationControls {
+                        if isAiming && !viewModel.edgeAdjustActive { liveValueSlot }
+                        stationControls()
+                    } else if isAiming {
                         liveValueSlot
                         MeasureShutterRow(
                             showsShutter: showsCaptureButton,
@@ -928,12 +941,12 @@ public struct DBHScanScreen: View {
             seedBracketFromRememberedWidth()
             viewModel.edgeAdjustActive = true
             configureRawCapture()
-            fieldCapture.appeared()
+            if stationControls == nil { fieldCapture.appeared() }
             syncBreastHeightGuide()
             // A new measurement opens in AI Auto; Adjust remains available.
             // The existing timeout still returns a long-running Auto to Adjust.
             viewModel.stopSegmentationFeed()
-            viewModel.onAppear()
+            viewModel.onAppear(ownsSession: ownsCamera)
             viewModel.requestAutoAlignment()
         }
         // The wireframe's off-switch — see `showsScanMesh`. Latched, never
@@ -956,7 +969,7 @@ public struct DBHScanScreen: View {
             viewModel.stopSegmentationFeed()
             bhPlacementFailed = false
             bhLabelPoint = nil
-            viewModel.onDisappear()
+            viewModel.onDisappear(ownsSession: ownsCamera)
         }
         // CRUISE TALLY — the loop reuses this one screen and advances its
         // target without re-appearing, so the recording context has to follow
@@ -1174,8 +1187,8 @@ public struct DBHScanScreen: View {
             // no longer on screen, drain battery fast, and return
             // from background with a stale tracking state.
             switch phase {
-            case .active:     viewModel.onAppear()
-            case .inactive, .background: viewModel.onDisappear()
+            case .active:     viewModel.onAppear(ownsSession: ownsCamera)
+            case .inactive, .background: viewModel.onDisappear(ownsSession: ownsCamera)
             @unknown default: break
             }
         }
@@ -1271,6 +1284,7 @@ public struct DBHScanScreen: View {
     /// mode only; the VM no-ops recording when disabled). Called on appear,
     /// whenever the tally target changes, and again at every burst start.
     private func configureRawCapture() {
+        guard stationControls == nil else { viewModel.rawCaptureEnabled = false; return }
         fieldCapture.configure(store: fieldStudyStore,kind: .dbh,settings: settings,calibration: viewModel.calibration,context: [
             "application.mode": cruisePlotInfo != nil ? "cruise" : "quick",
             "application.project_id": projectID ?? "", "application.plot_id": (cruisePlotInfo?.plotID ?? quickPlotID)?.uuidString ?? "",
@@ -1776,7 +1790,7 @@ public struct DBHScanScreen: View {
 
     /// Placement controls are disabled throughout capture and result review.
     private var bhGuideChromeVisible: Bool {
-        guard !hidingChromeForCapture else { return false }
+        guard stationControls == nil, !hidingChromeForCapture else { return false }
         switch viewModel.state {
         case .idle, .aligning, .armed, .rejected: return true
         default: return false

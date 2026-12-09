@@ -28,7 +28,8 @@ object FieldStudyExportApplication {
                 "species-catalog.json" to JsonArray(env.speciesCatalog.state.value.records.map { it.json() }).toString().toByteArray(Charsets.UTF_8))
             val log=File(context.filesDir,"forestix_research_log.csv");val files=if(log.exists())listOf("research-log-original.csv" to log)else emptyList()
             FieldStudyExport.build(env.fieldStudy.archive,File(context.filesDir,"raw-captures"),results,payloads,File(context.cacheDir,"Exports/FieldStudy"),applicationFiles=files,
-                applicationDirectories=listOf("measure-photos" to File(context.filesDir,"measure-photos")))
+                applicationDirectories=listOf("measure-photos" to File(context.filesDir,"measure-photos"),
+                    com.hcjeong.forestix.sensors.DbhDistanceSeries.DIRECTORY.let{it to File(context.filesDir,it)}))
         }
     }
     fun uri(context:Context,artifact:FieldStudyExportArtifact)=FileProvider.getUriForFile(context,"${context.packageName}.fileprovider",artifact.file)

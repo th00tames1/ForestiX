@@ -65,6 +65,7 @@ object Routes {
     const val REFERENCE_LIBRARY = "referenceLibrary"
     /// Developer-only raw-capture replay console (Settings › Developer).
     const val RAW_CAPTURES = "rawCaptures"
+    const val DBH_DISTANCE_VALIDATION = "dbhDistanceValidation"
 }
 
 /// Required-string route argument; screens behind these routes are only
@@ -116,6 +117,7 @@ fun ForestixRoot() {
         composable(Routes.SETTINGS) { SettingsScreen(nav) }
         composable(Routes.REFERENCE_LIBRARY) { ReferenceLibraryScreen(nav) }
         composable(Routes.RAW_CAPTURES) { RawCapturesScreen(nav) }
+        composable(Routes.DBH_DISTANCE_VALIDATION) { com.hcjeong.forestix.ui.screens.dbh.DbhDistanceValidationScreen(nav) }
 
         // MARK: - Cruise mode (v3.1: a MODE of the map home, not a route —
         // only its pushed flows live in the graph)

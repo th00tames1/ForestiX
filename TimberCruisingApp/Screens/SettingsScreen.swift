@@ -22,6 +22,8 @@ import Models
 import Sensors
 
 public struct SettingsScreen: View {
+    @AppStorage(DBHDistanceSeries.heightPreference) private var distanceWalkHeight = false
+    @AppStorage(DBHDistanceSeries.modePreference) private var distanceFromMeasure = false
 
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var environment: AppEnvironment
@@ -477,6 +479,10 @@ public struct SettingsScreen: View {
                     }
                 }
                 .accessibilityIdentifier("settings.rawCaptureEnabled")
+                #if os(iOS)
+                Toggle("1–5 m DBH validation in Measure",isOn:$distanceFromMeasure)
+                if distanceFromMeasure { Toggle("Include height in DBH distance validation",isOn:$distanceWalkHeight) }
+                #endif
                 NavigationLink {
                     RawCapturesScreen()
                 } label: {

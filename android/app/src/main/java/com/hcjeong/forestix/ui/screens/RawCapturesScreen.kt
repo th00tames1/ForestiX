@@ -303,7 +303,7 @@ fun RawCapturesScreen(nav: NavController) {
                         exporting=true;exportError=null;exportNotice=null
                         scope.launch{try{
                             val artifact=FieldStudyExportApplication.build(context,env)
-                            exportNotice="Exported ${artifact.report.measurementCount} attempts and ${artifact.report.rawBundleCount} raw bundles. Integrity issues: ${artifact.report.issues.size}. See audit.json."
+                            exportNotice=artifact.report.distanceWarning ?: "Exported ${artifact.report.measurementCount} attempts and ${artifact.report.rawBundleCount} raw bundles. Integrity issues: ${artifact.report.issues.size}. See audit.json."
                             shareFile(context,FieldStudyExportApplication.uri(context,artifact),"application/zip")
                         }catch(e:Exception){exportError=e.message?:"Export failed."}finally{exporting=false}}
                     }

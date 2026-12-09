@@ -404,7 +404,7 @@ public struct RawCapturesScreen: View {
             defer { isExporting = false }
             do {
                 let artifact = try await FieldStudyExportApplication.build(environment: environment)
-                exportNotice = "Exported \(artifact.report.measurementCount) attempts and \(artifact.report.rawBundleCount) raw bundles. Integrity issues: \(artifact.report.issues.count). See audit.json."
+                exportNotice = artifact.report.distanceWarning ?? "Exported \(artifact.report.measurementCount) attempts and \(artifact.report.rawBundleCount) raw bundles. Integrity issues: \(artifact.report.issues.count). See audit.json."
                 completeExportURL = artifact.url // System ShareLink supplies the iPad presentation anchor.
             } catch { exportError = error.localizedDescription }
         }

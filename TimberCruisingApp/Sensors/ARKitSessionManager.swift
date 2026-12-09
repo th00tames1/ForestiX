@@ -445,6 +445,7 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
     }
 
     public nonisolated var currentViewportRevision: UInt64 { viewport.withLock { $0.revision } }
+    public nonisolated var captureViewportSize: CGSize { viewport.withLock { $0.size } }
     public func invalidateViewport() {
         viewport.withLock { $0.size = .zero; $0.revision &+= 1 }
         latestDepthFrame = nil
@@ -786,10 +787,12 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
 
     /// Shutter-only acquisition. Convert depth and copy RGB from ONE ARFrame;
     /// do not combine a published (older) depth frame with current camera RGB.
-    public func captureDBHSnapshot() -> DBHCameraSnapshot? {
+    public func captureDBHSnapshot(requireSceneDepth: Bool = false) -> DBHCameraSnapshot? {
         guard hasLiveFrame, let frame = session.currentFrame,
               case .normal = frame.camera.trackingState,
               ProcessInfo.processInfo.systemUptime - frame.timestamp <= 0.25 else { return nil }
+        // Distance-study records promise native scene depth, not a smoothed fallback.
+        guard !requireSceneDepth || frame.sceneDepth != nil else { return nil }
         let vp = viewport.withLock { $0 }
         guard let depth = Self.convert(frame: frame, viewportSize: vp.size,
             orientation: vp.orientation, viewportRevision: vp.revision), let map = depth.viewMapping else { return nil }
@@ -1119,7 +1122,7 @@ public final class ARKitSessionManager: ObservableObject {
     public func heightReference(id: UUID, timestamp: TimeInterval) -> SIMD3<Float>? { nil }
     public func currentCameraPixelBuffer() -> CVPixelBuffer? { nil }
     public func currentCameraInputSnapshot() -> RawCameraInput? { nil }
-    public func captureDBHSnapshot() -> DBHCameraSnapshot? { nil }
+    public func captureDBHSnapshot(requireSceneDepth: Bool = false) -> DBHCameraSnapshot? { nil }
     public func currentCameraImageJPEG(quality: Double = 0.8) -> Data? { nil }
     public func currentCameraImageJPEGSnapshot(quality: Double = 0.8) -> RawCameraJPEG? { nil }
     public var trackingStayedNormal: Bool { false }

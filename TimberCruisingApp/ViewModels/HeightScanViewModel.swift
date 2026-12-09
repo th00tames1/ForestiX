@@ -129,63 +129,18 @@ public final class HeightScanViewModel: ObservableObject {
     /// reference left to compute d_h against, so the aim taps refuse.
     @Published public private(set) var anchorLost: Bool = false
 
-    /// A fast observation is quarantined. Only a confirmed or unresolved
-    /// discontinuity latches a retake; a verified one-frame return does not.
-    ///
-    /// FIELD ROUND 10 — THE RUNAWAY ANCHOR. The cruiser stands still and
-    /// "Walked back" climbs; sometimes the sphere leaves the screen within a
-    /// second of being placed. Neither the trunk anchor nor the marker path is
-    /// the cause — both already refuse anything but `.normal`
-    /// (`trackedWorldAnchorPosition`), and the markers are plain
-    /// `AnchorEntity(world:)` at coordinates this class publishes, never
-    /// RealityKit-pinned to an `ARAnchor` and never re-parented onto a plane.
-    /// What runs away is the CAMERA.
-    ///
-    /// `trackingLive` treats `.limited(.insufficientFeatures)` and
-    /// `.limited(.excessiveMotion)` as non-dropouts — deliberately, because
-    /// they cover most of a real walk-off under canopy and ARKit's pose stays
-    /// CONTINUOUS through them. Continuous is not the same as correct. With no
-    /// visual constraint ARKit falls back on the IMU, and a double-integrated
-    /// accelerometer bias is metres out within seconds: a motionless phone
-    /// aimed at featureless bark or bright canopy produces a smoothly rising
-    /// camera position, which is a smoothly rising "Walked back" and a sphere
-    /// sweeping off the screen. Android cannot show this because
-    /// `ArController.trackingFrame()` requires TRACKING, and ARCore reports
-    /// PAUSED for exactly these conditions — so its readouts hold instead.
-    ///
-    /// This is a PHYSICAL plausibility gate, not a second tracking latch: a
-    /// cruiser walking backwards through a stand does not exceed
-    /// `maxCameraSpeedMPS`, so anything that does is the world frame moving,
-    /// not the cruiser. It also catches the other half of the report — the
-    /// relocalization re-fit, which lands as a one-frame position jump because
-    /// `currentCameraWorldPosition` keeps publishing through `.limited`.
-    @Published private var poseVerdict = CameraPoseSpeedGuard.Verdict.ignored
-    public var poseJumped: Bool { poseVerdict == .retake }
-    public var poseChecking: Bool { poseVerdict == .checking }
-    public static let poseCheckingText = "Stay here and hold steady while the distance is checked."
-
-    /// Ceiling on how fast the camera may move and still be a person on foot.
-    ///
-    /// 4.0 m/s is 14.4 km/h — roughly a run, and about four times a cruiser's
-    /// backwards walking pace. It clears every ordinary hand movement by a
-    /// wide margin (raising the phone overhead is ~1.7 m/s, a quick pivot
-    /// ~1.5 m/s) while the failures it exists for are far above it: an
-    /// IMU-only runaway passes several m/s within its first second, and a
-    /// relocalization re-fit lands metres inside one frame interval, i.e.
-    /// tens of m/s. Same value on Android.
-    public static let maxCameraSpeedMPS = CameraPoseSpeedGuard.maximumSpeedMetersPerSecond
-    private var poseSpeedGuard = CameraPoseSpeedGuard()
+    // Keep the historical classifier only for developer raw diagnostics.
+    // A usability decision must not depend on its motion or recovery verdict.
+    private var poseDiagnostics = CameraPoseSpeedGuard()
 
     /// Walk-off integrity copy. Byte identical to the Android
     /// HeightScanScreen.kt constants of the same names.
     public static let trackingLostNow =
-        "Tracking lost — hold still until the camera picks the scene back up. The distance is frozen, not restarted."
+        "Camera tracking unavailable — distance paused."
     public static let trackingDroppedDuringWalkText =
         "Tracking was interrupted during the walk."
     public static let anchorLostText =
         "The trunk anchor is gone — the camera couldn't hold it. Tap Retake and anchor the trunk again."
-    public static let poseJumpedText =
-        "The camera's position jumped — the distance is frozen, not restarted, and can't be trusted from here. Tap Retake and anchor the trunk again."
     /// The refusal for "the tap was legitimate, but ARKit has no world pose to
     /// serve it from". Every "+" on this screen that needs a camera position
     /// says THIS, and says it out loud — a tap that quietly does nothing is
@@ -195,7 +150,7 @@ public final class HeightScanViewModel: ObservableObject {
     /// to repeat it verbatim; byte identical to the Android sibling's
     /// `CAMERA_NOT_READY`, which is used at the matching taps there.
     public static let cameraNotReadyText =
-        "The camera hasn't got its bearings yet — hold still for a second, then tap + again."
+        "Camera tracking unavailable. Aim and tap + again."
 
     /// Fallback for REQ-HGT-006. Non-empty only in `.manualEntry`.
     @Published public var manualHeightM: String = ""
@@ -442,23 +397,17 @@ public final class HeightScanViewModel: ObservableObject {
         // depth-frame camera pose) + mesh raycasts; no VIO feature
         // stream. Applied with no reset options — anchors survive.
         session.attach(client: arClientID, configuration: .heightScan)
-        // Check native observations, not just the slower depth/readout stream:
-        // two bad successive frames must never masquerade as one outlier.
         walkPoseCancellable = session.$cameraPositionTimestamp.dropFirst().sink { [weak self] t in
-            guard let self, self.state == .walking || self.state == .aimBaseArmed || self.state == .aimTopArmed else { return }
-            if let t, let p = self.session.currentCameraWorldPosition {
-                _ = self.observePose(position: p, timestamp: t)
-            } else {
-                _ = self.poseSpeedGuard.interrupt(); self.publishPoseVerdict()
-            }
+            guard let self, self.rawIMU != nil,
+                  self.state == .walking || self.state == .aimBaseArmed || self.state == .aimTopArmed else { return }
+            self.recordPoseDiagnostics(timestamp: t)
         }
         subscribeToDepth()
     }
 
     public func onDisappear() {
         walkPoseCancellable?.cancel(); walkPoseCancellable = nil
-        _ = poseSpeedGuard.interrupt()
-        publishPoseVerdict()
+        poseDiagnostics.reset()
         rawScreenActive = false
         updateInertialRecording()
         session.detach(client: arClientID)
@@ -500,13 +449,11 @@ public final class HeightScanViewModel: ObservableObject {
                 // silently restarting the walked distance is the one outcome
                 // this screen must never produce (field round 9).
                 //
-                // Only measured, admitted positions reach the walk panel.
-                // Predicted positions are never published or used for a tap.
-                guard self.trackingLive, !self.poseJumped else { return }
                 let pose = frame.cameraPoseWorld
                 let standing = SIMD3<Float>(pose.columns.3.x,
                                             pose.columns.3.y,
                                             pose.columns.3.z)
+                guard standing.x.isFinite, standing.y.isFinite, standing.z.isFinite else { return }
                 // Always remember where the cruiser is; publish the walk
                 // panel at `liveHintMinIntervalSec`. `updateLiveHint` writes
                 // three `@Published` distances, and doing that on every depth
@@ -539,7 +486,7 @@ public final class HeightScanViewModel: ObservableObject {
     /// `anchorPointWorld` — which both aim taps compute d_h from, and which
     /// places the anchor sphere — follows the tree instead of the world frame
     /// as it stood at the raycast. And it latches tracking loss, both live
-    /// (`trackingLive`, for the "hold still" status line) and for the whole
+    /// (`trackingLive`, for the paused distance status line) and for the whole
     /// measurement (`trackingDroppedDuringWalk`, which the result panel
     /// repeats at the moment the cruiser decides whether to keep the number).
     private func observeWalkIntegrity(frame: ARDepthFrame) -> Bool {
@@ -662,40 +609,27 @@ public final class HeightScanViewModel: ObservableObject {
             && !session.isRelocalizing
         if trackingLive != live { trackingLive = live }
         if !live, !trackingDroppedDuringWalk { trackingDroppedDuringWalk = true }
-        let c = frame.cameraPoseWorld.columns.3
-        guard state == .walking || state == .aimBaseArmed || state == .aimTopArmed else { return true }
-        return observePose(position: SIMD3<Float>(c.x,c.y,c.z), timestamp: frame.timestamp)
+        if live, anchorFailureReason == Self.cameraNotReadyText,
+           let id = trunkAnchorID, session.heightReference(id: id, timestamp: frame.timestamp) != nil {
+            anchorFailureReason = nil
+        }
+        return live
     }
 
-    /// The physical plausibility half of walk-off integrity — see `poseJumped`
-    /// for why a tracking latch alone cannot catch this.
-    ///
-    /// Keep each position paired with its own sensor-frame timestamp. Main
-    /// actor delivery can bunch up after a UI stall; processing-time deltas
-    /// incorrectly turned an ordinary walk into a permanent pose-jump refusal.
-    private func observePose(position: SIMD3<Float>, timestamp: TimeInterval, forTap: Bool = false) -> Bool {
+    private func recordPoseDiagnostics(timestamp: TimeInterval?) {
+        let prior = poseDiagnostics.state
         let verdict: CameraPoseSpeedGuard.Verdict
-        if session.trackingStatus == .notAvailable || session.isRelocalizing {
-            verdict = poseSpeedGuard.interrupt()
+        if let timestamp, let position = session.currentCameraWorldPosition,
+           session.trackingStatus != .notAvailable, !session.isRelocalizing {
+            let anchor = trunkAnchorID.flatMap { session.heightReference(id: $0, timestamp: timestamp) }
+            verdict = poseDiagnostics.observe(position: position, timestamp: timestamp, trackedAnchor: anchor)
         } else {
-            let a = trunkAnchorID.flatMap { session.heightReference(id: $0, timestamp: timestamp) }
-            verdict = poseSpeedGuard.observe(position: position, timestamp: timestamp, trackedAnchor: a)
-            if forTap, verdict == .usable, let a, anchorPointWorld != a { anchorPointWorld = a }
+            verdict = poseDiagnostics.interrupt()
         }
-        publishPoseVerdict(timestamp: timestamp)
-        return verdict == .usable
-    }
-
-    private func publishPoseVerdict(timestamp: TimeInterval? = nil) {
-        guard poseVerdict != poseSpeedGuard.state else { return }
-        let prior = poseVerdict
-        poseVerdict = poseSpeedGuard.state
-        if poseVerdict == .checking { rawIMU?.mark("walk_pose_checking", arTimestamp: timestamp) }
-        if prior == .checking && poseVerdict == .usable { rawIMU?.mark("walk_pose_recovered", arTimestamp: timestamp) }
-        if poseVerdict == .retake { rawIMU?.mark("walk_pose_retake", arTimestamp: timestamp) }
-        if !poseChecking, anchorFailureReason == Self.poseCheckingText {
-            anchorFailureReason = poseJumped ? Self.poseJumpedText : nil
-        }
+        guard verdict != prior else { return }
+        if verdict == .checking { rawIMU?.mark("walk_pose_checking", arTimestamp: timestamp) }
+        if prior == .checking && verdict == .usable { rawIMU?.mark("walk_pose_recovered", arTimestamp: timestamp) }
+        if verdict == .retake { rawIMU?.mark("walk_pose_retake", arTimestamp: timestamp) }
     }
 
     /// Accumulate 5 Hz camera poses from anchor to compute (developer mode
@@ -777,25 +711,30 @@ public final class HeightScanViewModel: ObservableObject {
     /// frame that is being re-fitted and will jump. `.limited` for the other
     /// two reasons still returns a position: it is degraded, not absent, and
     /// it covers most of a real walk-off under canopy.
-    private func currentCameraTranslation(validateHeightPose: Bool = false) -> SIMD3<Float>? {
+    private func currentCameraTranslation(matchTrunkAnchor: Bool = false) -> SIMD3<Float>? {
         guard session.trackingStatus != .notAvailable,
-              !session.isRelocalizing else {
-            if validateHeightPose { _ = poseSpeedGuard.interrupt(); publishPoseVerdict() }
-            return nil
+              !session.isRelocalizing else { return nil }
+        func matchAnchor(at timestamp: TimeInterval) -> Bool {
+            guard matchTrunkAnchor else { return true }
+            guard let id = trunkAnchorID else { return anchorPointWorld != nil }
+            guard let anchor = session.heightReference(id: id, timestamp: timestamp),
+                  anchor.x.isFinite, anchor.y.isFinite, anchor.z.isFinite else { return false }
+            if anchorPointWorld != anchor { anchorPointWorld = anchor }
+            return true
         }
         let now = nowForPitchBuffer()
         if let p = session.currentCameraWorldPosition,
            let timestamp = session.cameraPositionTimestamp,
            HeightSampleFreshness.isRecent(ageSeconds: now - timestamp),
-           p.x.isFinite, p.y.isFinite, p.z.isFinite {
-            return !validateHeightPose || observePose(position: p, timestamp: timestamp, forTap: true) ? p : nil
+           p.x.isFinite, p.y.isFinite, p.z.isFinite, matchAnchor(at: timestamp) {
+            return p
         }
         if let frame = session.latestDepthFrame,
            HeightSampleFreshness.isRecent(ageSeconds: now - frame.timestamp) {
             let c = frame.cameraPoseWorld.columns.3
             guard c.x.isFinite, c.y.isFinite, c.z.isFinite else { return nil }
             let p = SIMD3<Float>(c.x, c.y, c.z)
-            return !validateHeightPose || observePose(position: p, timestamp: frame.timestamp, forTap: true) ? p : nil
+            return matchAnchor(at: frame.timestamp) ? p : nil
         }
         return nil
     }
@@ -839,12 +778,7 @@ public final class HeightScanViewModel: ObservableObject {
         trackingLive = true
         trackingDroppedDuringWalk = false
         anchorLost = false
-        poseSpeedGuard.reset()
-        if trunkAnchorID != nil, session.currentCameraWorldPosition == standingPointWorld,
-           let t = session.cameraPositionTimestamp, HeightSampleFreshness.isRecent(ageSeconds: nowForPitchBuffer()-t) {
-            _ = poseSpeedGuard.observe(position: standingPointWorld, timestamp: t, trackedAnchor: anchorPointWorld)
-        }
-        publishPoseVerdict()
+        poseDiagnostics.reset()
         anchorPoseStaleSince = nil
         lastMissingAnchorFrame = nil
         // Freeze the walk-panel reference values: "Initial dist" is the
@@ -906,7 +840,6 @@ public final class HeightScanViewModel: ObservableObject {
     /// top-then-base, so we arm the BASE aim first.
     public func continueToAimTop() {
         guard mayContinueFieldCapture() else { return }
-        guard !poseChecking, !poseJumped else { return }
         guard state == .walking, anchorPointWorld != nil else { return }
         // d_h freezes here, so it has to be the distance AT THE TAP. The walk
         // panel is published at 10 Hz; the standing point behind it is
@@ -925,7 +858,6 @@ public final class HeightScanViewModel: ObservableObject {
                             aimedAtWorld: SIMD3<Float>? = nil) {
         guard mayContinueFieldCapture() else { return }
         guard state == .walking || state == .aimBaseArmed, anchorPointWorld != nil else { return }
-        guard !poseChecking, !poseJumped else { return }
         guard let median = resilientMedianPitch(tapTime: tapTime) else {
             anchorFailureReason = "A recent camera angle is required. Aim again, then tap +."
             return
@@ -957,7 +889,6 @@ public final class HeightScanViewModel: ObservableObject {
         guard state == .aimTopArmed, anchorPointWorld != nil,
               alphaBaseRad != nil, standingPointWorldAtAimTop != nil
         else { return }
-        guard !poseChecking, !poseJumped else { return }
         guard let median = resilientMedianPitch(tapTime: tapTime) else {
             anchorFailureReason = "A recent camera angle is required. Aim again, then tap +."
             return
@@ -1099,15 +1030,6 @@ public final class HeightScanViewModel: ObservableObject {
             anchorFailureReason = Self.anchorLostText
             return
         }
-        // A pose that has already run away leaves d_h frozen at whatever it
-        // read before the runaway, which is not the distance the cruiser is
-        // standing at. Same shape of refusal as the lost anchor, and for the
-        // same reason: the stale number would still produce a confident
-        // -looking height (field round 10).
-        guard !poseJumped else {
-            anchorFailureReason = Self.poseJumpedText
-            return
-        }
         // HOW FAR THE INSTRUMENT MOVED between the two sightings.
         //
         // The §7.2 tangent formula assumes both angles were taken from ONE
@@ -1136,8 +1058,8 @@ public final class HeightScanViewModel: ObservableObject {
         // point was locked at the base tap and is never re-fitted, so a re-fit
         // in between rescales H by whatever it moved. Same sentence as the base
         // tap and the anchor tap, and the same one Android shows.
-        guard let now = currentCameraTranslation(validateHeightPose: true) else {
-            anchorFailureReason = poseJumped ? Self.poseJumpedText : poseChecking ? Self.poseCheckingText : Self.cameraNotReadyText
+        guard let now = currentCameraTranslation(matchTrunkAnchor: true) else {
+            anchorFailureReason = Self.cameraNotReadyText
             return
         }
         if [screenCenterHit,anchorPointWorld].compactMap({ $0 }).contains(where: {
@@ -1165,17 +1087,13 @@ public final class HeightScanViewModel: ObservableObject {
                 onFieldCaptureEvent?(.stageRefused(id: measurementId,stage: "base",reason: anchorFailureReason ?? "base_sighting_unavailable"))
             }
         }
-        // Same two refusals as the top aim — see `captureTopNow`.
+        // Same live anchor and pose requirements as the top aim.
         guard !anchorLost else {
             anchorFailureReason = Self.anchorLostText
             return
         }
-        guard !poseJumped else {
-            anchorFailureReason = Self.poseJumpedText
-            return
-        }
-        guard let p = currentCameraTranslation(validateHeightPose: true) else {
-            anchorFailureReason = poseJumped ? Self.poseJumpedText : poseChecking ? Self.poseCheckingText : Self.cameraNotReadyText
+        guard let p = currentCameraTranslation(matchTrunkAnchor: true) else {
+            anchorFailureReason = Self.cameraNotReadyText
             return
         }
         if [screenCenterHit,anchorPointWorld].compactMap({ $0 }).contains(where: {
@@ -1236,8 +1154,7 @@ public final class HeightScanViewModel: ObservableObject {
         trackingLive = true
         trackingDroppedDuringWalk = false
         anchorLost = false
-        poseSpeedGuard.reset()
-        publishPoseVerdict()
+        poseDiagnostics.reset()
         anchorPoseStaleSince = nil
         alphaTopRad = nil
         alphaBaseRad = nil

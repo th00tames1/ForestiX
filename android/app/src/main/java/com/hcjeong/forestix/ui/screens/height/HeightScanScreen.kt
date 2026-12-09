@@ -202,32 +202,12 @@ private const val TRUTH_NO_BUNDLE_OWNER = "no-bundle"
 /// is happening AND remembered afterwards — a distance that restarts without
 /// saying so is the one thing this screen must never do.
 private const val TRACKING_LOST_NOW =
-    "Tracking lost — hold still until the camera picks the scene back up. The distance is frozen, not restarted."
+    "Camera tracking unavailable — distance paused."
 private const val TRACKING_DROPPED_DURING_WALK =
     "Tracking was interrupted during the walk."
 private const val ANCHOR_LOST =
     "The trunk anchor is gone — the camera couldn't hold it. Tap Retake and anchor the trunk again."
 
-/// Field round 10 — the runaway anchor. Byte identical to the iOS
-/// `HeightScanViewModel.poseJumpedText`.
-///
-/// THE REPORT WAS IOS-ONLY and the cause is worth recording here anyway,
-/// because the gate is not. On iOS `trackingLive` accepts
-/// `.limited(.insufficientFeatures)` and `.limited(.excessiveMotion)` as
-/// non-dropouts, so a motionless phone whose VIO has nothing to lock onto
-/// dead-reckons off the IMU and the camera position walks away on its own —
-/// "Walked back" climbing while the cruiser stands still. ARCore reports
-/// PAUSED for those same conditions and `trackingFrame()` refuses it, which is
-/// why the readouts here hold instead and Android never showed the runaway.
-///
-/// What Android IS exposed to is the other half: a relocalization re-fits the
-/// world frame, and `standingAtAnchor` is a raw Vec3 in the frame as it stood
-/// at anchoring, so the displacement across the re-fit is not a walk. A
-/// cruiser on foot cannot exceed CameraPoseSpeedGuard's limit, so anything that does
-/// is the world moving under the measurement, not the cruiser — and a distance
-/// the app cannot stand behind freezes and says so rather than counting on.
-private const val POSE_JUMPED =
-    "The camera's position jumped — the distance is frozen, not restarted, and can't be trusted from here. Tap Retake and anchor the trunk again."
 
 /// ANDROID-ONLY, deliberately — the three constants above are byte-identical
 /// to their iOS siblings and this one has none, which is worth saying out loud
@@ -238,7 +218,7 @@ private const val POSE_JUMPED =
 /// the raw hit point still standing in, so there is no branch to write the
 /// sentence into. If iOS ever gains one, this exact string is the one to use.
 private const val ANCHOR_NOT_PLACED =
-    "Couldn't pin the trunk — hold still for a second, then tap + again."
+    "Couldn't pin the trunk. Aim and tap + again."
 
 /// The refusal for "the tap was legitimate, but ARCore has no world pose to
 /// serve it from" — every pose reader here returns null off a non-TRACKING
@@ -247,7 +227,7 @@ private const val ANCHOR_NOT_PLACED =
 /// it once as `HeightScanViewModel.cameraNotReadyText` and uses it at the
 /// matching taps (anchor, aim base, aim top).
 private const val CAMERA_NOT_READY =
-    "The camera hasn't got its bearings yet — hold still for a second, then tap + again."
+    "Camera tracking unavailable. Aim and tap + again."
 
 /// `chainedFromDiameter` = this session was opened AUTOMATICALLY by the
 /// cruise tally right after a diameter was accepted (field report F10). It is
@@ -368,7 +348,7 @@ fun HeightScanScreen(
         return hit
     }
     // Walk-off integrity. `trackingLive` is the CURRENT camera state (drives
-    // the live "hold still" line); `trackingDropped` latches for the whole
+    // the live paused-distance line); `trackingDropped` latches for the whole
     // measurement, because a dropout that has since recovered still means the
     // camera did not see part of the walk that set d_h. `anchorLost` is the
     // fatal one: ARCore stopped the trunk anchor, so there is nothing left to
@@ -376,29 +356,23 @@ fun HeightScanScreen(
     var trackingLive by remember { mutableStateOf(true) }
     var trackingDropped by remember { mutableStateOf(false) }
     var anchorLost by remember { mutableStateOf(false) }
-    // One-frame quarantine or a latched retake. Only USABLE may drive a measurement.
-    var poseState by remember { mutableStateOf(Verdict.IGNORED) }
-    val poseSpeedGuard = remember { CameraPoseSpeedGuard() }
-    val checkingText = "Stay here and hold steady while the distance is checked."
     var result by remember { mutableStateOf<HeightResult?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     val rawCaptureArmed = settings.developerMode && settings.rawCaptureEnabled
     val rawIMU = remember(rawCaptureArmed) { if (rawCaptureArmed) com.hcjeong.forestix.sensors.RawIMUCapture(context) else null }
-    fun publishPoseState(timestamp: Long? = null) {
-        if (poseState == poseSpeedGuard.state) return
-        val prior = poseState
-        poseState = poseSpeedGuard.state
-        if (poseState == Verdict.CHECKING) rawIMU?.mark("walk_pose_checking", timestamp)
-        if (prior == Verdict.CHECKING && poseState == Verdict.USABLE) rawIMU?.mark("walk_pose_recovered", timestamp)
-        if (poseState == Verdict.RETAKE) rawIMU?.mark("walk_pose_retake", timestamp)
-        if (poseState != Verdict.CHECKING && failure == checkingText)
-            failure = if (poseState == Verdict.RETAKE) POSE_JUMPED else null
-    }
-    fun checkPose(s: ArController.HeightCameraSnapshot?): Verdict {
-        val v = if (s == null) poseSpeedGuard.interrupt()
-            else poseSpeedGuard.observe(s.position, s.timestampNanos / 1e9, s.trackedTrunk)
-        publishPoseState(s?.timestampNanos)
-        return v
+    // Raw diagnostics still record tracking transitions, but never drive the UI or a capture.
+    val poseDiagnostics = remember(rawCaptureArmed) { if (rawCaptureArmed) CameraPoseSpeedGuard() else null }
+    fun recordPoseDiagnostics(s: ArController.HeightCameraSnapshot?) {
+        val diagnostics = poseDiagnostics ?: return
+        val prior = diagnostics.state
+        val verdict = if (s == null) diagnostics.interrupt()
+            else diagnostics.observe(s.position, s.timestampNanos / 1e9, s.trackedTrunk)
+        if (verdict != prior) {
+            val timestamp = s?.timestampNanos
+            if (verdict == Verdict.CHECKING) rawIMU?.mark("walk_pose_checking", timestamp)
+            if (prior == Verdict.CHECKING && verdict == Verdict.USABLE) rawIMU?.mark("walk_pose_recovered", timestamp)
+            if (verdict == Verdict.RETAKE) rawIMU?.mark("walk_pose_retake", timestamp)
+        }
     }
 
     // Manual height entry (typed metres) — iOS .manualEntry state.
@@ -446,9 +420,12 @@ fun HeightScanScreen(
     var rawResumed by remember(rawLifecycleOwner) {
         mutableStateOf(rawLifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
     }
-    val monitoringWalk = rawResumed && (stage == Stage.WALKING || stage == Stage.AIM_BASE || stage == Stage.AIM_TOP)
+    val monitoringWalk = rawCaptureArmed && rawResumed &&
+        (stage == Stage.WALKING || stage == Stage.AIM_BASE || stage == Stage.AIM_TOP)
     DisposableEffect(controller, monitoringWalk, rawIMU) {
-        val listener: (ArController.HeightCameraSnapshot?) -> Unit = { checkPose(it); Unit }
+        val listener: (ArController.HeightCameraSnapshot?) -> Unit = { s ->
+            recordPoseDiagnostics(s?.takeIf { it.trackingNormal })
+        }
         if (monitoringWalk) controller.heightPoseObserver = listener
         onDispose { if (controller.heightPoseObserver === listener) controller.heightPoseObserver = null }
     }
@@ -457,8 +434,7 @@ fun HeightScanScreen(
             rawResumed = rawLifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
             if (!rawResumed) {
                 anchorAimOk = false
-                poseSpeedGuard.interrupt()
-                publishPoseState()
+                poseDiagnostics?.interrupt()
             }
         }
         rawLifecycleOwner.lifecycle.addObserver(observer)
@@ -698,26 +674,24 @@ fun HeightScanScreen(
             // NO BANNER HERE. `MeasureTopChrome.instruction` is already showing
             // TRACKING_LOST_NOW for exactly this state, and posting
             // TRACKING_DROPPED_DURING_WALK into the dismissible failure slot
-            // put two different instructions on screen at once — one saying
-            // hold still, the other saying retake. The dropout is remembered
+            // put two different instructions on screen at once. The dropout is remembered
             // and stated where it can be acted on: on the RESULT panel, when
             // the cruiser decides whether to keep the number, which is what
             // iOS does and the only place the string appears there.
             val tracking = controller.trackingOk()
             trackingLive = tracking
             if (!tracking && !trackingDropped) trackingDropped = true
-            // Recheck this exact sampled frame. The native observer sees the
-            // intervening frames even when the 10 Hz readout doesn't.
-            val poseSample = controller.heightCameraSnapshot()
-            val checked = if (stage == Stage.COMPUTED) Verdict.IGNORED else checkPose(if (tracking) poseSample else null)
-            // Never re-read the camera between admitting its pose and
-            // computing distance, and never substitute a prediction.
-            if (stage == Stage.WALKING && poseSample != null && checked == Verdict.USABLE) {
-                val p = poseSample.position
-                fun horizontal(a: Vec3) = kotlin.math.hypot(p.x-a.x, p.z-a.z)
-                poseSample.trackedTrunk?.let { trunk ->
-                    dhLive = horizontal(trunk)
-                    initialStandingOffset?.let { walkedLive = horizontal(trunk + it) }
+            // Use the camera and trunk from the same fresh, tracked frame.
+            // Don't hold a previous range because the phone moved or tilted.
+            val poseSample = if (tracking) controller.heightCameraSnapshot() else null
+            if (poseSample?.trackedTrunk != null && failure == CAMERA_NOT_READY) failure = null
+            if (stage == Stage.WALKING) {
+                val offset = poseSample?.let { pose -> pose.trackedTrunk?.let { pose.position - it } }
+                if (offset != null) {
+                    dhLive = kotlin.math.hypot(offset.x, offset.z)
+                    initialStandingOffset?.let { start ->
+                        walkedLive = kotlin.math.hypot(offset.x - start.x, offset.z - start.z)
+                    }
                 }
             }
             delay(100)
@@ -1070,9 +1044,8 @@ fun HeightScanScreen(
                 // A fresh trunk starts a fresh integrity record — the previous
                 // tree's runaway says nothing about this one, and the previous
                 // sample is in a world frame this walk does not share.
-                poseSpeedGuard.reset()
-                poseSpeedGuard.observe(standing, placement.timestampNanos/1e9, hit)
-                publishPoseState()
+                poseDiagnostics?.reset()
+                poseDiagnostics?.observe(standing, placement.timestampNanos/1e9, hit)
                 initialStandingOffset = standing - hit
                 val d0 = candidate.horizontalRangeM
                 anchorInitialDistM = d0
@@ -1107,15 +1080,6 @@ fun HeightScanScreen(
                     fieldCapture.stageRefused(id, "base", "anchor_lost"); return
                 }
                 val anchor = sighting?.trackedTrunk
-                // A pose that has already run away leaves d_h frozen at a
-                // distance from a world frame nothing stands behind. Same
-                // shape of refusal as the lost anchor, same reason: the stale
-                // number would still produce a confident-looking height.
-                val v = checkPose(sighting)
-                if (v != Verdict.USABLE) {
-                    failure = when (v) { Verdict.RETAKE -> POSE_JUMPED; Verdict.CHECKING -> checkingText; else -> CAMERA_NOT_READY }
-                    fieldCapture.stageRefused(id, "base", when (v) { Verdict.RETAKE -> "pose_jumped"; Verdict.CHECKING -> "pose_checking"; else -> "no_camera_pose" }); return
-                }
                 if (a == null || s == null || anchor == null) {
                     failure = CAMERA_NOT_READY; fieldCapture.stageRefused(id, "base", "no_camera_pose"); return
                 }
@@ -1166,12 +1130,6 @@ fun HeightScanScreen(
                     fieldCapture.stageRefused(id, "top", "anchor_lost"); return
                 }
                 val anchor = sighting?.trackedTrunk
-                // Same refusal as the base aim — see it.
-                val v = checkPose(sighting)
-                if (v != Verdict.USABLE) {
-                    failure = when (v) { Verdict.RETAKE -> POSE_JUMPED; Verdict.CHECKING -> checkingText; else -> CAMERA_NOT_READY }
-                    fieldCapture.stageRefused(id, "top", when (v) { Verdict.RETAKE -> "pose_jumped"; Verdict.CHECKING -> "pose_checking"; else -> "no_camera_pose" }); return
-                }
                 // Rebuilt against the anchor just re-read above, so `standing`
                 // and `anchor` are in ONE world frame — see `standingOffset`.
                 if (anchor != null) anchorPt = anchor
@@ -1283,7 +1241,7 @@ fun HeightScanScreen(
         // new measurement must pin its own trunk, never inherit the last one.
         ArSessionHub.clearHeightAnchor()
         trackingLive = true; trackingDropped = false; anchorLost = false
-        poseSpeedGuard.reset(); publishPoseState()
+        poseDiagnostics?.reset()
         result = null; failure = null; resetCrown()
         // Drop the raw-capture geometry so a fresh measurement starts clean.
         // Releasing the bundle id too: a discarded compute must not collect
@@ -1965,15 +1923,6 @@ fun HeightScanScreen(
                 // useless advice while the camera has no idea where it is,
                 // and the anchor being gone ends the measurement outright.
                 anchorLost -> ANCHOR_LOST
-                // Ahead of `trackingLive`, and behind `anchorLost`, because
-                // the three are ordered by how final they are. A runaway pose
-                // is not something to hold still through — the distance is not
-                // coming back — so printing "hold still" over it would be
-                // advice that cannot work. Same precedence on iOS.
-                poseState == Verdict.RETAKE && stage in listOf(
-                    Stage.WALKING, Stage.AIM_BASE, Stage.AIM_TOP,
-                ) -> POSE_JUMPED
-                poseState == Verdict.CHECKING && stage in listOf(Stage.WALKING, Stage.AIM_BASE, Stage.AIM_TOP) -> checkingText
                 !trackingLive && stage in listOf(
                     Stage.WALKING, Stage.AIM_BASE, Stage.AIM_TOP,
                 ) -> TRACKING_LOST_NOW

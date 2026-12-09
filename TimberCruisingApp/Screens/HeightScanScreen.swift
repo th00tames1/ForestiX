@@ -1076,13 +1076,6 @@ public struct HeightScanScreen: View {
         // state that nothing on screen displayed.
         case .walking, .aimBaseArmed, .aimTopArmed, .aimTopCaptured:
             if viewModel.anchorLost { return HeightScanViewModel.anchorLostText }
-            // Ahead of `trackingLive`, and behind `anchorLost`, because the
-            // three are ordered by how final they are. A runaway pose is not
-            // something to hold still through — the distance will not come
-            // back — so printing "hold still" over it would be advice that
-            // cannot work. Same precedence on Android.
-            if viewModel.poseJumped { return HeightScanViewModel.poseJumpedText }
-            if viewModel.poseChecking { return HeightScanViewModel.poseCheckingText }
             if !viewModel.trackingLive { return HeightScanViewModel.trackingLostNow }
         default: break
         }

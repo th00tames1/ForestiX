@@ -80,9 +80,10 @@ public struct FieldLogScreen: View {
     /// sheet opens it already narrowed to the plot in hand — and changed
     /// from the filter sheet.
     @State private var scope: FieldLogScope
+    @State private var otherScope: FieldLogScope
     @State private var choosingScope = false
     /// What the summary card is showing — a function of `scope`, recomputed
-    /// only when something it depends on changes. nil under `.everything`,
+    /// only when something it depends on changes. nil under `.allQuick`,
     /// which names no single plot, and nil while the scope points at a plot
     /// the store no longer has. See FieldLogSummary.swift.
     ///
@@ -168,23 +169,24 @@ public struct FieldLogScreen: View {
     /// Every picked tree was already in the chosen plot.
     @State private var nothingToMove: String?
 
-    /// `scope` defaults to everything; the cruise project sheet passes the
+    /// The map defaults to Quick Measure; the cruise project sheet passes the
     /// plot in hand so the log opens on it.
-    public init(scope: FieldLogScope = .everything) {
+    public init(scope: FieldLogScope = .allQuick) {
         _scope = State(initialValue: scope)
+        _otherScope = State(initialValue: scope.isQuick ? .allCruise : .allQuick)
     }
 
-    /// Quick-measure rows in scope. `.everything` is every plot, a quick
-    /// plot is that plot, and a CRUISE scope is none of them — a cruise
-    /// project has no quick plots under it, and pretending otherwise is
-    /// exactly the conflation this feature exists to avoid.
-    private var quickSections: [FieldLogSection] {
-        let entries: [QuickMeasureEntry]
+    private var quickEntriesInScope: [QuickMeasureEntry] {
         switch scope {
-        case .everything:            entries = history.entries
-        case .quickPlot(let id):     entries = history.entries.filter { $0.plotID == id }
-        case .cruiseProject, .cruisePlot: return []
+        case .allQuick: return history.entries
+        case .quickPlot(let id): return history.entries(forPlot: id)
+        case .allCruise, .cruiseProject, .cruisePlot: return []
         }
+    }
+
+    private var quickSections: [FieldLogSection] {
+        let entries = quickEntriesInScope
+        let defaultPlotID = history.defaultPlotID()
         // One section per quick plot, so a heading names the plot every row
         // under it belongs to. Entries whose plot row is missing (a plot
         // deleted out from under them) are grouped under their own id and
@@ -192,15 +194,16 @@ public struct FieldLogScreen: View {
         var order: [UUID?] = []
         var grouped: [UUID?: [QuickMeasureEntry]] = [:]
         for entry in entries {
-            if grouped[entry.plotID] == nil { order.append(entry.plotID) }
-            grouped[entry.plotID, default: []].append(entry)
+            let plotID = entry.plotID ?? defaultPlotID
+            if grouped[plotID] == nil { order.append(plotID) }
+            grouped[plotID, default: []].append(entry)
         }
         return order.compactMap { plotID -> FieldLogSection? in
             guard let group = grouped[plotID], !group.isEmpty else { return nil }
             let rows = FieldLogRowModel.rows(from: group)
             return FieldLogSection(
                 id: "q|\(plotID?.uuidString ?? "-")",
-                projectLabel: FieldLogWords.noProject,
+                projectLabel: nil,
                 plotLabel: plotID.flatMap { history.plot(id: $0)?.name }
                     ?? FieldLogWords.unknownPlot,
                 quickRows: rows,
@@ -216,44 +219,37 @@ public struct FieldLogScreen: View {
         }
     }
 
-    private var cruiseSections: [FieldLogSection] {
-        cruiseFeed.sections(for: scope)
-    }
-
     private var sections: [FieldLogSection] {
-        (quickSections + cruiseSections).sorted {
-            $0.measuredAt == $1.measuredAt
-                ? $0.id < $1.id
-                : $0.measuredAt > $1.measuredAt
-        }
+        scope.isQuick ? quickSections : cruiseFeed.sections(for: scope)
     }
 
-    /// True when the whole log — both worlds — holds nothing at all, which
-    /// is the only case the "no readings yet" empty state describes. A scope
-    /// that merely happens to be empty gets `FieldLogWords.emptyScope`
-    /// instead, so "you have measured nothing" and "nothing in THIS plot"
-    /// never read the same.
-    private var logIsEmpty: Bool {
-        history.entries.isEmpty
-            && cruiseFeed.rowsByPlot.values.allSatisfy(\.isEmpty)
-            && cruiseFeed.failure == nil
-    }
-
-    /// Whether to hand the screen over to "you have measured nothing yet".
-    ///
-    /// ONLY UNDER "EVERYTHING". A cruiser who has filtered to one plot has
-    /// asked a question about that plot, and the answer is that plot's card
-    /// with "Nothing measured in this plot yet." on it — not a screen-filling
-    /// notice about the whole app. Routing every empty log to `emptyState`
-    /// swallowed the card in exactly the case it was most wanted: a plot just
-    /// planned, opened to check its design before the first tree goes in.
     private var showsWholeLogEmptyState: Bool {
-        logIsEmpty && scope == .everything &&
+        scope == .allQuick && history.entries.isEmpty &&
             (!settings.developerMode || (validationTrees.isEmpty && validationReadError == nil))
+    }
+
+    private var sourcePicker: some View {
+        Picker("Field log source", selection: Binding(
+            get: { scope.isQuick },
+            set: { quick in
+                guard quick != scope.isQuick else { return }
+                let next = otherScope
+                otherScope = scope
+                scope = next
+                selection = nil
+            })) {
+            Text(FieldLogWords.quick).tag(true)
+            Text(FieldLogWords.cruise).tag(false)
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, ForestixSpace.md)
+        .padding(.vertical, ForestixSpace.xs)
+        .accessibilityIdentifier("fieldLog.source")
     }
 
     public var body: some View {
         VStack(spacing: 0) {
+            sourcePicker
             // The count of what is ticked, and the way out, PINNED above the
             // list rather than parked in a row of it — a selection the
             // cruiser has scrolled away from is exactly the hidden mode this
@@ -270,7 +266,7 @@ public struct FieldLogScreen: View {
             } catch {if !Task.isCancelled{validationReadError="Could not load DBH validation records."}}
         }
         .onAppear {
-            cruiseFeed.load(environment: environment)
+            if !scope.isQuick { cruiseFeed.load(environment: environment) }
             rebuildSummary()
         }
         // Leaving the screen ends selection mode. A ticked set that survived
@@ -280,8 +276,9 @@ public struct FieldLogScreen: View {
         // Same argument for the filter: changing scope hides rows, and a
         // tick on a row that is no longer on screen still counts toward the
         // move. The bar would say "12 selected" over a list of three.
-        .onChange(of: scope) { _, _ in
+        .onChange(of: scope) { _, newScope in
             selection = nil
+            if !newScope.isQuick && !cruiseFeed.hasLoaded { cruiseFeed.load(environment: environment) }
             rebuildSummary()
         }
         // A reading added, edited or deleted moves the quick branch's numbers,
@@ -322,7 +319,7 @@ public struct FieldLogScreen: View {
                     choosingScope = true
                 } label: {
                     Label(FieldLogWords.filterTitle,
-                          systemImage: scope == .everything
+                          systemImage: scope == scope.allInSource
                             ? "line.3.horizontal.decrease.circle"
                             : "line.3.horizontal.decrease.circle.fill")
                         .foregroundStyle(ForestixPalette.primary)
@@ -330,48 +327,36 @@ public struct FieldLogScreen: View {
                 .accessibilityValue(scopeLabel)
                 .accessibilityIdentifier("fieldLog.scope")
             }
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    // Ungated, unlike Export, and FIRST in the menu: the case
-                    // it exists for is a log with nothing in it yet and a stem
-                    // the scan would not lock. It lost the (+) slot to the
-                    // funnel, so it lives one tap deeper — but it is still in
-                    // the toolbar, which is the only part of this screen that
-                    // stays reachable however far the list is scrolled. The
-                    // empty state keeps its full-width button, because an empty
-                    // log is exactly where a cruiser looks for one.
-                    Button {
-                        startNewTree()
-                    } label: {
-                        Label("New tree", systemImage: "plus")
-                    }
-                    .accessibilityIdentifier("fieldLog.newTree")
-                    // Export writes the QUICK-MEASURE tables. Under a cruise
-                    // scope none of the rows on screen are in them, so it is
-                    // not offered: a file that silently holds different trees
-                    // than the list above it is worse than no button. The
-                    // cruise bundle has its own "Export all" on the project
-                    // screen.
-                    if quickWorldVisible, !history.entries.isEmpty {
-                        Section("Export") {
-                            Button {
-                                shareURL = history.exportCSV()
-                            } label: {
-                                Label("CSV (single file)", systemImage: "doc.text")
-                            }
-                            Button {
-                                shareURL = history.exportBundle(
-                                    logRule: settings.logRule, country: settings.country)
-                            } label: {
-                                Label("All tables (zip of 5 CSVs)", systemImage: "doc.zipper")
+            if scope.isQuick {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button {
+                            startNewTree()
+                        } label: {
+                            Label("New tree", systemImage: "plus")
+                        }
+                        .accessibilityIdentifier("fieldLog.newTree")
+                        if !history.entries.isEmpty {
+                            Section("Export") {
+                                Button {
+                                    shareURL = history.exportCSV()
+                                } label: {
+                                    Label("CSV (single file)", systemImage: "doc.text")
+                                }
+                                Button {
+                                    shareURL = history.exportBundle(
+                                        logRule: settings.logRule, country: settings.country)
+                                } label: {
+                                    Label("All tables (zip of 5 CSVs)", systemImage: "doc.zipper")
+                                }
                             }
                         }
+                    } label: {
+                        Label("More", systemImage: "ellipsis.circle")
+                            .foregroundStyle(ForestixPalette.primary)
                     }
-                } label: {
-                    Label("More", systemImage: "ellipsis.circle")
-                        .foregroundStyle(ForestixPalette.primary)
+                    .accessibilityIdentifier("fieldLog.moreMenu")
                 }
-                .accessibilityIdentifier("fieldLog.moreMenu")
             }
         }
         .sheet(item: $newTree) { request in
@@ -768,15 +753,13 @@ public struct FieldLogScreen: View {
 
     private var populatedList: some View {
         List {
-            if settings.developerMode,scope == .everything,selection == nil {
+            if settings.developerMode,scope == .allQuick,selection == nil {
                 if let validationReadError {Text(validationReadError)}
                 if !validationTrees.isEmpty {DistanceValidationLogSection(records:validationTrees){validationRefresh += 1}}
             }
             // The summary card — the computed values for WHATEVER THE FILTER
             // IS SHOWING, quick plot or cruise plot or cruise project, and
-            // under "Everything" the log's counts. It is always present when
-            // anything has been measured: the card going missing on the
-            // screen's own default scope was the original complaint.
+            // and cruise projects. All Quick uses the readings header below.
             if let summary {
                 Section {
                     PlotSummaryCard(summary: summary) {
@@ -812,7 +795,7 @@ public struct FieldLogScreen: View {
             // The cruise store refused to read. Say so where the missing
             // rows would have been — an empty cruise side and an unreadable
             // database look identical, and only one of them means "no trees".
-            if let failure = cruiseFeed.failure {
+            if !scope.isQuick, let failure = cruiseFeed.failure {
                 Section {
                     noticeBanner(failure)
                         .listRowInsets(EdgeInsets(top: ForestixSpace.xs,
@@ -823,9 +806,9 @@ public struct FieldLogScreen: View {
                 }
             }
 
-            if sections.isEmpty && !(settings.developerMode && scope == .everything && (!validationTrees.isEmpty || validationReadError != nil)) {
+            if sections.isEmpty && (scope.isQuick || (cruiseFeed.hasLoaded && cruiseFeed.failure == nil)) && !(settings.developerMode && scope == .allQuick && (!validationTrees.isEmpty || validationReadError != nil)) {
                 Section {
-                    Text(FieldLogWords.emptyScope)
+                    Text(scope.emptyMessage)
                         .font(ForestixType.caption)
                         .foregroundStyle(ForestixPalette.textSecondary)
                         .listRowBackground(ForestixPalette.surface)
@@ -1008,12 +991,7 @@ public struct FieldLogScreen: View {
     }
 
     /// True while quick-measure rows can appear under the current scope.
-    private var quickWorldVisible: Bool {
-        switch scope {
-        case .everything, .quickPlot:     return true
-        case .cruiseProject, .cruisePlot: return false
-        }
-    }
+    private var quickWorldVisible: Bool { scope.isQuick }
 
     // MARK: - Scope
 
@@ -1033,15 +1011,15 @@ public struct FieldLogScreen: View {
     /// is narrowed and to what.
     private var scopeLabel: String {
         switch scope {
-        case .everything:
-            return FieldLogWords.everything
+        case .allQuick: return FieldLogWords.allPlots
+        case .allCruise: return "All projects"
         case .cruiseProject(let id):
             guard let project = cruiseFeed.projects.first(where: { $0.id == id })
-            else { return FieldLogWords.everything }
+            else { return "Project not found" }
             return project.name
         case .cruisePlot(let id):
             guard let plot = cruiseFeed.plot(id: id) else {
-                return FieldLogWords.everything
+                return FieldLogWords.unknownPlot
             }
             let projectName = cruiseFeed.project(ofPlot: id)?.name
             let plotName = FieldLogWords.plotName(number: plot.plotNumber)
@@ -1327,15 +1305,16 @@ public struct FieldLogScreen: View {
     private var summaryHeader: some View {
         let now = Date()
         let cal = Calendar.current
-        let todayCount = history.entries.filter {
+        let entries = quickEntriesInScope
+        let todayCount = entries.filter {
             cal.isDate($0.createdAt, inSameDayAs: now)
         }.count
-        let lastAgo = history.entries.first.map {
+        let lastAgo = entries.first.map {
             compactRelativeAgo($0.createdAt, now: now)
         } ?? "—"
 
         return HStack(alignment: .firstTextBaseline, spacing: ForestixSpace.lg) {
-            summaryCell(value: "\(history.entries.count)", label: "TOTAL")
+            summaryCell(value: "\(entries.count)", label: "TOTAL")
             summaryCell(value: "\(todayCount)",            label: "TODAY")
             summaryCell(value: lastAgo,                     label: "LAST")
             Spacer(minLength: 0)
@@ -1396,7 +1375,7 @@ public struct FieldLogScreen: View {
             Image(systemName: "tray")
                 .font(.system(size: 34, weight: .light))
                 .foregroundStyle(ForestixPalette.textTertiary)
-            Text("No readings yet")
+            Text(FieldLogScope.allQuick.emptyMessage)
                 .font(ForestixType.bodyBold)
                 .foregroundStyle(ForestixPalette.textPrimary)
             Text("Accept a scan in a measurement tool and it'll land here.")
@@ -2204,9 +2183,9 @@ private struct FieldLogScopeSheet: View {
         NavigationStack {
             List {
                 Section {
-                    choice(FieldLogWords.everything, target: .everything)
+                    choice(scope.isQuick ? FieldLogWords.allPlots : "All projects", target: scope.allInSource)
                 }
-                if !projects.isEmpty {
+                if !scope.isQuick, !projects.isEmpty {
                     Section(FieldLogWords.cruiseProjectsHeader) {
                         ForEach(projects) { project in
                             choice(project.name,
@@ -2220,23 +2199,12 @@ private struct FieldLogScopeSheet: View {
                         }
                     }
                 }
-                if !quickPlots.isEmpty {
+                if scope.isQuick, !quickPlots.isEmpty {
                     Section(FieldLogWords.quickPlotsHeader) {
                         ForEach(quickPlots) { plot in
                             choice(plot.name, target: .quickPlot(plot.id))
                         }
                     }
-                }
-                // The cruiser's own question was "서브플롯? 스탠드?? 플롯??" —
-                // this is the answer, in one sentence. It used to sit above
-                // the list on the log itself, two lines of caption over every
-                // reading; it belongs here, under the two headers it explains,
-                // at the moment the cruiser is choosing between them.
-                Section {
-                    Text(FieldLogWords.worldsCaption)
-                        .font(ForestixType.caption)
-                        .foregroundStyle(ForestixPalette.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .navigationTitle(FieldLogWords.filterTitle)

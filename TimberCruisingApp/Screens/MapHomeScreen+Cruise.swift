@@ -89,8 +89,8 @@ enum CruiseDestination: Hashable, Identifiable {
     case export
     case fieldLog
     /// The field log opened already narrowed to ONE cruise plot — the one
-    /// the cruiser has open. Separate from `.fieldLog` so the unscoped
-    /// footer link keeps showing everything.
+    /// the cruiser has open. The project footer uses `.fieldLog` to show
+    /// the current project, or all cruise projects if none is selected.
     case fieldLogPlot(UUID)
     case reference
     case settings
@@ -3471,7 +3471,7 @@ extension MapHomeScreen {
                 ExportScreen(project: project)
             }
         case .fieldLog:
-            FieldLogScreen()
+            FieldLogScreen(scope: currentProject.map { .cruiseProject($0.id) } ?? .allCruise)
         case .fieldLogPlot(let plotID):
             FieldLogScreen(scope: .cruisePlot(plotID))
         case .reference:

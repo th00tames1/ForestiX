@@ -483,9 +483,10 @@ public final class HeightScanViewModel: ObservableObject {
     /// Per-frame walk-off integrity, from anchoring through the aim taps.
     ///
     /// Two jobs. It re-reads the trunk anchor's DRIFT-CORRECTED transform so
-    /// `anchorPointWorld` — which both aim taps compute d_h from, and which
-    /// places the anchor sphere — follows the tree instead of the world frame
-    /// as it stood at the raycast. And it latches tracking loss, both live
+    /// `anchorPointWorld` — which both aim taps compute d_h from — follows
+    /// the tree instead of the world frame as it stood at the raycast.
+    /// The renderer follows the same trunk separately at display cadence.
+    /// This also latches tracking loss, both live
     /// (`trackingLive`, for the paused distance status line) and for the whole
     /// measurement (`trackingDroppedDuringWalk`, which the result panel
     /// repeats at the moment the cruiser decides whether to keep the number).
@@ -539,9 +540,10 @@ public final class HeightScanViewModel: ObservableObject {
             if session.worldAnchorExists(id: id) {
                 anchorPoseStaleSince = nil
                 if let corrected = session.heightReference(id: id, timestamp: frame.timestamp) {
-                    // Republish the markers only when the correction is big
-                    // enough to see (1 cm). This runs at the depth frame rate
-                    // and every rebuild replaces the whole `sceneMarkers` array.
+                    // Keep the screen's crown geometry and marker seeds
+                    // current without republishing sub-centimetre updates.
+                    // Trunk/base/top meshes track independently of these
+                    // SwiftUI updates once the renderer has their offsets.
                     let moved = anchorPointWorld.map {
                         simd_distance($0, corrected) > 0.01
                     } ?? true
@@ -1425,62 +1427,42 @@ public final class HeightScanViewModel: ObservableObject {
     /// quarter smaller and still an easy target to see against foliage.
     private static let aimMarkerRadiusM: Float = 0.06
 
-    private func rebuildSceneMarkers() {
-        var markers: [ARSceneMarker] = []
+    private func sightingMarker(id: UUID, position: SIMD3<Float>,
+                                offset: SIMD3<Float>, color: SIMD4<Float>) -> ARSceneMarker {
+        ARSceneMarker(id: id, worldPosition: position,
+                      shape: .sphere(radiusM: Self.aimMarkerRadiusM), colorRGBA: color,
+                      scalesWithDistance: true,
+                      anchorTranslation: trunkAnchorID.map { .init(id: $0, offset: offset) })
+    }
 
-        if let anchor = anchorPointWorld {
-            markers.append(ARSceneMarker(
-                id: Self.anchorMarkerId,
-                worldPosition: anchor,
-                shape: .sphere(radiusM: Self.aimMarkerRadiusM),
-                colorRGBA: SIMD4(1.00, 0.30, 0.30, 1.00),
-                scalesWithDistance: true))  // red
+    private func rebuildSceneMarkers() {
+        guard let anchor = anchorPointWorld else {
+            sceneMarkers = []
+            return
         }
+        var markers = [sightingMarker(id: Self.anchorMarkerId, position: anchor,
+                                      offset: .zero, color: SIMD4(1.00, 0.30, 0.30, 1.00))]
 
         // Prefer the raycast hit if the host supplied one — that's the
         // exact pixel the cruiser was pointing at. Otherwise compute a
         // fallback position on the anchor's vertical axis at the
         // α-derived height (still visible, just less pixel-accurate).
-        if let alphaTop = alphaTopRad {
-            let position: SIMD3<Float>? = {
-                if let d = topAimedOffset, let a = anchorPointWorld { return a + d }
-                if let anchor = anchorPointWorld,
-                   let standing = standingPointWorldAtAimTop {
-                    let dh = horizontalDistance(from: standing, to: anchor)
-                    let y = standing.y + dh * tan(alphaTop)
-                    return SIMD3<Float>(anchor.x, y, anchor.z)
-                }
-                return nil
-            }()
-            if let p = position {
-                markers.append(ARSceneMarker(
-                    id: Self.topMarkerId,
-                    worldPosition: p,
-                    shape: .sphere(radiusM: Self.aimMarkerRadiusM),
-                    colorRGBA: SIMD4(1.00, 0.85, 0.15, 1.00),
-                    scalesWithDistance: true))  // yellow
-            }
+        func sightingOffset(angle: Float?, hitOffset: SIMD3<Float>?) -> SIMD3<Float>? {
+            guard let angle else { return nil }
+            if let hitOffset { return hitOffset }
+            guard let standing = standingOffsetFromAnchor else { return nil }
+            let dh = horizontalDistance(from: standing, to: .zero)
+            return SIMD3<Float>(0, standing.y + dh * tan(angle), 0)
         }
 
-        if let alphaBase = alphaBaseRad {
-            let position: SIMD3<Float>? = {
-                if let d = baseAimedOffset, let a = anchorPointWorld { return a + d }
-                if let anchor = anchorPointWorld,
-                   let standing = standingPointWorldAtAimTop {
-                    let dh = horizontalDistance(from: standing, to: anchor)
-                    let y = standing.y + dh * tan(alphaBase)
-                    return SIMD3<Float>(anchor.x, y, anchor.z)
-                }
-                return nil
-            }()
-            if let p = position {
-                markers.append(ARSceneMarker(
-                    id: Self.baseMarkerId,
-                    worldPosition: p,
-                    shape: .sphere(radiusM: Self.aimMarkerRadiusM),
-                    colorRGBA: SIMD4(0.25, 0.85, 0.35, 1.00),
-                    scalesWithDistance: true))  // green
-            }
+        if let offset = sightingOffset(angle: alphaTopRad, hitOffset: topAimedOffset) {
+            markers.append(sightingMarker(id: Self.topMarkerId, position: anchor + offset,
+                                          offset: offset, color: SIMD4(1.00, 0.85, 0.15, 1.00)))
+        }
+
+        if let offset = sightingOffset(angle: alphaBaseRad, hitOffset: baseAimedOffset) {
+            markers.append(sightingMarker(id: Self.baseMarkerId, position: anchor + offset,
+                                          offset: offset, color: SIMD4(0.25, 0.85, 0.35, 1.00)))
         }
 
         sceneMarkers = markers

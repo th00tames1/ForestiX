@@ -33,6 +33,7 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Looper
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,11 +41,11 @@ import kotlinx.coroutines.flow.asStateFlow
 /// Map a framework Location to the pure snapshot the averager consumes.
 /// `hasAccuracy() == false` maps to -1 so "no accuracy" flows through
 /// the same negative-value guard CoreLocation uses.
-fun Location.toCLLocationSnapshot(): CLLocationSnapshot = CLLocationSnapshot(
+private fun Location.toCLLocationSnapshot(fixTimeMs: Long): CLLocationSnapshot = CLLocationSnapshot(
     latitude = latitude,
     longitude = longitude,
     horizontalAccuracyM = if (hasAccuracy()) accuracy.toDouble() else -1.0,
-    timestamp = time,
+    timestamp = fixTimeMs,
     altitudeM = if (hasAltitude()) altitude else null,
 )
 
@@ -68,6 +69,11 @@ class LocationService(
     private val _latestSnapshot = MutableStateFlow<CLLocationSnapshot?>(null)
     val latestSnapshot: StateFlow<CLLocationSnapshot?> = _latestSnapshot.asStateFlow()
 
+    // Keep the last persistable fix for the scan chip's age indicator. The
+    // actual shutter still checks its age again and never uses a stale one.
+    private val _latestTreeSnapshot = MutableStateFlow<CLLocationSnapshot?>(null)
+    val latestTreeSnapshot: StateFlow<CLLocationSnapshot?> = _latestTreeSnapshot.asStateFlow()
+
     private val _authStatus = MutableStateFlow(AuthStatus.NOT_DETERMINED)
     val authStatus: StateFlow<AuthStatus> = _authStatus.asStateFlow()
 
@@ -86,6 +92,7 @@ class LocationService(
         context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
 
     private var running = false
+    private val liveLocation = LiveLocationPolicy()
 
     init {
         if (locationManager == null) {
@@ -193,6 +200,10 @@ class LocationService(
         _buffer.value = emptyList()
     }
 
+    /** Latch good satellite GPS at the near-tree capture, not at result Save. */
+    fun treeCaptureFix(): CLLocationSnapshot? =
+        if (hasFineLocationPermission(context)) liveLocation.treeFix(SystemClock.elapsedRealtime()) else null
+
     // MARK: - Internal
 
     private fun ingest(s: CLLocationSnapshot) {
@@ -200,7 +211,7 @@ class LocationService(
         _buffer.value =
             if (next.size > bufferCapacity) next.takeLast(bufferCapacity) else next
         _latestSnapshot.value = s
-        lastGlobalFix = s
+        if (this === sharedInstance) lastGlobalFix = s
     }
 
     private fun refreshAuthStatus() {
@@ -219,7 +230,22 @@ class LocationService(
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            ingest(location.toCLLocationSnapshot())
+            val source = when (location.provider) {
+                LocationManager.GPS_PROVIDER -> LiveLocationPolicy.Source.GNSS
+                LocationManager.NETWORK_PROVIDER -> LiveLocationPolicy.Source.NETWORK
+                else -> return
+            }
+            val nowElapsedMs = SystemClock.elapsedRealtime()
+            val fixElapsedMs = location.elapsedRealtimeNanos / 1_000_000L
+            // Project monotonic fix age onto the phone's wall clock for
+            // existing UI/export timestamps instead of mixing satellite UTC
+            // with device UTC when deciding whether a fix is current.
+            val snapshot = location.toCLLocationSnapshot(System.currentTimeMillis() - (nowElapsedMs - fixElapsedMs))
+            liveLocation.offer(LiveLocationPolicy.Fix(snapshot, source, fixElapsedMs), nowElapsedMs,
+                precisePermission = hasFineLocationPermission(context))?.let {
+                ingest(it)
+                liveLocation.treeFix(nowElapsedMs)?.let { treeFix -> _latestTreeSnapshot.value = treeFix }
+            }
         }
 
         override fun onProviderEnabled(provider: String) {}
@@ -297,11 +323,12 @@ class LocationService(
                     ?: LocationService(context.applicationContext).also { sharedInstance = it }
             }
 
-        /// Most recent fix from ANY running instance (the GPS badge on the
-        /// scan screens keeps one alive) — lets Accept-time capture read a
-        /// position without a second location client. Mirror of iOS.
+        /// Most recent selected fix from the shared live client. Dedicated
+        /// plot-centre averaging sessions cannot replace the map position.
+        /// Tree captures use treeCaptureFix() for stricter GNSS quality.
         @Volatile
         var lastGlobalFix: CLLocationSnapshot? = null
+            private set
 
 
         /// The runtime permissions the positioning stack requests. On

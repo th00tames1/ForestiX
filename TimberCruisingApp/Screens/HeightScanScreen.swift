@@ -137,6 +137,7 @@ public struct HeightScanScreen: View {
     /// screen. It is released (not deleted) only once a reading has taken
     /// ownership of it.
     @State private var heldPhoto: String?
+    @State private var nearTreeFix: RawCaptureGPS?
     /// True between `onDisappear` and the next `onAppear`. Read by
     /// `captureHeldPhoto` only: its 80 ms settle is an unstructured task that
     /// outlives the screen, and a shot taken after the screen is gone is both
@@ -616,18 +617,16 @@ public struct HeightScanScreen: View {
                 // evidence of nothing.
                 Task { @MainActor in
                     let photo = heldPhoto
-                    // Freshness-gated — see the note on the diameter
-                    // scan's accept path. A stale fix stores no position
-                    // rather than a confident wrong one.
-                    let fix = FixFreshness.usable(
-                        LocationService.lastGlobalFix)
+                    // The first trunk tap is near the tree; Accept happens
+                    // at the walk-off point and must not replace that fix.
+                    let fix = r.method == .manualEntry ? Self.currentGPS() : nearTreeFix
                     let meta = ScanMetadata(
                         speciesCode: metaSpecies,
                         damageCodes: metaDamage,
                         note: metaNote,
                         photoPath: photo,
-                        latitude: fix?.latitude,
-                        longitude: fix?.longitude,
+                        latitude: fix?.lat,
+                        longitude: fix?.lon,
                         // The pole value rides WITH the reading. Read before
                         // `applyTypedTruth` runs, because that call clears the
                         // field once the value is durable on the bundle.
@@ -1880,7 +1879,7 @@ public struct HeightScanScreen: View {
     /// trunk.") explains how to reframe.
     private func anchorTap() {
         raycaster.preferLiDARMesh = settings.measurementSource == .lidar
-        // Rebuild the recording context (tree number, plot, project, GPS)
+        // Rebuild the recording context (tree number, plot, project)
         // from LIVE values as the measurement opens — see DBHScanScreen.
         configureRawCapture()
         let hitType = settings.measurementSource == .lidar ? "lidarMesh" : "estimatedPlane"
@@ -1891,8 +1890,11 @@ public struct HeightScanScreen: View {
         // view model's own range gate below is unchanged and still authoritative.
         let hit = raycaster.screenCenterAnchorHit(maxDistM: HeightScanViewModel.anchorMaxRangeM)
         anchorTooClose = raycaster.lastPlacementRangeRejection == .tooClose
+        let fix = Self.currentGPS()
+        viewModel.rawCaptureGPS = fix
         viewModel.anchorHereNow(screenCenterHit: hit,hitType: hitType,
             rangeRejection: raycaster.lastPlacementRangeRejection)
+        if viewModel.state == .walking { nearTreeFix = fix }
     }
 
     /// Push the raw-capture recording config onto the view model (developer
@@ -1903,7 +1905,6 @@ public struct HeightScanScreen: View {
         if distanceValidation {
             viewModel.rawCaptureEnabled = settings.developerMode && settings.rawCaptureEnabled
             viewModel.rawCaptureContext = RawCaptureContext(mode:"distance_validation",projectID:nil,plotID:nil,treeNumber:nil,units:settings.unitSystem.rawValue)
-            viewModel.rawCaptureGPS = Self.currentGPS()
             viewModel.unitSystem = settings.unitSystem
             return
         }
@@ -1924,7 +1925,6 @@ public struct HeightScanScreen: View {
             plotID: (cruisePlotInfo?.plotID ?? quickPlotID)?.uuidString,
             treeNumber: treeNumber,
             units: settings.unitSystem.rawValue)
-        viewModel.rawCaptureGPS = Self.currentGPS()
         // Manual entry is typed in whatever the active unit system is, and
         // the estimator quotes its ± band in the same one.
         viewModel.unitSystem = settings.unitSystem
@@ -1932,12 +1932,7 @@ public struct HeightScanScreen: View {
     }
 
     static func currentGPS() -> RawCaptureGPS? {
-        // Same freshness gate as the accept path — a bundle must not
-        // claim a position the app would refuse to draw.
-        guard let fix = FixFreshness.usable(LocationService.lastGlobalFix)
-        else { return nil }
-        return RawCaptureGPS(lat: fix.latitude, lon: fix.longitude,
-                             accM: fix.horizontalAccuracyM)
+        DBHScanScreen.currentGPS()
     }
 
     /// Aim Top — crosshair on treetop. The sky has no plane, so the

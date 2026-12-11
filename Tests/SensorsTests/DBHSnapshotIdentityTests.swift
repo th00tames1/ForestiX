@@ -7,9 +7,11 @@ import CoreVideo
 #endif
 
 final class DBHSnapshotIdentityTests: XCTestCase {
-    private func frame(_ time: Double = 12, mapping: DepthViewMapping? = .init(a: 1,b: 0,tx: 0,c: 0,d: 1,ty: 0)) -> ARDepthFrame {
-        .init(width: 4,height: 4,depth: .init(repeating: 1,count: 16),confidence: .init(repeating: 2,count: 16),
-            intrinsics: matrix_identity_float3x3,cameraPoseWorld: matrix_identity_float4x4,timestamp: time,viewMapping: mapping)
+    private func frame(_ time: Double = 12, mapping: DepthViewMapping? = .init(a: 1,b: 0,tx: 0,c: 0,d: 1,ty: 0),
+                       revision: UInt64? = nil, width: Int = 4, height: Int = 4) -> ARDepthFrame {
+        .init(width: width,height: height,depth: .init(repeating: 1,count: width*height),
+            confidence: .init(repeating: 2,count: width*height),intrinsics: matrix_identity_float3x3,
+            cameraPoseWorld: matrix_identity_float4x4,timestamp: time,viewMapping: mapping,viewportRevision: revision)
     }
     private func image(_ time: Double = 12) -> RawCapturedImage {
         .init(role: "inference_source",file: nil,width: 4,height: 4,cameraFrameSeconds: time,imageSensorSeconds: nil,
@@ -25,6 +27,36 @@ final class DBHSnapshotIdentityTests: XCTestCase {
         wrong = image();wrong.viewToImage = nil
         XCTAssertFalse(DBHSnapshotIdentity.matches(frame: frame(),image: wrong))
         XCTAssertFalse(DBHSnapshotIdentity.matches(frame: frame(mapping: nil),image: image()))
+    }
+
+    func testLiveInputSkipsDuplicateStaleAndFutureFramesThenRetriesOnFreshFrame() {
+        XCTAssertTrue(DBHLiveFramePolicy.isNewAndFresh(timestamp: 12, now: 12.25, after: nil))
+        XCTAssertFalse(DBHLiveFramePolicy.isNewAndFresh(timestamp: 12, now: 12.251, after: nil))
+        XCTAssertFalse(DBHLiveFramePolicy.isNewAndFresh(timestamp: 12, now: 11.999, after: nil))
+        XCTAssertFalse(DBHLiveFramePolicy.isNewAndFresh(timestamp: .nan, now: 12, after: nil))
+        XCTAssertFalse(DBHLiveFramePolicy.isNewAndFresh(timestamp: 12, now: .infinity, after: nil))
+        XCTAssertFalse(DBHLiveFramePolicy.isNewAndFresh(timestamp: 12, now: 12.1, after: 12))
+        XCTAssertFalse(DBHLiveFramePolicy.isNewAndFresh(timestamp: 11.95, now: 12.1, after: 12))
+        XCTAssertTrue(DBHLiveFramePolicy.isNewAndFresh(timestamp: 12.12, now: 12.13, after: 12))
+    }
+
+    func testLiveCannotReuseAnAdjacentFrameOrPriorViewportConversion() {
+        let cached = frame(revision: 7)
+        XCTAssertTrue(DBHLiveFramePolicy.canUseConvertedDepth(cached, timestamp: 12, viewportRevision: 7))
+        XCTAssertFalse(DBHLiveFramePolicy.canUseConvertedDepth(cached, timestamp: 12.001, viewportRevision: 7))
+        XCTAssertFalse(DBHLiveFramePolicy.canUseConvertedDepth(cached, timestamp: 12, viewportRevision: 8))
+        XCTAssertFalse(DBHLiveFramePolicy.canUseConvertedDepth(frame(mapping: nil, revision: 7), timestamp: 12, viewportRevision: 7))
+    }
+
+    func testLiveRegistrationSurvivesCameraTickButNotRotationOrGridChange() {
+        let portrait = DepthViewMapping(a: 0,b: 0.5,tx: 1,c: -0.25,d: 0,ty: 3)
+        let source = frame(mapping: portrait, revision: 7, width: 8, height: 4)
+        XCTAssertEqual(DBHSnapshotIdentity.viewToImage(frame: source,imageWidth: 32,imageHeight: 12),
+                       [0,2,4,-0.75,0,9])
+        XCTAssertTrue(DBHLiveFramePolicy.hasSameRegistration(source, frame(12.03,mapping: portrait,revision: 7,width: 8)))
+        XCTAssertFalse(DBHLiveFramePolicy.hasSameRegistration(source, frame(12.03,revision: 7,width: 8)))
+        XCTAssertFalse(DBHLiveFramePolicy.hasSameRegistration(source, frame(12.03,mapping: portrait,revision: 8,width: 8)))
+        XCTAssertFalse(DBHLiveFramePolicy.hasSameRegistration(source, frame(12.03,mapping: portrait,revision: 7,width: 16)))
     }
     #if canImport(CoreVideo) && canImport(CoreImage)
     func testSnapshotOwnsPixelsAndColourAttachmentsAfterSourceChanges() throws {

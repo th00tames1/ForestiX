@@ -99,18 +99,37 @@ public struct ARSceneMarker: Identifiable, Equatable {
     /// world coordinates — see `ActiveSamplingPlot.refreshTrackedCentre`.
     public var worldAnchorID: UUID?
 
+    /// Visual-only tracking for a height sighting attached to its trunk.
+    /// Keep the world-aligned offset, not any rotation of the underlying
+    /// ARAnchor. `worldPosition` remains the seed while ARKit processes the
+    /// add; rendering updates the existing mesh in place.
+    public struct AnchorTranslation: Equatable {
+        public let id: UUID
+        public let offset: SIMD3<Float>
+
+        public init(id: UUID, offset: SIMD3<Float>) {
+            self.id = id
+            self.offset = offset
+        }
+    }
+
+    /// Takes precedence over identifier-based anchoring when present.
+    public var anchorTranslation: AnchorTranslation?
+
     public init(id: UUID = UUID(),
                 worldPosition: SIMD3<Float>,
                 shape: Shape,
                 colorRGBA: SIMD4<Float>,
                 scalesWithDistance: Bool = false,
-                worldAnchorID: UUID? = nil) {
+                worldAnchorID: UUID? = nil,
+                anchorTranslation: AnchorTranslation? = nil) {
         self.id = id
         self.worldPosition = worldPosition
         self.shape = shape
         self.colorRGBA = colorRGBA
         self.scalesWithDistance = scalesWithDistance
         self.worldAnchorID = worldAnchorID
+        self.anchorTranslation = anchorTranslation
     }
 }
 
@@ -183,6 +202,8 @@ public struct ARCameraView: UIViewRepresentable {
         /// markers only). Distinguishes the two anchoring modes when
         /// diffing — a marker that changes mode is torn down and rebuilt.
         var markerWorldAnchorIDs: [UUID: UUID] = [:]
+        /// Sightings reuse a stationary scene entity and move only its mesh.
+        var translatedMarkers: [UUID: ARSceneMarker.AnchorTranslation] = [:]
         /// Ids of markers that keep a constant APPARENT size — their child
         /// entity is rescaled every frame from the camera distance.
         var scalingIds: Set<UUID> = []
@@ -269,6 +290,24 @@ public struct ARCameraView: UIViewRepresentable {
             if let orientation = view.window?.windowScene?.interfaceOrientation {
                 manager?.reportViewport(size: view.bounds.size, orientation: orientation)
             }
+            // Height sighting render poses come from the current tracked
+            // anchor, not queued depth or a remove/add on a SwiftUI redraw.
+            // All three spheres normally share one trunk: read its pose once.
+            var lastTranslationID: UUID?
+            var lastTranslation: SIMD3<Float>?
+            for (markerID, follow) in coordinator.translatedMarkers {
+                if follow.id != lastTranslationID {
+                    lastTranslationID = follow.id
+                    lastTranslation = manager?.trackedWorldAnchorPosition(id: follow.id)
+                }
+                guard let origin = lastTranslation,
+                      let child = coordinator.markerAnchors[markerID]?.children.first else { continue }
+                let position = origin + follow.offset
+                guard position.x.isFinite, position.y.isFinite, position.z.isFinite,
+                      coordinator.markerPositions[markerID] != position else { continue }
+                child.setPosition(position, relativeTo: nil)
+                coordinator.markerPositions[markerID] = position
+            }
             guard !coordinator.scalingIds.isEmpty else { return }
             let cam = view.cameraTransform.translation
             for id in coordinator.scalingIds {
@@ -276,7 +315,12 @@ public struct ARCameraView: UIViewRepresentable {
                 // Live entity world position — correct for both
                 // world-pinned anchors (equals the stored position) and
                 // ARAnchor-pinned ones (tracks the anchor transform).
-                let pos = anchor.position(relativeTo: nil)
+                let pos: SIMD3<Float>
+                if coordinator.translatedMarkers[id] != nil, let child = anchor.children.first {
+                    pos = child.position(relativeTo: nil)
+                } else {
+                    pos = anchor.position(relativeTo: nil)
+                }
                 let factor = Self.distanceScale(simd_distance(cam, pos))
                 for child in anchor.children {
                     child.scale = SIMD3<Float>(repeating: factor)
@@ -356,6 +400,7 @@ public struct ARCameraView: UIViewRepresentable {
             coordinator.markerShapes.removeValue(forKey: staleId)
             coordinator.markerPositions.removeValue(forKey: staleId)
             coordinator.markerWorldAnchorIDs.removeValue(forKey: staleId)
+            coordinator.translatedMarkers.removeValue(forKey: staleId)
         }
 
         // Add new, re-anchor moved, or refresh shape on existing anchors.
@@ -365,23 +410,60 @@ public struct ARCameraView: UIViewRepresentable {
         // offset relative to that anchored origin — assigning the world
         // position back into translation doubles the rendered location.
         for marker in sceneMarkers {
-            // A marker that switches anchoring mode (world ↔ ARAnchor) or
+            // A marker that switches anchoring mode or
             // moves to a different ARAnchor is torn down and rebuilt —
             // the AnchoringComponent target can't be redirected in place.
+            let follow = marker.anchorTranslation
+            let anchorID = follow == nil ? marker.worldAnchorID : nil
             if let existing = coordinator.markerAnchors[marker.id],
-               coordinator.markerWorldAnchorIDs[marker.id] != marker.worldAnchorID {
+               coordinator.markerWorldAnchorIDs[marker.id] != anchorID
+                   || (coordinator.translatedMarkers[marker.id] != nil) != (follow != nil) {
                 view.scene.removeAnchor(existing)
                 coordinator.markerAnchors.removeValue(forKey: marker.id)
                 coordinator.markerShapes.removeValue(forKey: marker.id)
                 coordinator.markerPositions.removeValue(forKey: marker.id)
                 coordinator.markerWorldAnchorIDs.removeValue(forKey: marker.id)
+                coordinator.translatedMarkers.removeValue(forKey: marker.id)
+            }
+
+            if let follow {
+                // Unlike an identifier-targeted anchor, a stationary world
+                // origin works even if the ARView was rebuilt after capture.
+                // Neither a world-map correction nor a scene update detaches
+                // the sphere from its parent.
+                if let existing = coordinator.markerAnchors[marker.id] {
+                    let sameReference = coordinator.translatedMarkers[marker.id] == follow
+                    let position = (sameReference ? coordinator.markerPositions[marker.id] : nil)
+                        ?? marker.worldPosition
+                    if coordinator.markerShapes[marker.id] != marker.shape {
+                        for child in existing.children { child.removeFromParent() }
+                        let child = Self.makeEntity(for: marker)
+                        existing.addChild(child)
+                        child.setPosition(position, relativeTo: nil)
+                        coordinator.markerShapes[marker.id] = marker.shape
+                    } else if !sameReference {
+                        existing.children.first?.setPosition(position, relativeTo: nil)
+                    }
+                    coordinator.markerPositions[marker.id] = position
+                } else {
+                    let anchor = AnchorEntity(world: SIMD3<Float>.zero)
+                    let child = Self.makeEntity(for: marker)
+                    child.position = marker.worldPosition
+                    anchor.addChild(child)
+                    view.scene.addAnchor(anchor)
+                    coordinator.markerAnchors[marker.id] = anchor
+                    coordinator.markerShapes[marker.id] = marker.shape
+                    coordinator.markerPositions[marker.id] = marker.worldPosition
+                }
+                coordinator.translatedMarkers[marker.id] = follow
+                continue
             }
 
             // ARAnchor-pinned markers: the AnchorEntity targets the
             // ARAnchor identifier and RealityKit tracks its transform —
             // `worldPosition` is a child-space offset, so moves and shape
             // changes are plain child mutations (no re-anchoring, ever).
-            if let targetID = marker.worldAnchorID {
+            if let targetID = anchorID {
                 if let existing = coordinator.markerAnchors[marker.id] {
                     if coordinator.markerShapes[marker.id] != marker.shape {
                         for child in existing.children {

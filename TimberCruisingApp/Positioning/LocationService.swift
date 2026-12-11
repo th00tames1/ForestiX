@@ -252,6 +252,17 @@ public enum FixFreshness {
         guard age.isFinite, abs(age) <= maxUsableAge else { return nil }
         return snapshot
     }
+
+    /// Quality for a new permanent tree pin, not a condition for measuring.
+    /// Evaluate at the near-tree tap and keep that value through acceptance.
+    public static func forTreeCapture(_ snapshot: CLLocationSnapshot?,
+                                      asOf now: Date = Date()) -> CLLocationSnapshot? {
+        guard let fix = usable(snapshot, asOf: now),
+              (-90...90).contains(fix.latitude), (-180...180).contains(fix.longitude),
+              fix.latitude != 0 || fix.longitude != 0,
+              fix.horizontalAccuracyM > 0, fix.horizontalAccuracyM <= 25 else { return nil }
+        return fix
+    }
 }
 
 // MARK: - CoreLocation delegate

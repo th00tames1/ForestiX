@@ -127,7 +127,8 @@ import com.hcjeong.forestix.ui.screens.scanPanelTextFieldColors
 import com.hcjeong.forestix.ui.theme.Forestix
 import com.hcjeong.forestix.ui.theme.ForestixProminentButton
 import com.hcjeong.forestix.ui.theme.ForestixWhiteButton
-import com.hcjeong.forestix.ui.screens.cruise.freshFixOrNull
+import com.hcjeong.forestix.positioning.CLLocationSnapshot
+import com.hcjeong.forestix.positioning.LocationService
 import kotlinx.coroutines.delay
 import java.io.File
 import java.util.Locale
@@ -290,6 +291,8 @@ fun HeightScanScreen(
 
     var stage by remember { mutableStateOf(Stage.ANCHOR) }
     var anchorPt by remember { mutableStateOf<Vec3?>(null) }
+    val location = remember(context) { LocationService.shared(context) }
+    var anchorFix by remember { mutableStateOf<CLLocationSnapshot?>(null) }
     /// WHERE THE CRUISER STOOD, HELD AGAINST THE ANCHOR.
     ///
     /// Stored as an OFFSET from the trunk anchor at the moment of the base
@@ -875,11 +878,7 @@ fun HeightScanScreen(
             projectId = cruise?.projectId?.toString().takeIf{distanceSeries==null},
             plotId = (cruise?.plotId?.toString() ?: pendingLock?.plotID?.toString() ?: env.history.activePlotID.value?.toString()).takeIf{distanceSeries==null},
             treeNumber = pendingTree.takeIf{distanceSeries==null},
-            // Same freshness gate as the accept path — a bundle must not
-            // claim a position the app would refuse to draw.
-            gps = freshFixOrNull(
-                com.hcjeong.forestix.positioning.LocationService.lastGlobalFix,
-                System.currentTimeMillis()),
+            gps = anchorFix,
         )
         val samples = poseSamples.toList()
         val hitType = anchorHitType
@@ -1038,6 +1037,7 @@ fun HeightScanScreen(
                 }
                 failure = null
                 anchorPt = hit
+                anchorFix = location.treeCaptureFix()
                 anchorLost = false
                 trackingDropped = false
                 trackingLive = true
@@ -1232,7 +1232,7 @@ fun HeightScanScreen(
         // The held frame captions the measurement being thrown away — keeping
         // it would put the OLD aim on the NEW height.
         discardHeldPhoto()
-        stage = Stage.ANCHOR; anchorPt = null; standingOffset = null
+        stage = Stage.ANCHOR; anchorPt = null; anchorFix = null; standingOffset = null
         alphaBase = null; alphaTop = null; topOffset = null; baseOffset = null
         aimDriftM = null
         dhLive = 0f; anchorInitialDistM = null; initialStandingOffset = null
@@ -1420,16 +1420,9 @@ fun HeightScanScreen(
             // photo, because the frame at Save is the keyboard panel and
             // whatever the phone happened to be pointing at.
             val photo = heldPhoto
-            // FRESHNESS-GATED. lastGlobalFix is the newest fix ANY screen
-            // ever saw, with no age check, so a red GPS chip and a green one
-            // used to produce byte-identical records: a cruiser under heavy
-            // canopy stamped every tree in the plot with the position they
-            // had when they walked in. The same rule the map, the plot
-            // verdict and the chip itself use decides here — an unusable fix
-            // stores NO position rather than a confident wrong one.
-            val fix = freshFixOrNull(
-                com.hcjeong.forestix.positioning.LocationService.lastGlobalFix,
-                System.currentTimeMillis())
+            // The first trunk point was taken close to the tree. Never
+            // substitute the phone's distant base/top/Accept position.
+            val fix = if (r.method == HeightMethod.MANUAL_ENTRY) location.treeCaptureFix() else anchorFix
             if (cruise != null) {
                 // The height leg must actually land on the tree row. It used
                 // to be a bare `runCatching {}` followed by an unconditional

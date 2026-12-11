@@ -9,6 +9,21 @@ import Models
 
 final class GPSAveragingTests: XCTestCase {
 
+    func testPermanentTreeFixRequiresRecentAccurateUsableCoordinates() {
+        let now = Date(timeIntervalSince1970: 100)
+        func fix(lat: Double = 44.5, lon: Double = -123.3, accuracy: Double = 25,
+                 age: Double = 5) -> CLLocationSnapshot {
+            .init(latitude: lat, longitude: lon, horizontalAccuracyM: accuracy,
+                  timestamp: now.addingTimeInterval(-age))
+        }
+        XCTAssertEqual(FixFreshness.forTreeCapture(fix(), asOf: now), fix())
+        XCTAssertNil(FixFreshness.forTreeCapture(fix(age: 5.1), asOf: now))
+        XCTAssertNil(FixFreshness.forTreeCapture(fix(accuracy: 25.1), asOf: now))
+        XCTAssertNil(FixFreshness.forTreeCapture(fix(accuracy: -1), asOf: now))
+        XCTAssertNil(FixFreshness.forTreeCapture(fix(lat: 0, lon: 0), asOf: now))
+        XCTAssertNil(FixFreshness.forTreeCapture(fix(lon: .nan), asOf: now))
+    }
+
     // MARK: - Fixtures
 
     /// Deterministic "noisy" GPS samples around a fixed center.

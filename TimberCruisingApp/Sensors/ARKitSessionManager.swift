@@ -785,6 +785,29 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
             sourceFrameId: "ar_frame_time_bits:"+String(frame.timestamp.bitPattern,radix: 16)))
     }
 
+    /// Live Auto reads the same immutable input shape as the shutter, but
+    /// only at inference cadence. Reuse the published grid if and only if
+    /// it is the same AR frame and the current viewport; otherwise convert
+    /// from the selected ARFrame, never from a nearby depth observation.
+    /// Do not apply the shutter's tracking requirement to the live overlay.
+    public func captureLiveDBHSnapshot(after lastSubmitted: TimeInterval?) -> DBHCameraSnapshot? {
+        guard hasLiveFrame, let frame = session.currentFrame,
+              DBHLiveFramePolicy.isNewAndFresh(timestamp: frame.timestamp,
+                now: ProcessInfo.processInfo.systemUptime, after: lastSubmitted) else { return nil }
+        let vp = viewport.withLock { $0 }
+        guard vp.size.width > 1, vp.size.height > 1 else { return nil }
+        let depth: ARDepthFrame
+        if let cached = latestDepthFrame,
+           DBHLiveFramePolicy.canUseConvertedDepth(cached, timestamp: frame.timestamp, viewportRevision: vp.revision) {
+            depth = cached
+        } else if let converted = Self.convert(frame: frame, viewportSize: vp.size,
+                     orientation: vp.orientation, viewportRevision: vp.revision) {
+            depth = converted
+        } else { return nil }
+        guard vp.revision == currentViewportRevision else { return nil }
+        return Self.pairedDBHSnapshot(frame: frame, depth: depth)
+    }
+
     /// Shutter-only acquisition. Convert depth and copy RGB from ONE ARFrame;
     /// do not combine a published (older) depth frame with current camera RGB.
     public func captureDBHSnapshot(requireSceneDepth: Bool = false) -> DBHCameraSnapshot? {
@@ -795,15 +818,19 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
         guard !requireSceneDepth || frame.sceneDepth != nil else { return nil }
         let vp = viewport.withLock { $0 }
         guard let depth = Self.convert(frame: frame, viewportSize: vp.size,
-            orientation: vp.orientation, viewportRevision: vp.revision), let map = depth.viewMapping else { return nil }
+            orientation: vp.orientation, viewportRevision: vp.revision) else { return nil }
+        return Self.pairedDBHSnapshot(frame: frame, depth: depth)
+    }
+
+    private static func pairedDBHSnapshot(frame: ARFrame, depth: ARDepthFrame) -> DBHCameraSnapshot? {
         let buffer = frame.capturedImage, k = frame.camera.intrinsics
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
-        let sx = Double(width) / Double(depth.width), sy = Double(height) / Double(depth.height)
+        guard let affine = DBHSnapshotIdentity.viewToImage(frame: depth, imageWidth: width, imageHeight: height) else { return nil }
         let image = RawCapturedImage(role: "inference_source", file: nil, width: width, height: height,
             cameraFrameSeconds: frame.timestamp, imageSensorSeconds: nil, timeSource: "ar_frame_image_association",
             intrinsics: (0..<3).flatMap { c in (0..<3).map { r in Double(k[c,r]) } },
             cameraPose: RawCaptureMatrix.flat(frame.camera.transform),
-            viewToImage: [map.a*sx, map.b*sx, map.tx*sx, map.c*sy, map.d*sy, map.ty*sy],
+            viewToImage: affine,
             coordinateSpace: "camera_pixels_native", sourceFrameId: "ar_frame_time_bits:"+String(frame.timestamp.bitPattern,radix: 16))
         return DBHCameraSnapshot(frame: depth, buffer: buffer, image: image)
     }
@@ -1122,6 +1149,7 @@ public final class ARKitSessionManager: ObservableObject {
     public func heightReference(id: UUID, timestamp: TimeInterval) -> SIMD3<Float>? { nil }
     public func currentCameraPixelBuffer() -> CVPixelBuffer? { nil }
     public func currentCameraInputSnapshot() -> RawCameraInput? { nil }
+    public func captureLiveDBHSnapshot(after lastSubmitted: TimeInterval?) -> DBHCameraSnapshot? { nil }
     public func captureDBHSnapshot(requireSceneDepth: Bool = false) -> DBHCameraSnapshot? { nil }
     public func currentCameraImageJPEG(quality: Double = 0.8) -> Data? { nil }
     public func currentCameraImageJPEGSnapshot(quality: Double = 0.8) -> RawCameraJPEG? { nil }

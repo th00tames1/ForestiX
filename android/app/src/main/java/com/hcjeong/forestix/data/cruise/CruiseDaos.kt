@@ -166,6 +166,19 @@ interface TreeDao {
     @Query("UPDATE TreeEntity SET deletedAt = :date, updatedAt = :date WHERE id = :id")
     suspend fun softDelete(id: UUID, date: Long): Int
 
+    /** Same soft deletion as Tree Detail, but scope and stale rows are
+     * rechecked in one transaction for the confirmed Field Log selection. */
+    @Transaction
+    suspend fun softDeleteFieldLogTrees(expected: List<Tree>, at: Long) {
+        if (expected.any { it.deletedAt != null }) throw com.hcjeong.forestix.data.FieldLogDeleteConflict()
+        com.hcjeong.forestix.data.verifyFieldLogDeleteSelection(expected, Tree::id) { id ->
+            byId(id)?.let(TreeMapper::toStruct)
+        }
+        for (tree in expected) {
+            if (softDelete(tree.id, at) != 1) throw com.hcjeong.forestix.data.FieldLogDeleteConflict()
+        }
+    }
+
     @Query("DELETE FROM TreeEntity WHERE id = :id")
     suspend fun deleteById(id: UUID): Int
 

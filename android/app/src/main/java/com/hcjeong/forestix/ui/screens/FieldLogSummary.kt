@@ -11,16 +11,11 @@
 //   • one QUICK plot     → that plot's readings
 //   • one CRUISE plot    → that plot's PlotStats
 //   • one CRUISE project → that project's stand statistics
-//   • Everything         → whatever "everything" unambiguously is: the one
-//                          stand, when there is exactly one and no quick
-//                          readings sit outside it, and otherwise a COUNT of
-//                          what the log holds. Counts and not a density,
-//                          because a quick plot's per-area figure is divided
-//                          by an assumed area and a cruise plot's is expanded
-//                          by the design's factor; those are not the same
-//                          quantity and their sum is a number about nothing.
+//   • all QUICK readings → the Field Log's own total / today / last header
+//   • all CRUISE projects → one stand's statistics or, for multiple stands,
+//                           counts only. The two stores are never combined.
 //
-// NOTHING HERE COMPUTES A CRUISE NUMBER. The cruise branches build the same
+//// NOTHING HERE COMPUTES A CRUISE NUMBER. The cruise branches build the same
 // view models the cruise screens build — PlotSummaryViewModel for a plot,
 // StandSummaryViewModel for a project — call refresh() and read the result.
 // That is deliberate: this app has already been bitten by a figure computed
@@ -110,7 +105,6 @@ data class FieldLogSummary(
         const val NOTHING_MEASURED = "Nothing measured in this plot yet."
         /// The unfiltered scope's heading and title.
         const val LOG_HEADING = "LOG SUMMARY"
-        const val EVERYTHING_TITLE = "Everything measured"
         /// Said on the unfiltered card, because counts are all it can honestly
         /// carry and the computed values are one tap away.
         const val PICK_A_SCOPE =
@@ -142,8 +136,8 @@ object FieldLogSummaryBuilder {
         env: AppEnvironment,
         cruiseData: FieldLogCruiseData,
     ): FieldLogSummary? = when (scope) {
-        is FieldLogScope.Everything ->
-            everything(quickPlots, quickEntries, settings, env, cruiseData)
+        FieldLogScope.AllQuick -> null // The quick log already displays its own readings summary.
+        FieldLogScope.AllCruise -> allCruise(settings, env, cruiseData)
         is FieldLogScope.QuickPlot -> {
             val plot = quickPlots.firstOrNull { it.id == scope.id }
             if (plot == null) {
@@ -171,51 +165,27 @@ object FieldLogSummaryBuilder {
         }
     }
 
-    // MARK: Everything
-
-    /// The unfiltered scope: the one stand if that is unambiguous, else counts.
-    ///
-    /// Port of iOS `FieldLogSummaryBuilder.everything`. The delegation matters
-    /// more than the counts do — a cruiser running one project and nothing
-    /// else opens the field log and gets that stand's real figures without
-    /// learning that the funnel is where summaries live. The fallback is
-    /// COUNTS and not a density, because a quick plot's per-area figure is
-    /// divided by an assumed area while a cruise plot's is expanded by the
-    /// design's factor; those are not the same quantity and adding them makes
-    /// a number about nothing.
-    private suspend fun everything(
-        quickPlots: List<QuickMeasurePlot>,
-        quickEntries: List<QuickMeasureEntry>,
+    /// A single project keeps its stand summary; do not combine estimates across projects.
+    private suspend fun allCruise(
         settings: SettingsSnapshot,
         env: AppEnvironment,
         cruiseData: FieldLogCruiseData,
     ): FieldLogSummary? {
-        val quickCount = quickEntries.size
         val cruiseTrees = cruiseData.rowsByPlot.values.sumOf { it.size }
         val cruisePlots = cruiseData.plotsByProject.values.sumOf { it.size }
 
-        // Exactly one stand, and nothing measured outside it: "everything" and
-        // "that stand" name the same set, so show the stand.
-        val only = cruiseData.projects.singleOrNull()
-        if (only != null && quickCount == 0) {
-            return cruiseProject(only, settings, env)
-        }
-
-        // An empty log gets no card. Here — and only here — "nothing at all"
-        // is genuinely nothing to summarise, and a row of zeroes would read as
-        // a measurement.
-        if (quickCount == 0 && cruiseTrees == 0) return null
+        cruiseData.projects.singleOrNull()?.let { return cruiseProject(it, settings, env) }
+        if (cruiseData.projects.isEmpty()) return null
 
         val areaUnit = settings.unitSystem.areaUnit
         return FieldLogSummary(
             heading = FieldLogSummary.LOG_HEADING,
-            title = FieldLogSummary.EVERYTHING_TITLE,
+            title = FieldLogWords.CRUISE,
             subtitle = null,
             cells = listOf(
-                FieldLogSummary.Cell("TREES", "${quickCount + cruiseTrees}"),
-                FieldLogSummary.Cell("STANDS", "${cruiseData.projects.size}"),
-                FieldLogSummary.Cell("CRUISE PLOTS", "$cruisePlots"),
-                FieldLogSummary.Cell("QUICK PLOTS", "${quickPlots.size}")),
+                FieldLogSummary.Cell("TREES", "$cruiseTrees"),
+                FieldLogSummary.Cell("PROJECTS", "${cruiseData.projects.size}"),
+                FieldLogSummary.Cell("PLOTS", "$cruisePlots")),
             speciesMix = emptyList(),
             groups = listOf(
                 FieldLogSummary.Group(
@@ -223,9 +193,7 @@ object FieldLogSummaryBuilder {
                     listOf(
                         FieldLogSummary.Row("Cruise trees", "$cruiseTrees"),
                         FieldLogSummary.Row("Cruise plots", "$cruisePlots"),
-                        FieldLogSummary.Row("Stands", "${cruiseData.projects.size}"),
-                        FieldLogSummary.Row("Quick readings", "$quickCount"),
-                        FieldLogSummary.Row("Quick plots", "${quickPlots.size}"))),
+                        FieldLogSummary.Row("Projects", "${cruiseData.projects.size}"))),
                 FieldLogSummary.Group(
                     "Behind these numbers",
                     listOf(

@@ -16,18 +16,18 @@ import java.util.zip.ZipFile
 import kotlin.math.*
 
 class DbhDistanceSeriesTest {
-    @Test fun measureToggleAndResumeRouting(){
+    @Test fun measureToggleAndFreshRouting(){
         for(dev in listOf(false,true))for(enabled in listOf(false,true))
             assertEquals(dev && enabled,DbhDistanceSeries.fromMeasure(dev,enabled))
         for(full in listOf(false,true))for(height in listOf(false,true)){
-            val s=DbhDistanceSeries.startOrResume(null," A ","18,5",full,height,"17")
+            val s=DbhDistanceSeries.start(" A ","18,5",full,height,"17")
             assertEquals("A",s.treeID);assertNull(s.referenceCM);assertEquals(18.5,s.tapeCM!!,0.0);assertEquals(17.0,s.caliperCM!!,0.0);assertEquals(full || height,s.includeHeight)
-            assertEquals(s,DbhDistanceSeries.startOrResume(s.encodeSession(),"B","",!full,!height))
+            val next=DbhDistanceSeries.start("B","",!full,!height)
+            assertNotEquals(s.id,next.id);assertEquals("B",next.treeID);assertNull(next.tapeCM)
         }
-        assertNull(DbhDistanceSeries.startOrResume(null,"A","",true,true).tapeCM)
-        assertTrue(runCatching{DbhDistanceSeries.startOrResume(null," ","",true,true)}.isFailure)
-        assertTrue(runCatching{DbhDistanceSeries.startOrResume(null,"A","-1",true,true)}.isFailure)
-        assertTrue(runCatching{DbhDistanceSeries.startOrResume("{","B","9",false,false)}.isFailure)
+        assertNull(DbhDistanceSeries.start("A","",true,true).tapeCM)
+        assertTrue(runCatching{DbhDistanceSeries.start(" ","",true,true)}.isFailure)
+        assertTrue(runCatching{DbhDistanceSeries.start("A","-1",true,true)}.isFailure)
     }
     @get:Rule val tmp=TemporaryFolder()
     private val w=160; private val h=40; private val focal=180.0
@@ -50,10 +50,27 @@ class DbhDistanceSeriesTest {
         f.frameTimestampNanos/1e9,null,"synthetic",listOf(focal,0.0,0.0,0.0,focal,0.0,80.0,20.0,1.0),
         List(16){if(it%5==0)1.0 else 0.0},listOf(1.0,0.0,0.0,0.0,1.0,0.0),sourceFrameId="arcore_frame_ns:${f.frameTimestampNanos}"))
 
+    @Test fun reopeningSameTreeStartsAtOneAndLeavesEarlierRawEvidenceIntact(){
+        val root=File(tmp.root,DbhDistanceSeries.DIRECTORY)
+        val old=DbhDistanceSeries.start("same-tree","18",true,false)
+        val f=frame(start);val p=photo(f)
+        old.save(root,1,f,p,w,h,null,true,emptyList())
+        assertEquals(2,old.next(root))
+        val files=listOf("station.json","image_shutter.jpg","aux_raw_shutter.u16").map{File(root,"${old.id}/1m/$it")}
+        val original=files.map{it.readBytes()}
+
+        val next=DbhDistanceSeries.start("same-tree","",false,false)
+        assertNotEquals(old.id,next.id);assertEquals(1,next.next(root))
+        assertNull(next.tapeCM);assertFalse(next.includeHeight)
+        next.save(root,1,f,p,w,h,null,true,emptyList())
+        assertEquals(setOf(old.id.toString(),next.id.toString()),DistanceValidationLog.list(root).map{it.id}.toSet())
+        files.zip(original).forEach{(file,bytes)->assertArrayEquals(bytes,file.readBytes())}
+    }
+
     @Test fun fieldLogLateReferencesAndExportPreserveStationEvidence(){
         val root=File(tmp.root,DbhDistanceSeries.DIRECTORY)
-        val s=DbhDistanceSeries.startOrResume(null,"Tree,17","",false,false)
-        val old=DbhDistanceSeries.decodeSession("""{"id":"f29bd1b4-15f3-41f5-817f-282defb51d54","tree":"Tree,17","cm":45.3}""")
+        val s=DbhDistanceSeries.start("Tree,17","",false,false)
+        val old=DbhDistanceSeries(UUID.fromString("f29bd1b4-15f3-41f5-817f-282defb51d54"),"Tree,17",45.3)
         val f=frame(start);val p=photo(f)
         for(x in listOf(s,old))x.save(root,1,f,p,w,h,null,true,emptyList())
         val first=DistanceValidationLog.list(root).single{it.id==s.id.toString()}
@@ -81,9 +98,8 @@ class DbhDistanceSeriesTest {
     }
     @Test fun captureTimeReferencesCanBeClearedWithoutRestoringOldValues(){
         val root=File(tmp.root,"validation");val f=frame(start);val p=photo(f)
-        val s=DbhDistanceSeries.startOrResume(null,"Tree1","25.5",false,false,"24.3",
+        val s=DbhDistanceSeries.start("Tree1","25.5",false,false,"24.3",
             clinometer="100",laser="125",heightInFeet=true)
-        assertEquals(s,DbhDistanceSeries.startOrResume(s.encodeSession(),"Other","",true,true))
         s.save(root,1,f,p,w,h,null,true,emptyList())
         val original=DistanceValidationLog.list(root).single()
         assertEquals(25.5,original.tape!!,0.0);assertEquals(24.3,original.caliper!!,0.0)
@@ -103,14 +119,14 @@ class DbhDistanceSeriesTest {
         assertNull(edited.clinometerHeightM);assertEquals(original.laserHeightM,edited.laserHeightM)
         assertNull(edited.tape);assertNull(edited.caliper);assertNotNull(edited.revision);assertNull(edited.issue);assertEquals(2,edited.stations.size)
     }
-    @Test fun allFiveMissesAreNullResumeOnceAndExportRealInputs(){
+    @Test fun allFiveMissesAreNullAdvanceOnceAndExportRealInputs(){
         val root=File(tmp.root,DbhDistanceSeries.DIRECTORY)
         val s=DbhDistanceSeries(UUID.randomUUID(),"tree-A",15.0)
         val f=frame(start);val rgb=photo(f)
         for(n in 1..5){
             assertNull(s.save(root,n,f,rgb,w,h,null,n!=3, emptyList()))
             assertTrue(runCatching{s.save(root,n,f,rgb,w,h,null,true, emptyList())}.isFailure)
-            assertEquals(if(n==5)null else n+1,s.copy().next(root))
+            assertEquals(if(n==5)null else n+1,s.next(root))
         }
         val a=FieldStudyExport.build(FieldStudyArchive(File(tmp.root,"study")),File(tmp.root,"regular-raw"), emptyList(),
             outputDirectory=File(tmp.root,"export"),applicationDirectories=listOf(DbhDistanceSeries.DIRECTORY to root))

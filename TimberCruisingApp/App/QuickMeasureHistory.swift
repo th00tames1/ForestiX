@@ -1173,6 +1173,33 @@ public final class QuickMeasureHistory: ObservableObject {
         recomputeCapacityFlag()
     }
 
+    /// Removes exactly the Field Log readings that were confirmed. Write the
+    /// complete journal first, without deleting any photos or raw captures.
+    func deleteFieldLogReadings(_ expected: [QuickMeasureEntry]) throws {
+        guard !expected.isEmpty else { return }
+        Self.captureWriteLock.lock(); defer { Self.captureWriteLock.unlock() }
+        guard let url = sidecarURL else { throw FieldStudyError.missing("quick history journal") }
+        let current = try durableCaptureBase()
+        let byID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let selectedIDs = Set(expected.map(\.id))
+        // A legacy best-effort write can be visible in memory but absent from
+        // the journal. Do not replace those unrelated visible readings here.
+        guard byID.count == current.count, entries.allSatisfy({ byID[$0.id] == $0 }),
+              selectedIDs.count == expected.count, expected.allSatisfy({ byID[$0.id] == $0 }) else {
+            throw FieldStudyError.conflict("Selected readings changed")
+        }
+        let remaining = current.filter { !selectedIDs.contains($0.id) }
+        let encoder = JSONEncoder()
+        var data = Data("#v \(Self.schemaVersion)\n".utf8)
+        for entry in remaining.reversed() {
+            data.append(try encoder.encode(entry)); data.append(10)
+        }
+        try data.write(to: url, options: .atomic)
+        entries = remaining
+        persistCache()
+        recomputeCapacityFlag()
+    }
+
     public func clearAll() {
         entries = []
         rewriteSidecar()

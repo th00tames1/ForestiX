@@ -58,7 +58,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -94,7 +98,7 @@ object TreeMoveWords {
     /// The way out of selection mode.
     const val CANCEL = "Cancel"
     /// Discoverability for the long press, shown under the list.
-    const val HINT = "Press and hold a cruise tree to file it under another project."
+    const val HINT = "Press and hold a cruise tree to select, move, or delete rows."
 
     // Destination picker
     const val PICK_TITLE = "Move to"
@@ -376,7 +380,7 @@ object TreeMover {
 
 // MARK: - Selection bar ---------------------------------------------------
 
-/// What is ticked, where it can go, and the way out — all three on one line,
+/// What is ticked, its actions, and the way out — all on one line,
 /// always visible while selecting.
 ///
 /// ONE bar for both worlds. Only the destination differs, so only [moveTitle]
@@ -387,8 +391,9 @@ object TreeMover {
 @Composable
 fun TreeMoveSelectionBar(
     selected: Int,
-    moveTitle: String,
+    moveTitle: String?,
     onMove: () -> Unit,
+    onDelete: () -> Unit,
     onCancel: () -> Unit,
 ) {
     val colors = Forestix.colors
@@ -405,7 +410,7 @@ fun TreeMoveSelectionBar(
             style = Forestix.type.bodyBold, color = colors.textPrimary,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f))
-        Text(
+        if (moveTitle != null) Text(
             moveTitle,
             style = Forestix.type.bodyBold,
             // Dim AND deaf with nothing ticked: a Move that opens a picker
@@ -413,6 +418,11 @@ fun TreeMoveSelectionBar(
             // trees.
             color = if (selected == 0) colors.textTertiary else colors.primary,
             modifier = if (selected == 0) Modifier else Modifier.clickableNoRipple(onMove))
+        IconButton(onClick = onDelete, enabled = selected > 0) {
+            Icon(Icons.Filled.Delete,
+                contentDescription = "Delete selected rows",
+                tint = if (selected == 0) colors.textTertiary else colors.confidenceBad)
+        }
         Text(
             TreeMoveWords.CANCEL,
             style = Forestix.type.body, color = colors.textSecondary,

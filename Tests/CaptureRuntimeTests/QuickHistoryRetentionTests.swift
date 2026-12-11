@@ -58,6 +58,46 @@ final class QuickHistoryRetentionTests: XCTestCase {
         XCTAssertThrowsError(try h.saveCapturedReading(new,replacing: true,expectedReplacements: plan))
         XCTAssertEqual(try Data(contentsOf: url),bytes); XCTAssertEqual(h.entries,[edited])
     }
+    @MainActor func testFieldLogDeletionRemovesOnlyConfirmedReadingsAfterReopen() throws {
+        let (_, ud, url) = try fixture()
+        let history = QuickMeasureHistory(defaults: ud, capacity: 1, sidecarURL: url)
+        let dbh = try reading(7)
+        let height = QuickMeasureEntry.typed(kind: .height, value: 16, treeNumber: 7, plotID: dbh.plotID)
+        let otherTree = try reading(8)
+        for entry in [dbh, height, otherTree] { try history.saveCapturedReading(entry) }
+        try history.deleteFieldLogReadings([dbh, height])
+        XCTAssertEqual(history.entries.map(\.id), [otherTree.id])
+        XCTAssertEqual(QuickMeasureHistory(defaults: ud, capacity: 1, sidecarURL: url).entries.map(\.id), [otherTree.id])
+        try history.deleteFieldLogReadings(history.entries)
+        XCTAssertTrue(QuickMeasureHistory(defaults: ud, capacity: 1, sidecarURL: url).entries.isEmpty)
+    }
+
+    @MainActor func testFieldLogDeletionWithStaleSelectionLeavesJournalUntouched() throws {
+        let (_, ud, url) = try fixture()
+        let history = QuickMeasureHistory(defaults: ud, capacity: 2, sidecarURL: url)
+        let dbh = try reading(7), other = try reading(8)
+        try history.saveCapturedReading(dbh); try history.saveCapturedReading(other)
+        history.delete(id: other.id)
+        let bytes = try Data(contentsOf: url)
+        XCTAssertThrowsError(try history.deleteFieldLogReadings([dbh, other]))
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        XCTAssertEqual(history.entries.map(\.id), [dbh.id])
+    }
+
+    @MainActor func testFieldLogDeletionDoesNotDropAnUnrelatedReadingAfterAJournalWriteFailure() throws {
+        let (_, ud, url) = try fixture()
+        let history = QuickMeasureHistory(defaults: ud, capacity: 2, sidecarURL: url)
+        let selected = try reading(7), other = try reading(8)
+        try history.saveCapturedReading(selected)
+        let existingJournal = try Data(contentsOf: url)
+        history.append(other)
+        // Model a legacy best-effort append whose cache write succeeded but whose journal write didn't.
+        try existingJournal.write(to: url, options: .atomic)
+        XCTAssertThrowsError(try history.deleteFieldLogReadings([selected]))
+        XCTAssertEqual(try Data(contentsOf: url), existingJournal)
+        XCTAssertEqual(Set(history.entries.map(\.id)), [selected.id, other.id])
+    }
+
     @MainActor func testStartupRecoversThreeTornReplacementsWithoutTimeOrValueMatching() async throws {
         let (root,ud,url) = try fixture(),h = QuickMeasureHistory(defaults: ud,capacity: 2,sidecarURL: url)
         let field = root.appendingPathComponent("field"),a = FieldStudyArchive(root: field)

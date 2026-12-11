@@ -1,6 +1,7 @@
 package com.hcjeong.forestix.ui.screens
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -20,11 +21,22 @@ import kotlinx.coroutines.*
 import java.io.File
 import java.util.Locale
 
-@Composable internal fun ValidationTreeRow(tree:DistanceValidationLog.Tree,open:()->Unit){
-    Row(Modifier.fillMaxWidth().clickable(onClick=open).padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
+@OptIn(ExperimentalFoundationApi::class)
+@Composable internal fun ValidationTreeRow(
+    tree: DistanceValidationLog.Tree,
+    selecting: Boolean = false,
+    selected: Boolean = false,
+    select: () -> Unit,
+    open: () -> Unit,
+){
+    Row(Modifier.fillMaxWidth().combinedClickable(onClick=open, onLongClick=select).padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically){
+        if (selecting) {
+            Checkbox(checked = selected, onCheckedChange = null)
+            Spacer(Modifier.width(10.dp))
+        }
         Column(Modifier.weight(1f)){Text(tree.treeID,style=MaterialTheme.typography.titleMedium)
             Text(tree.date.take(16).replace('T',' ')+" UTC",style=MaterialTheme.typography.bodySmall)}
-        Text("${tree.stations.size}/5  ›")
+        Text("${tree.stations.size}/5" + if (selecting) "" else "  ›")
     }
 }
 

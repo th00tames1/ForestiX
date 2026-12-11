@@ -25,6 +25,8 @@ interface TreeRepository {
     /// Soft delete: sets `deletedAt` (and `updatedAt`) to the given
     /// epoch-millis instant (default now).
     suspend fun delete(id: UUID, at: Long = System.currentTimeMillis())
+    suspend fun softDeleteFieldLogTrees(expected: List<Tree>, at: Long = System.currentTimeMillis()): Unit =
+        throw UnsupportedOperationException("Confirmed Field Log deletion is unavailable")
     suspend fun hardDelete(id: UUID)
     suspend fun listByPlot(plotId: UUID, includeDeleted: Boolean = false): List<Tree>
     suspend fun bySpeciesInProject(
@@ -64,6 +66,9 @@ class RoomTreeRepository(private val dao: TreeDao) : TreeRepository {
     override suspend fun delete(id: UUID, at: Long) {
         if (dao.softDelete(id, at) == 0) throw CruiseDataError.NotFound(id.toString())
     }
+
+    override suspend fun softDeleteFieldLogTrees(expected: List<Tree>, at: Long) =
+        dao.softDeleteFieldLogTrees(expected, at)
 
     override suspend fun hardDelete(id: UUID) {
         if (dao.deleteById(id) == 0) throw CruiseDataError.NotFound(id.toString())

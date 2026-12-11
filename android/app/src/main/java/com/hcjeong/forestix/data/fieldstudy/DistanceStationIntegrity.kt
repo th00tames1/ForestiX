@@ -62,6 +62,9 @@ object DistanceStationIntegrity {
     fun audit(root:File,inventory:Map<String,FieldExportFileProof>):List<FieldExportIssue> = buildList {
         if(!root.exists())return@buildList
         for(dir in checkNotNull(root.listFiles())){
+            // The log/CSV index validates this file separately. It is not a
+            // distance session, and the hidden sessions still retain evidence.
+            if (dir.name == DistanceValidationLog.DELETED_INDEX) continue
             val session=dir.name;val prefix="application/$DIRECTORY/$session/"
             if(runCatching{UUID.fromString(session).toString()}.getOrNull()!=session || !dir.isDirectory){
                 add(FieldExportIssue("invalid_distance_session",prefix));continue

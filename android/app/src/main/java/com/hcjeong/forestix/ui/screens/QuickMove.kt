@@ -107,7 +107,7 @@ object QuickMoveWords {
     const val MOVE_BUTTON = "Move to plot…"
 
     /// Discoverability for the long press, shown under the list.
-    const val HINT = "Press and hold a quick measurement to move it to another plot."
+    const val HINT = "Press and hold a quick measurement to select, move, or delete rows."
 
     // Destination picker
     const val PICK_TITLE = "Move to plot"

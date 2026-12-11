@@ -175,7 +175,7 @@ public struct MapHomeScreen: View {
     // Measurement covers.
     @State private var presentingDBHScan = false
     @AppStorage(DBHDistanceSeries.modePreference) private var distanceMode = false
-    @AppStorage(DBHDistanceSeries.activePreference) private var distanceSession = Data()
+    @State private var distanceSession: DBHDistanceSeries?
     @AppStorage(DBHDistanceSeries.heightPreference) private var includeDistanceHeight = false
     @State private var distanceReference = ""
     @State private var distanceCaliper = ""
@@ -184,7 +184,6 @@ public struct MapHomeScreen: View {
     @State private var distanceInputError: String?
     @State private var presentingDistanceSeries = false
     private var useDistanceSeries: Bool { DBHDistanceSeries.fromMeasure(developer:settings.developerMode,enabled:distanceMode) }
-    private var activeDistanceTree: String? { (try? JSONDecoder().decode(DBHDistanceSeries.self,from:distanceSession))?.treeID }
     @State private var presentingHeightScan = false
     @State private var presentingDistance = false
     @State private var presentingSampling = false
@@ -674,7 +673,9 @@ public struct MapHomeScreen: View {
             .navigationBarHidden(true)
             .portraitFullScreenCover(isPresented: $presentingDBHScan,
                              onDismiss: continueChainAfterDBH) {
-                if presentingDistanceSeries { NavigationStack { DBHDistanceValidationScreen() } }
+                if presentingDistanceSeries, let distanceSession {
+                    NavigationStack { DBHDistanceValidationScreen(series: distanceSession).id(distanceSession.id) }
+                }
                 else { dbhCover }
             }
             .portraitFullScreenCover(isPresented: $presentingHeightScan,
@@ -1912,30 +1913,24 @@ public struct MapHomeScreen: View {
                     .accessibilityIdentifier("mapHome.choose.distanceValidation")
             }
             if useDistanceSeries {
-                if activeDistanceTree == nil {
-                    HStack {
-                        TextField("D-tape (cm)",text:$distanceReference)
-                        TextField("Caliper (cm)",text:$distanceCaliper)
-                    }.textFieldStyle(.roundedBorder)
-                        #if os(iOS)
-                        .keyboardType(.decimalPad)
-                        #endif
-                    let heightUnit = settings.unitSystem == .imperial ? "ft" : "m"
-                    HStack {
-                        TextField("Clinometer (\(heightUnit))", text: $distanceClinometer)
-                        TextField("Laser (\(heightUnit))", text: $distanceLaser)
-                    }.textFieldStyle(.roundedBorder)
-                        #if os(iOS)
-                        .keyboardType(.decimalPad)
-                        #endif
-                    Text("Reference measurements are optional.").font(.caption).foregroundStyle(.secondary)
-                }
+                HStack {
+                    TextField("D-tape (cm)",text:$distanceReference)
+                    TextField("Caliper (cm)",text:$distanceCaliper)
+                }.textFieldStyle(.roundedBorder)
+                    #if os(iOS)
+                    .keyboardType(.decimalPad)
+                    #endif
+                let heightUnit = settings.unitSystem == .imperial ? "ft" : "m"
+                HStack {
+                    TextField("Clinometer (\(heightUnit))", text: $distanceClinometer)
+                    TextField("Laser (\(heightUnit))", text: $distanceLaser)
+                }.textFieldStyle(.roundedBorder)
+                    #if os(iOS)
+                    .keyboardType(.decimalPad)
+                    #endif
+                Text("Reference measurements are optional.").font(.caption).foregroundStyle(.secondary)
                 if let distanceInputError { Text(distanceInputError).font(.caption).foregroundStyle(.secondary) }
             }
-            if useDistanceSeries, let tree = activeDistanceTree {
-                chooserRow("Resume validation",tree,icon:"ruler",accessibilityID:"mapHome.choose.resumeValidation",
-                    divided:true,emphasized:true) { chooseDistanceSeries(full:false) }
-            } else {
             chooserRow("Full measurement", useDistanceSeries ? "1–5 m DBH + height" : "DBH → Height, one tree",
                        icon: "tree", accessibilityID: "mapHome.choose.full",
                        divided: true, emphasized: true) {
@@ -1956,7 +1951,6 @@ public struct MapHomeScreen: View {
                 lockChooserTree()
                 pendingChoice = .dbh
                 presentingChooser = false
-            }
             }
             chooserRow("Height", "Walk back, aim at the base and the top",
                        icon: "arrow.up.and.down", accessibilityID: "mapHome.choose.height",
@@ -2005,12 +1999,11 @@ public struct MapHomeScreen: View {
     private func chooseDistanceSeries(full:Bool) {
         guard useDistanceSeries else { return }
         do {
-            let series = try DBHDistanceSeries.startOrResume(saved: distanceSession,tree:chooserTreeName,
+            distanceSession = try DBHDistanceSeries.start(tree:chooserTreeName,
                 tape:distanceReference,caliper:distanceCaliper,full:full,includeHeight:includeDistanceHeight,
                 clinometer:distanceClinometer,laser:distanceLaser,heightInFeet:settings.unitSystem == .imperial)
-            if distanceSession.isEmpty { distanceSession = try JSONEncoder().encode(series) }
             pendingChoice = .distanceSeries; presentingChooser = false
-        } catch { distanceInputError = distanceSession.isEmpty ? error.localizedDescription : "Saved session cannot be read." }
+        } catch { distanceInputError = error.localizedDescription }
     }
 
     private func chooserRow(_ title: String,
@@ -2124,7 +2117,7 @@ public struct MapHomeScreen: View {
     /// continuation dialog in this mode. Closing the DBH cover without
     /// accepting cancels the chain.
     private func continueChainAfterDBH() {
-        if presentingDistanceSeries { presentingDistanceSeries = false; return }
+        if presentingDistanceSeries { presentingDistanceSeries = false; distanceSession = nil; return }
         if chainHeightPending {
             chainHeightPending = false
             fieldQuickUIFlow = FieldUIFlowClock(kind: .height)

@@ -96,6 +96,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import com.hcjeong.forestix.sensors.DbhDistanceSeries
+import com.hcjeong.forestix.ui.screens.dbh.openDbhDistanceValidation
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -897,6 +898,13 @@ fun MapHomeScreen(nav: NavController) {
             onDismiss = {
                 chooserOpen = false
                 chooserTreeOverride = null
+            },
+            onStartDistanceValidation = { series ->
+                if (!fieldLaunchBusy && chooserOpen) {
+                    openDbhDistanceValidation(nav, series)
+                    chooserOpen = false
+                    chooserTreeOverride = null
+                }
             },
             onChoose = choose@ { route, lockTree, name, speciesCode ->
                 if(fieldLaunchBusy)return@choose
@@ -1856,6 +1864,7 @@ private fun MeasureChooserSheet(
     /// cruiser and is drawn provisional until they pick.
     suggestedSpeciesConfirmed: Boolean = false,
     onDismiss: () -> Unit,
+    onStartDistanceValidation: (DbhDistanceSeries) -> Unit,
     /// (route, lockTree, name, speciesCode) — lockTree is true for the
     /// tree-bound rows (Full / DBH / Height), which pin the reading to
     /// `treeOverride` when set, else `nextTree`. Name and species ride along
@@ -1868,8 +1877,6 @@ private fun MeasureChooserSheet(
     val prefs=remember(context){context.getSharedPreferences("dbh-distance-validation",android.content.Context.MODE_PRIVATE)}
     var distanceMode by remember(prefs){mutableStateOf(prefs.getBoolean(DbhDistanceSeries.MODE_PREF,false))}
     val validating=DbhDistanceSeries.fromMeasure(developer,distanceMode)
-    val saved=if(validating)prefs.getString("active",null) else null
-    val active=remember(saved){saved?.let{runCatching{DbhDistanceSeries.decodeSession(it)}.getOrNull()}}
     val settings by LocalAppEnvironment.current.settings.state.collectAsStateWithLifecycle()
     val heightInFeet = settings.unitSystem == UnitSystem.IMPERIAL
     val heightUnit = if (heightInFeet) "ft" else "m"
@@ -1948,40 +1955,33 @@ private fun MeasureChooserSheet(
                 Switch(checked=distanceMode,onCheckedChange={distanceMode=it;prefs.edit().putBoolean(DbhDistanceSeries.MODE_PREF,it).apply()})
             }
             if(validating){
-                if(active==null){
-                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                        OutlinedTextField(reference,{reference=it;entryError=null},Modifier.weight(1f),singleLine=true,label={Text("D-tape (cm)")},
-                            keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
-                        OutlinedTextField(caliper,{caliper=it;entryError=null},Modifier.weight(1f),singleLine=true,label={Text("Caliper (cm)")},
-                            keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
-                    }
-                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                        OutlinedTextField(clinometer,{clinometer=it;entryError=null},Modifier.weight(1f),singleLine=true,
-                            label={Text("Clinometer ($heightUnit)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
-                        OutlinedTextField(laser,{laser=it;entryError=null},Modifier.weight(1f),singleLine=true,
-                            label={Text("Laser ($heightUnit)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
-                    }
-                    Text("Reference measurements are optional.",style=MaterialTheme.typography.bodySmall)
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                    OutlinedTextField(reference,{reference=it;entryError=null},Modifier.weight(1f),singleLine=true,label={Text("D-tape (cm)")},
+                        keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
+                    OutlinedTextField(caliper,{caliper=it;entryError=null},Modifier.weight(1f),singleLine=true,label={Text("Caliper (cm)")},
+                        keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
                 }
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                    OutlinedTextField(clinometer,{clinometer=it;entryError=null},Modifier.weight(1f),singleLine=true,
+                        label={Text("Clinometer ($heightUnit)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
+                    OutlinedTextField(laser,{laser=it;entryError=null},Modifier.weight(1f),singleLine=true,
+                        label={Text("Laser ($heightUnit)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
+                }
+                Text("Reference measurements are optional.",style=MaterialTheme.typography.bodySmall)
                 entryError?.let{Text(it,color=colors.textPrimary)}
             }
             fun chooseDiameter(full:Boolean){
                 if(!validating){onChoose(if(full)"${Routes.DBH}?chain=true" else Routes.DBH,true,treeName,speciesCode);return}
                 try{
-                    val previous=prefs.getString("active",null)
-                    val s=DbhDistanceSeries.startOrResume(previous,treeName,reference,full,
+                    val s=DbhDistanceSeries.start(treeName,reference,full,
                         prefs.getBoolean(DbhDistanceSeries.HEIGHT_PREF,false),caliper,clinometer,laser,heightInFeet)
-                    if(previous==null)check(prefs.edit().putString("active",s.encodeSession()).commit()){"Session could not be saved."}
-                    onChoose(Routes.DBH_DISTANCE_VALIDATION,false,null,null)
+                    onStartDistanceValidation(s)
                 }catch(e:Exception){entryError=e.message}
             }
             // Field fix: the chained DBH → Height capture is the common
             // whole-tree workflow, so it leads the sheet (emphasised icon
             // tile). "dbh?chain=true" tells DBH Accept to jump straight to
             // Height on the same tree instead of the continuation dialog.
-            if(validating && active!=null){
-                ChoiceRow(Icons.Filled.Straighten,"Resume validation",active.treeID,emphasized=true){chooseDiameter(false)}
-            }else{
             ChoiceRow(
                 Icons.Filled.Park,
                 "Full measurement",
@@ -1991,7 +1991,6 @@ private fun MeasureChooserSheet(
             HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
             ChoiceRow(Icons.Filled.Straighten, "Diameter (DBH)", if(validating)"1–5 m DBH validation" else "Scan the trunk with the camera") {
                 chooseDiameter(false)
-            }
             }
             HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
             ChoiceRow(Icons.Filled.Height, "Height", "Walk back, aim at the base and the top") {

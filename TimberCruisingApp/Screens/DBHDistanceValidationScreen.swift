@@ -8,8 +8,8 @@ struct DBHDistanceValidationScreen: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.scenePhase) private var phase
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(DBHDistanceSeries.activePreference) private var savedSeries = Data()
     @AppStorage(DBHDistanceSeries.modePreference) private var enabled = false
+    let series: DBHDistanceSeries
     @State private var heightDone = false
     @State private var notice = ""
     @State private var station: Int?
@@ -18,15 +18,14 @@ struct DBHDistanceValidationScreen: View {
     @State private var busy = false
     @State private var confirmEnd = false
     private let session = ARKitSessionManager.shared
-    private var series: DBHDistanceSeries? { try? JSONDecoder().decode(DBHDistanceSeries.self, from: savedSeries) }
 
     var body: some View {
         Group {
-            if !DBHDistanceSeries.fromMeasure(developer: settings.developerMode, enabled: enabled) || series == nil {
+            if !DBHDistanceSeries.fromMeasure(developer: settings.developerMode, enabled: enabled) {
                 Button("Back to map") { dismiss() }
-            } else if let series {
+            } else {
                 if checkedSeries != series.id {
-                    ProgressView("Checking saved stations…")
+                    ProgressView("Preparing validation…")
                 } else if series.includeHeight == true, !heightDone {
                     HeightScanScreen(viewModel:HeightScanViewModel(calibration:.identity),onAccept:{ result,meta in
                         guard let id=meta.measurementId else { return false }
@@ -56,8 +55,7 @@ struct DBHDistanceValidationScreen: View {
             Button("End this tree") { finish() }
             Button("Continue",role:.cancel) {}
         } message: { Text("Saved stations are kept. Uncaptured stations will have no record.") }
-        .task(id:savedSeries) {
-            guard let series else { return }
+        .task(id:series.id) {
             let state = await Task.detached(priority:.utility) { (series.next(),series.heightSaved()) }.value
             guard !Task.isCancelled else { return }
             station = state.0; heightDone = state.1; checkedSeries = series.id
@@ -72,7 +70,7 @@ struct DBHDistanceValidationScreen: View {
             .disabled(busy).padding(.trailing,12)
     }
 
-    private func finish() { savedSeries = Data(); dismiss() }
+    private func finish() { dismiss() }
 
     private func panel(_ series: DBHDistanceSeries, _ n:Int, sharedRaycaster:ARCenterRaycaster?) -> some View {
         DBHScanScreen(viewModel: DBHScanViewModel(calibration:.identity), fieldTargetLocked:true,

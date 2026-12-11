@@ -78,6 +78,7 @@ import com.hcjeong.forestix.ar.ArSessionHub
 import com.hcjeong.forestix.ar.MarkerShape
 import com.hcjeong.forestix.ar.Vec3
 import com.hcjeong.forestix.common.CameraPoseSpeedGuard
+import com.hcjeong.forestix.common.HeightCaptureTapGate
 import com.hcjeong.forestix.common.CameraPoseSpeedGuard.Verdict
 import com.hcjeong.forestix.common.MeasurementFormatter
 import com.hcjeong.forestix.common.TruthInput
@@ -290,6 +291,7 @@ fun HeightScanScreen(
     val type = Forestix.type
 
     var stage by remember { mutableStateOf(Stage.ANCHOR) }
+    val shutterGate = remember { HeightCaptureTapGate() }
     var anchorPt by remember { mutableStateOf<Vec3?>(null) }
     val location = remember(context) { LocationService.shared(context) }
     var anchorFix by remember { mutableStateOf<CLLocationSnapshot?>(null) }
@@ -1233,6 +1235,7 @@ fun HeightScanScreen(
         // it would put the OLD aim on the NEW height.
         discardHeldPhoto()
         stage = Stage.ANCHOR; anchorPt = null; anchorFix = null; standingOffset = null
+        shutterGate.reset()
         alphaBase = null; alphaTop = null; topOffset = null; baseOffset = null
         aimDriftM = null
         dhLive = 0f; anchorInitialDistM = null; initialStandingOffset = null
@@ -1809,7 +1812,20 @@ fun HeightScanScreen(
         // the WALKING readout triplet rides the live-value strip directly
         // above the row (iOS MeasureShutterRow wiring 1:1).
         if (showCapture && !hidingChromeForCapture) MeasureShutterBar(
-            onCapture = { if (crownActive) captureCrown() else captureHeight() },
+            onCapture = capture@{
+                if (crownActive) {
+                    captureCrown()
+                    return@capture
+                }
+                if (!shutterGate.allowsTap(SystemClock.elapsedRealtime())) return@capture
+                val before = stage
+                captureHeight()
+                // Only actual success arms the gate. A refused tap can be
+                // retried immediately, and no AR or pose checks are added.
+                if (stage != before) {
+                    shutterGate.didAdvance(SystemClock.elapsedRealtime())
+                }
+            },
             left = if (distanceSeries==null && stage == Stage.ANCHOR && !crownActive) {
                 {
                     MeasureCircleButton(icon = Icons.Filled.Keyboard, caption = "Manual") {

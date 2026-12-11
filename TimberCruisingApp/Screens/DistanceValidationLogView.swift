@@ -5,16 +5,42 @@ import Sensors
 struct DistanceValidationLogSection: View {
     @EnvironmentObject private var settings: AppSettings
     let records:[DistanceValidationLog.Tree]
+    let selection: Set<String>?
+    let onToggle: (String) -> Void
+    let onLongPress: (String) -> Void
+    let onDelete: (DistanceValidationLog.Tree) -> Void
     let didSave:()->Void
     @State private var selected:DistanceValidationLog.Tree?
     var body:some View {
         Section("1–5 m DBH validation") {
             ForEach(records) { t in
-                Button { selected=t } label:{
-                    HStack { VStack(alignment:.leading){ Text(t.treeID).font(.headline)
-                        Text(String(t.date.prefix(16)).replacingOccurrences(of:"T",with:" ")+" UTC").font(.caption).foregroundStyle(.secondary) }
-                        Spacer();Text("\(t.stations.count)/5").monospacedDigit()
-                        Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary) }
+                HStack {
+                    if let selection {
+                        Image(systemName: selection.contains(t.id) ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(selection.contains(t.id) ? Color.accentColor : .secondary)
+                            .accessibilityHidden(true)
+                    }
+                    VStack(alignment: .leading) {
+                        Text(t.treeID).font(.headline)
+                        Text(String(t.date.prefix(16)).replacingOccurrences(of: "T", with: " ") + " UTC")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("\(t.stations.count)/5").monospacedDigit()
+                    if selection == nil {
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+                .gesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in onLongPress(t.id) }
+                    .exclusively(before: TapGesture().onEnded { openOrToggle(t) }))
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAddTraits(selection?.contains(t.id) == true ? .isSelected : [])
+                .accessibilityAction { openOrToggle(t) }
+                .accessibilityAction(named: Text("Toggle selection")) { onLongPress(t.id) }
+                .swipeActions(allowsFullSwipe: false) {
+                    if selection == nil { Button("Delete", role: .destructive) { onDelete(t) } }
                 }
             }
         }.sheet(item:$selected){t in
@@ -22,6 +48,9 @@ struct DistanceValidationLogSection: View {
                 DistanceValidationDetail(tree:t,heightInFeet:settings.unitSystem == .imperial,didSave:didSave)
             }
         }
+    }
+    private func openOrToggle(_ record: DistanceValidationLog.Tree) {
+        if selection == nil { selected = record } else { onToggle(record.id) }
     }
 }
 

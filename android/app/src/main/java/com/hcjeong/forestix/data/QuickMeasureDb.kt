@@ -191,6 +191,24 @@ interface QuickMeasureDao {
     @Query("DELETE FROM entries WHERE id = :id")
     suspend fun deleteEntry(id: String)
 
+    @Query("DELETE FROM entries WHERE id COLLATE NOCASE IN (:ids)")
+    suspend fun deleteFieldLogReadingsById(ids: List<String>): Int
+
+    /** Permanently remove only the readings confirmed from the current log.
+     * Plot rows, attached images and raw capture bundles are untouched. */
+    @Transaction
+    suspend fun deleteFieldLogReadings(expected: List<QuickMeasureEntry>): List<QuickMeasureEntry> {
+        val current = allEntries().map { it.toDomain() }.associateBy { it.id }
+        verifyFieldLogDeleteSelection(expected, QuickMeasureEntry::id) { current[it] }
+        // Stay below SQLite's host-parameter limit even on older devices.
+        for (chunk in expected.chunked(500)) {
+            if (deleteFieldLogReadingsById(chunk.map { it.id.toString() }) != chunk.size) {
+                throw FieldLogDeleteConflict()
+            }
+        }
+        return allEntries().map { it.toDomain() }
+    }
+
     @Query("DELETE FROM entries")
     suspend fun clearEntries()
 

@@ -18,6 +18,8 @@ public protocol TreeRepository {
     func deleteIfUnchanged(_ expected: Tree) throws
     /// Soft delete: sets `deletedAt` to the given date (default now).
     func delete(id: UUID, at date: Date) throws
+    /// Soft delete the confirmed versions together, or leave all of them alone.
+    func softDeleteFieldLogTrees(_ expected: [Tree]) throws
     func hardDelete(id: UUID) throws
     func listByPlot(_ plotId: UUID, includeDeleted: Bool) throws -> [Tree]
     func listCurrentByPlot(_ plotId: UUID,includeDeleted: Bool) throws -> [Tree]
@@ -43,6 +45,9 @@ public extension TreeRepository {
     }
     func deleteIfUnchanged(_ expected: Tree) throws {
         throw FieldStudyError.conflict("Conditional inventory undo is unavailable")
+    }
+    func softDeleteFieldLogTrees(_ expected: [Tree]) throws {
+        throw FieldStudyError.conflict("Conditional inventory deletion is unavailable")
     }
     func read(id: UUID) throws -> Tree? { try read(id: id, includeDeleted: false) }
     func delete(id: UUID) throws { try delete(id: id, at: Date()) }
@@ -149,6 +154,27 @@ public final class CoreDataTreeRepository: TreeRepository {
             else { throw CoreDataError.notFound(id: id.uuidString) }
             e.deletedAt = date
             e.updatedAt = date
+        }
+    }
+
+    public func softDeleteFieldLogTrees(_ expected: [Tree]) throws {
+        guard !expected.isEmpty else { return }
+        try writeTree { ctx in
+            ctx.mergePolicy = NSErrorMergePolicy
+            let rows: [TreeEntity] = try expected.map { tree in
+                guard tree.deletedAt == nil,
+                      let row = try fetchOne(TreeEntity.self, entityName: "TreeEntity",
+                                             keyPath: "id", value: tree.id as CVarArg, in: ctx),
+                      try TreeMapper.toStruct(row) == tree else {
+                    throw FieldStudyError.conflict("Selected trees changed")
+                }
+                return row
+            }
+            let date = Date()
+            for row in rows {
+                row.deletedAt = date
+                row.updatedAt = date
+            }
         }
     }
 

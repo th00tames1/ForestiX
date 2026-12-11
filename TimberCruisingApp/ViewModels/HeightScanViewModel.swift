@@ -56,6 +56,23 @@ public final class HeightScanViewModel: ObservableObject {
     /// pointing at the ground.
     @Published public private(set) var resultGeneration: Int = 0
     @Published public private(set) var measurementId: String?
+    private static let shutterStageInterval: TimeInterval = 0.4
+    private var lastShutterStageAdvance: TimeInterval?
+
+    /// A rapid second `+` tap must not capture the next sighting before the
+    /// user can aim at it. Arm this UI-only guard after a successful stage
+    /// change, measured from completion so synchronous capture work cannot
+    /// consume the whole interval. A refused tap remains immediately retryable.
+    func handleShutterTap(clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                          _ capture: () -> Void) {
+        let now = clock()
+        guard now.isFinite,
+              lastShutterStageAdvance.map({ now - $0 >= Self.shutterStageInterval }) ?? true else { return }
+        let previousStage = state
+        capture()
+        if state != previousStage { lastShutterStageAdvance = max(now, clock()) }
+    }
+
     public var onFieldCaptureEvent: (@MainActor @Sendable (FieldCaptureEvent) -> Void)?
     public var fieldCapturePermission: (@MainActor @Sendable (_ typed: Bool,_ continuing: Bool) -> String?)?
     private func mayContinueFieldCapture() -> Bool {
@@ -1144,6 +1161,7 @@ public final class HeightScanViewModel: ObservableObject {
     }
 
     public func retake() {
+        lastShutterStageAdvance = nil
         rawIMU?.pause(); rawIMU = nil
         recordAnchorFrame = nil; recordAnchorJPEG = nil; recordAnchorImageMetadata = nil
         if let measurementId { onFieldCaptureEvent?(.abandoned(id: measurementId,reason: "retake")) }

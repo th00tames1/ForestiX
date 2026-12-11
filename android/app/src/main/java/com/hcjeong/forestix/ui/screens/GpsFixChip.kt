@@ -98,12 +98,12 @@ internal fun gpsFixAgeText(ageMs: Long): String {
  * The GPS chip.
  *
  * @param fix the host screen's live snapshot, when it already collects one
- *   (the map does). Null falls back to the shared service's own flow, then
- *   to the last fix any screen saved.
+ *   (the map does). Null falls back to the shared service's own flow.
  * @param acquiresService true on the AR measurement screens: the chip is the
  *   only thing asking for location in its corner there, and holding the
  *   service alive for the length of a scan is what puts a fix on the stored
- *   reading. The map already owns an acquire for its own lifetime.
+ *   reading. Scan chips show a fix eligible for tree capture instead of
+ *   turning green on a coarse map-only fix. The map owns its own acquire.
  */
 @Composable
 fun GpsFixChip(
@@ -143,8 +143,9 @@ fun GpsFixChip(
         }
     }
 
-    val own by location.latestSnapshot.collectAsStateWithLifecycle()
-    val snap = fix ?: own ?: LocationService.lastGlobalFix
+    val own by (if (acquiresService) location.latestTreeSnapshot else location.latestSnapshot)
+        .collectAsStateWithLifecycle()
+    val snap = fix ?: own
 
     // 1 s tick so the age suffix and the dot tier move while the chip is on
     // screen — a frozen "3s" on a fix that died two minutes ago is the

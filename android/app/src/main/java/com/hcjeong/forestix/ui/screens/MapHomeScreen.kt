@@ -281,7 +281,7 @@ fun MapHomeScreen(nav: NavController) {
     // Last fix → else newest located reading → else the Peavy Hall fallback,
     // always at DefaultZoom (iOS startUp()).
     val initialCamera = remember {
-        val fromFix = LocationService.lastGlobalFix?.let {
+        val fromFix = freshFixOrNull(LocationService.lastGlobalFix, System.currentTimeMillis())?.let {
             CoordinateConversions.LatLon(latitude = it.latitude, longitude = it.longitude)
         }
         val fromEntry = entries.firstOrNull { it.latitude != null && it.longitude != null }?.let {
@@ -295,7 +295,7 @@ fun MapHomeScreen(nav: NavController) {
     var mapCenter by remember { mutableStateOf(initialCamera.first) }
     var awaitingFirstFix by remember { mutableStateOf(initialCamera.second) }
     LaunchedEffect(fix) {
-        val snap = fix
+        val snap = freshFixOrNull(fix, System.currentTimeMillis())
         if (awaitingFirstFix && snap != null) {
             awaitingFirstFix = false
             mapCenter = CoordinateConversions.LatLon(
@@ -676,10 +676,9 @@ fun MapHomeScreen(nav: NavController) {
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     GpsFixChip(fix)
                 }
-                // My-location: recentre on the freshest fix (this screen's
-                // live service, else the last global fix) without ever
-                // zooming OUT past DefaultZoom. Dimmed no-op until any fix exists.
-                val locateSnap = fix ?: LocationService.lastGlobalFix
+                // My-location: use the same live fix as the blue dot, never
+                // a stale coordinate from a previous site.
+                val locateSnap = usableFix
                 RoundChromeButton(
                     Icons.Filled.MyLocation,
                     "My location",
@@ -830,7 +829,7 @@ fun MapHomeScreen(nav: NavController) {
                                 // Field fix: opening a measurement on a pin
                                 // that is far from where the cruiser stands
                                 // is usually a mis-tap — confirm past 30 m.
-                                val snap = fix ?: LocationService.lastGlobalFix
+                                val snap = usableFix
                                 val distM = snap?.let {
                                     GeoMath.distanceM(
                                         it.latitude, it.longitude,
@@ -1271,8 +1270,9 @@ private fun kindLetter(kind: MeasureKind): String = when (kind) {
 
 private fun isWarnTier(raw: String) = raw == "yellow" || raw == "red"
 
-/// Entries WITH coords, grouped by treeNumber (one pin per tree, anchored at
-/// the newest located reading); tree-less located entries pin individually.
+/// Entries WITH coords, grouped by treeNumber. Anchor each tree's pin at a
+/// near-tree DBH reading when there is one, then at the height's trunk fix.
+/// Entries without a tree number still pin individually.
 private fun buildTreePins(entries: List<QuickMeasureEntry>): List<TreePin> {
     val located = entries.filter { it.latitude != null && it.longitude != null }
     val pins = mutableListOf<TreePin>()
@@ -1284,7 +1284,9 @@ private fun buildTreePins(entries: List<QuickMeasureEntry>): List<TreePin> {
             // The peek card shows the whole tree, including readings that
             // were captured without a fix.
             val all = entries.filter { it.treeNumber == number }
-            val anchor = group.first() // newest located (entries are newest-first)
+            val anchor = group.firstOrNull { it.kind == MeasureKind.DBH }
+                ?: group.firstOrNull { it.kind == MeasureKind.HEIGHT }
+                ?: group.first() // newest located within each kind
             pins += TreePin(
                 id = "tree-$number",
                 coordinate = CoordinateConversions.LatLon(

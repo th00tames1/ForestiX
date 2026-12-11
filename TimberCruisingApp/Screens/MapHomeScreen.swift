@@ -1007,7 +1007,7 @@ public struct MapHomeScreen: View {
     }
 
     /// One pin per tree number with at least one located reading —
-    /// anchored at the newest located entry but carrying ALL of the
+    /// anchored by DBH first, then height, but carrying ALL of the
     /// tree's entries (including no-fix readings); tree-less located
     /// entries stand alone, titled by their kind letter.
     private struct MapPin: Identifiable {
@@ -1032,10 +1032,11 @@ public struct MapHomeScreen: View {
             }
         }
         var out: [MapPin] = byTree.keys.sorted().map { number in
-            // Anchor at the newest LOCATED reading, but the pin
-            // represents the WHOLE tree: badges, warn tint and the peek
-            // card include readings captured without a fix.
-            let anchor = byTree[number]![0]
+            // DBH is closest to the stem, especially for historical height
+            // readings that stored the observer's walk-off location.
+            let located = byTree[number]!
+            let anchor = located.first { $0.kind == .dbh }
+                ?? located.first { $0.kind == .height } ?? located[0]
             let all = history.entries.filter { $0.treeNumber == number }
             return MapPin(id: "tree-\(number)",
                           treeNumber: number,

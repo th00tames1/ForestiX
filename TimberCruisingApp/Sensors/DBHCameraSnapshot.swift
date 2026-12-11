@@ -10,6 +10,39 @@ public enum DBHSnapshotIdentity {
         return frame.timestamp.isFinite && image.cameraFrameSeconds == frame.timestamp && image.sourceFrameId == id &&
             frame.viewMapping != nil && image.viewToImage?.count == 6 && image.viewToImage!.allSatisfy(\.isFinite)
     }
+
+    static func viewToImage(frame: ARDepthFrame, imageWidth: Int, imageHeight: Int) -> [Double]? {
+        guard let map = frame.viewMapping, frame.width > 0, frame.height > 0,
+              imageWidth > 0, imageHeight > 0 else { return nil }
+        let sx = Double(imageWidth) / Double(frame.width)
+        let sy = Double(imageHeight) / Double(frame.height)
+        return [map.a*sx, map.b*sx, map.tx*sx, map.c*sy, map.d*sy, map.ty*sy]
+    }
+}
+
+/// Live inference samples new camera frames at its own cadence. A converted
+/// depth grid is reusable only when it belongs to that exact AR frame and
+/// to the viewport being used for the RGB mask projection.
+public enum DBHLiveFramePolicy {
+    public static let maxInputAgeSeconds: TimeInterval = 0.25
+
+    public static func isNewAndFresh(timestamp: TimeInterval, now: TimeInterval,
+                                     after lastSubmitted: TimeInterval?) -> Bool {
+        guard timestamp.isFinite, now.isFinite,
+              (0...maxInputAgeSeconds).contains(now - timestamp) else { return false }
+        return lastSubmitted.map { timestamp > $0 } ?? true
+    }
+
+    static func canUseConvertedDepth(_ depth: ARDepthFrame, timestamp: TimeInterval,
+                                     viewportRevision: UInt64) -> Bool {
+        depth.timestamp == timestamp && depth.viewportRevision == viewportRevision && depth.viewMapping != nil
+    }
+
+    public static func hasSameRegistration(_ source: ARDepthFrame, _ current: ARDepthFrame) -> Bool {
+        guard let mapping = source.viewMapping else { return false }
+        return source.viewportRevision == current.viewportRevision && mapping == current.viewMapping &&
+            source.width == current.width && source.height == current.height
+    }
 }
 
 #if canImport(CoreImage) && canImport(CoreVideo)

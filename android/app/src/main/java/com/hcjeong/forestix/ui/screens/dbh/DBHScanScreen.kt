@@ -179,7 +179,8 @@ import com.hcjeong.forestix.ui.theme.Forestix
 import com.hcjeong.forestix.ui.theme.ForestixProminentButton
 import com.hcjeong.forestix.ui.theme.ForestixSpace
 import com.hcjeong.forestix.ui.theme.ForestixWhiteButton
-import com.hcjeong.forestix.ui.screens.cruise.freshFixOrNull
+import com.hcjeong.forestix.positioning.CLLocationSnapshot
+import com.hcjeong.forestix.positioning.LocationService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -361,6 +362,8 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
     // only once a reading has taken ownership of it. Same shape and the same
     // lifetime rules as iOS `DBHScanScreen.heldPhoto`.
     var heldPhoto by remember { mutableStateOf<String?>(null) }
+    val location = remember(context) { LocationService.shared(context) }
+    var shutterFix by remember { mutableStateOf<CLLocationSnapshot?>(null) }
     // Scan metadata (species / position / damage / note) attached on Accept.
     // Seeded from the chooser's species control when it was used, so the
     // details chip already reads the species the cruiser picked at the tree.
@@ -996,11 +999,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
             projectId = cruise?.projectId?.toString(),
             plotId = cruise?.plotId?.toString() ?: pendingLock?.plotID?.toString() ?: env.history.activePlotID.value?.toString(),
             treeNumber = cruise?.treeNumber ?: pendingTree,
-            // Same freshness gate as the accept path — a bundle must not
-            // claim a position the app would refuse to draw.
-            gps = freshFixOrNull(
-                com.hcjeong.forestix.positioning.LocationService.lastGlobalFix,
-                System.currentTimeMillis()),
+            gps = shutterFix,
         )
         // The attempt, result row and raw bundle share the ID minted at tap.
         lastRawCaptureId = id
@@ -1686,7 +1685,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
         val cruise=CruiseCapture.target
         val ctx=contextOverride?:RawCaptureStore.CaptureContext(if(cruise==null)"quick"else"cruise",cruise?.projectId?.toString(),
             cruise?.plotId?.toString()?:pendingLock?.plotID?.toString()?:env.history.activePlotID.value?.toString(),cruise?.treeNumber?:pendingTree,
-            freshFixOrNull(com.hcjeong.forestix.positioning.LocationService.lastGlobalFix,System.currentTimeMillis()))
+            shutterFix)
         val evidence=RawCaptureEvidence(id,resultSeconds=SystemClock.elapsedRealtimeNanos()/1e9,
             displayedResult=RawCapturedResult(null,null,null,null,false),ai=ai,attemptFailureReason=reason,
             scalars=mapOf("left_view_fraction" to adjustLeftFrac.toDouble(),"right_view_fraction" to adjustRightFrac.toDouble(),
@@ -1709,6 +1708,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
     fun capture() {
         if (accepting || stage == Stage.CAPTURING) return
         val id = fieldCapture.tryBegin(rawCaptureArmed, segmentationDroveTheBracket) ?: return
+        shutterFix = location.treeCaptureFix()
         rawAIRecordingWarning = null
         val ai = fieldAI()
         val source = aiSource(ai); val recordAI = recordAIInputs
@@ -1838,13 +1838,14 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
     fun captureFrozenAuto() {
         if(accepting||stage!=Stage.AIMING||!resumed)return
         val id=fieldCapture.tryBegin(rawCaptureArmed,true)?:return
+        shutterFix = location.treeCaptureFix()
         lastRawCaptureId=null;rawCaptureStatus=null
         captureFrameTotal=settings.dbhCaptureMode.frameCount(settings.developerMode)
         val recordAI=recordAIInputs
         val tree= CruiseCapture.target
         val capturedContext=RawCaptureStore.CaptureContext(if(tree==null)"quick"else"cruise",tree?.projectId?.toString(),
             tree?.plotId?.toString()?:pendingLock?.plotID?.toString()?:env.history.activePlotID.value?.toString(),tree?.treeNumber?:pendingTree,
-            freshFixOrNull(com.hcjeong.forestix.positioning.LocationService.lastGlobalFix,System.currentTimeMillis()))
+            shutterFix)
         val inferenceId=java.util.UUID.randomUUID().toString()
         val started=SystemClock.elapsedRealtimeNanos()/1e9
         stage=Stage.CAPTURING;failure=null;captureRefusal=null;rawAIRecordingWarning=null
@@ -1957,6 +1958,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
         if(segmentationDroveTheBracket){captureFrozenAuto();return}
         if (accepting || stage == Stage.CAPTURING) return
         val id = fieldCapture.tryBegin(rawCaptureArmed, segmentationDroveTheBracket) ?: return
+        shutterFix = location.treeCaptureFix()
         rawAIRecordingWarning = null
         if (segmentationDroveTheBracket) {
             if (!liveMaskFrameCompatible(liveMaskFrame, controller.acquireDbhDepthFrame())) {
@@ -2222,16 +2224,9 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
             // frame at Save is the keyboard panel and whatever the phone
             // happened to be pointing at.
             val photo = heldPhoto
-            // FRESHNESS-GATED. lastGlobalFix is the newest fix ANY screen
-            // ever saw, with no age check, so a red GPS chip and a green one
-            // used to produce byte-identical records: a cruiser under heavy
-            // canopy stamped every tree in the plot with the position they
-            // had when they walked in. The same rule the map, the plot
-            // verdict and the chip itself use decides here — an unusable fix
-            // stores NO position rather than a confident wrong one.
-            val fix = freshFixOrNull(
-                com.hcjeong.forestix.positioning.LocationService.lastGlobalFix,
-                System.currentTimeMillis())
+            // Keep the fix from the near-tree shutter, even if the operator
+            // walks away before accepting. A typed diameter has no shutter.
+            val fix = if (r.method == DBHMethod.MANUAL_VISUAL) location.treeCaptureFix() else shutterFix
             if (cruise != null) {
                 // Cruise mode: the SAME accept pedigree (value + σ + meta +
                 // GPS + photo) lands on a cruise Tree row in the active

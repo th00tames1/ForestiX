@@ -329,6 +329,7 @@ public final class DBHScanViewModel: ObservableObject {
     private var liveAutoGeneration: UInt64 = 0
     #if canImport(OnnxRuntimeBindings)
     private var segmentationTask: Task<Void, Never>?
+    private var lastSubmittedLiveFrameTime: TimeInterval?
     #endif
 
     public func requestAutoAlignment() {
@@ -382,9 +383,7 @@ public final class DBHScanViewModel: ObservableObject {
             let decision = LiveStemResultPolicy.evaluate(age: time - source.timestamp,
                 travelMeters: Double(simd_distance(source.cameraPoseWorld.columns.3, frame.cameraPoseWorld.columns.3)),
                 facingDot: Double(simd_dot(source.cameraPoseWorld.columns.2, frame.cameraPoseWorld.columns.2)),
-                mappingCompatible: source.viewMapping == frame.viewMapping &&
-                    source.viewportRevision == frame.viewportRevision &&
-                    source.width == frame.width && source.height == frame.height,
+                mappingCompatible: DBHLiveFramePolicy.hasSameRegistration(source, frame),
                 upDot: Double(simd_dot(source.cameraPoseWorld.columns.1, frame.cameraPoseWorld.columns.1)))
             if !decision.displayMask { liveMaskPreview.reset(); liveMaskFrame = nil }
         }
@@ -398,13 +397,11 @@ public final class DBHScanViewModel: ObservableObject {
     #if canImport(OnnxRuntimeBindings)
     private struct SegmentationTick {
         let id = UUID().uuidString
-        let buffer: CVPixelBuffer
-        let frame: ARDepthFrame
+        let input: DBHCameraSnapshot
         let viewSize: CGSize
         let generation: UInt64
         let started: Double
         let recordAI: Bool
-        let imageMetadata: RawCapturedImage?
     }
 
     /// One worker, up to 16 Hz (8 Hz under thermal pressure). No AR buffer retained.
@@ -421,9 +418,9 @@ public final class DBHScanViewModel: ObservableObject {
                 let outcome = await Task.detached(priority: .userInitiated) {
                     Result {
                         try YoloBoundaryAligner.withShared { model in
-                            if tick.recordAI { return try model.trackWithCapture(buffer: tick.buffer,frame: tick.frame,
-                                viewSize: tick.viewSize,id: tick.id,sourceImage: tick.imageMetadata,started: tick.started) }
-                            return YoloTrackedCapture(observation: try model.track(buffer: tick.buffer,frame: tick.frame,viewSize: tick.viewSize))
+                            if tick.recordAI { return try model.trackWithCapture(buffer: tick.input.buffer,frame: tick.input.frame,
+                                viewSize: tick.viewSize,id: tick.id,sourceImage: tick.input.image,started: tick.started) }
+                            return YoloTrackedCapture(observation: try model.track(buffer: tick.input.buffer,frame: tick.input.frame,viewSize: tick.viewSize))
                         }
                     }
                 }.value
@@ -447,21 +444,20 @@ public final class DBHScanViewModel: ObservableObject {
             clearLiveAutoLock(); autoAlignmentMessage = refusal; return nil
         }
         let now = ProcessInfo.processInfo.systemUptime
-        // Check the cheap refusal conditions before allocating/copying RGB.
-        // Keep the deep snapshot itself: the worker must not retain ARKit's
-        // original camera buffer or let another inference overwrite its input.
-        guard let frame = session.latestDepthFrame, frame.viewMapping != nil,
-              now >= frame.timestamp, now - frame.timestamp <= 0.25,
-              viewSize.width > 1, viewSize.height > 1 else {
+        guard viewSize.width.isFinite, viewSize.height.isFinite,
+              viewSize.width > 1, viewSize.height > 1,
+              let input = session.captureLiveDBHSnapshot(after: lastSubmittedLiveFrameTime) else {
             liveMaskPreview.update(nil, at: now)
             expireLiveMask(at: now)
             return nil
         }
+        if let refusal = orientationRefusal(for: input.frame) {
+            clearLiveAutoLock(); autoAlignmentMessage = refusal; return nil
+        }
+        lastSubmittedLiveFrameTime = input.frame.timestamp
         let recordAI = rawCaptureEnabled && rawCapturePreserveAIInputs
-        let input = recordAI ? session.currentCameraInputSnapshot() : nil
-        guard let live = input?.buffer ?? session.currentCameraPixelBuffer(),let buffer = Self.copyPixelBuffer(live) else { return nil }
-        return SegmentationTick(buffer: buffer, frame: frame, viewSize: viewSize,
-                                generation: generation, started: now,recordAI: recordAI,imageMetadata: input?.metadata)
+        return SegmentationTick(input: input, viewSize: viewSize,
+                                generation: generation, started: now, recordAI: recordAI)
     }
 
     private func applyLiveAuto(_ outcome: Result<YoloTrackedCapture, Error>, tick: SegmentationTick) {
@@ -469,16 +465,16 @@ public final class DBHScanViewModel: ObservableObject {
         guard tick.generation == liveAutoGeneration, segmentationEnabled, !edgeAdjustActive, !autoAlignmentPaused,
               state == .idle || state == .aligning || state == .armed else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard orientationRefusal(for: tick.frame) == nil,
+        let source = tick.input.frame
+        guard orientationRefusal(for: source) == nil,
               let current = session.latestDepthFrame, viewSize == tick.viewSize,
-              current.viewMapping == tick.frame.viewMapping,
-              current.viewportRevision == tick.frame.viewportRevision else {
+              DBHLiveFramePolicy.hasSameRegistration(source, current) else {
             clearLiveAutoLock(); autoAlignmentMessage = "Finding stem…"; return
         }
-        let decision = LiveStemResultPolicy.evaluate(age: now - tick.started,
-            travelMeters: Double(simd_distance(current.cameraPoseWorld.columns.3, tick.frame.cameraPoseWorld.columns.3)),
-            facingDot: Double(simd_dot(current.cameraPoseWorld.columns.2, tick.frame.cameraPoseWorld.columns.2)),
-            upDot: Double(simd_dot(current.cameraPoseWorld.columns.1, tick.frame.cameraPoseWorld.columns.1)))
+        let decision = LiveStemResultPolicy.evaluate(age: now - source.timestamp,
+            travelMeters: Double(simd_distance(current.cameraPoseWorld.columns.3, source.cameraPoseWorld.columns.3)),
+            facingDot: Double(simd_dot(current.cameraPoseWorld.columns.2, source.cameraPoseWorld.columns.2)),
+            upDot: Double(simd_dot(current.cameraPoseWorld.columns.1, source.cameraPoseWorld.columns.1)))
         validateLiveMask(for: current, at: now)
         switch outcome {
         case .success(let tracked):
@@ -494,10 +490,10 @@ public final class DBHScanViewModel: ObservableObject {
             }
             #endif
             if decision.displayMask {
-                liveMaskPreview.update(observation, at: tick.started, receivedAt: now)
+                liveMaskPreview.update(observation, at: source.timestamp, receivedAt: now)
                 if observation?.mask != nil,
-                   liveMaskPreview.guideSourceTime == tick.started || liveMaskFrame == nil {
-                    liveMaskFrame = tick.frame; liveMaskInferenceId = tick.id; liveAIRecordSource = latestAIRecordSource
+                   liveMaskPreview.guideSourceTime == source.timestamp || liveMaskFrame == nil {
+                    liveMaskFrame = source; liveMaskInferenceId = tick.id; liveAIRecordSource = latestAIRecordSource
                 }
             }
             liveStemMask = liveMaskPreview.expire(at: now)
@@ -508,7 +504,7 @@ public final class DBHScanViewModel: ObservableObject {
             if let candidate = liveMaskPreview.bracketForDepth(at: now) {
                 edgeBracketLeftFraction = candidate.leftFraction
                 edgeBracketRightFraction = candidate.rightFraction
-                if liveMaskPreview.guideSourceTime == tick.started {
+                if liveMaskPreview.guideSourceTime == source.timestamp {
                     boundaryInferenceId = tick.id; boundaryAIRecordSource = latestAIRecordSource
                 }
             }
@@ -536,6 +532,7 @@ public final class DBHScanViewModel: ObservableObject {
         liveAutoGeneration &+= 1
         #if canImport(OnnxRuntimeBindings)
         segmentationTask?.cancel(); segmentationTask = nil
+        lastSubmittedLiveFrameTime = nil
         #endif
         autoAlignmentBusy = false
     }
@@ -545,47 +542,6 @@ public final class DBHScanViewModel: ObservableObject {
         pauseSegmentationFeed(); clearLiveAutoLock()
         autoAlignmentMessage = nil
     }
-
-    #if canImport(OnnxRuntimeBindings)
-    /// A deep copy of one camera frame, so nothing of ARKit's outlives the
-    /// call that vended it. Returns nil rather than risking a partial copy.
-    private nonisolated static func copyPixelBuffer(_ src: CVPixelBuffer) -> CVPixelBuffer? {
-        let w = CVPixelBufferGetWidth(src)
-        let h = CVPixelBufferGetHeight(src)
-        let fmt = CVPixelBufferGetPixelFormatType(src)
-        var out: CVPixelBuffer?
-        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
-        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, fmt,
-                                  attrs as CFDictionary, &out) == kCVReturnSuccess,
-              let dst = out else { return nil }
-        CVPixelBufferLockBaseAddress(src, .readOnly)
-        CVPixelBufferLockBaseAddress(dst, [])
-        defer {
-            CVPixelBufferUnlockBaseAddress(dst, [])
-            CVPixelBufferUnlockBaseAddress(src, .readOnly)
-        }
-        let planes = max(1, CVPixelBufferGetPlaneCount(src))
-        if CVPixelBufferGetPlaneCount(src) == 0 {
-            guard let s = CVPixelBufferGetBaseAddress(src),
-                  let d = CVPixelBufferGetBaseAddress(dst) else { return nil }
-            memcpy(d, s, CVPixelBufferGetDataSize(src))
-            return dst
-        }
-        for i in 0..<planes {
-            guard let s = CVPixelBufferGetBaseAddressOfPlane(src, i),
-                  let d = CVPixelBufferGetBaseAddressOfPlane(dst, i) else { return nil }
-            let rows = CVPixelBufferGetHeightOfPlane(src, i)
-            let sBpr = CVPixelBufferGetBytesPerRowOfPlane(src, i)
-            let dBpr = CVPixelBufferGetBytesPerRowOfPlane(dst, i)
-            let bpr = min(sBpr, dBpr)
-            for r in 0..<rows {
-                memcpy(d.advanced(by: r * dBpr), s.advanced(by: r * sBpr), bpr)
-            }
-        }
-        return dst
-    }
-
-    #endif
 
     // No session-wide axis vote: each preview follows the display transform.
 

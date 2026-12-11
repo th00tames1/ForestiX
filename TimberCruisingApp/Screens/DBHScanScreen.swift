@@ -127,6 +127,7 @@ public struct DBHScanScreen: View {
     /// screen. It is released (not deleted) only once a reading has taken
     /// ownership of it.
     @State private var heldPhoto: String?
+    @State private var nearTreeFix: RawCaptureGPS?
     /// True between `onDisappear` and the next `onAppear`. Read by
     /// `captureHeldPhoto` only: its 80 ms settle is an unstructured task that
     /// outlives the screen, and a shot taken after the screen is gone is both
@@ -1068,22 +1069,14 @@ public struct DBHScanScreen: View {
             if newState == .accepted, let r = viewModel.result {
                 // Auto-capture (map home): the snapshot of the AR view + the
                 // measurement overlays was already taken, at the moment the
-                // burst landed (see `heldPhoto`) — Accept only attaches it,
-                // together with the latest GPS fix from the badge's running
-                // location service. A TYPED diameter has no such moment and
+                // burst landed (see `heldPhoto`) — Accept attaches it and
+                // the GPS snapshot from the shutter. A TYPED diameter has no such moment and
                 // carries no photo: the frame at Save is the keyboard panel
                 // and whatever the phone happened to be pointing at, which is
                 // evidence of nothing.
                 Task { @MainActor in
                     let photo = heldPhoto
-                    // FRESHNESS-GATED. `lastGlobalFix` is the newest fix ANY screen ever saw,
-                    // with no age check, so a red GPS chip and a green one used to produce
-                    // byte-identical records: a cruiser under heavy canopy stamped every tree in
-                    // the plot with the position they had when they walked in. The same rule the
-                    // map, the plot verdict and the chip itself use decides here — an unusable
-                    // fix stores NO position rather than a confident wrong one.
-                    let fix = FixFreshness.usable(
-                        LocationService.lastGlobalFix)
+                    let fix = r.method == .manualVisual ? Self.currentGPS() : nearTreeFix
                     let meta = ScanMetadata(
                         speciesCode: metaSpecies,
                         // Always breast height, and no longer a question the
@@ -1096,8 +1089,8 @@ public struct DBHScanScreen: View {
                         damageCodes: metaDamage,
                         note: metaNote,
                         photoPath: photo,
-                        latitude: fix?.latitude,
-                        longitude: fix?.longitude,
+                        latitude: fix?.lat,
+                        longitude: fix?.lon,
                         // Edge provenance. "typed" is its OWN value, not
                         // "auto": a hand-entered diameter had no edge-finder
                         // and no bracket, and filing it under "auto" put a
@@ -1271,9 +1264,10 @@ public struct DBHScanScreen: View {
         // without the screen re-appearing, so a context built only in
         // `.onAppear` stamped every bundle in the plot with the FIRST tree's
         // number. This call runs off the current body, so `tallyTreeNumber`
-        // here is the tree actually being measured. (It also refreshes the GPS
-        // tag, which is why the old fix-refresh line is gone.)
+        // here is the tree actually being measured.
         configureRawCapture()
+        nearTreeFix = Self.currentGPS()
+        viewModel.rawCaptureGPS = nearTreeFix
         let frame = viewModel.session.latestDepthFrame
         let width  = Double(frame?.width  ?? 256)
         let height = Double(frame?.height ?? 192)
@@ -1304,16 +1298,13 @@ public struct DBHScanScreen: View {
             plotID: (cruisePlotInfo?.plotID ?? quickPlotID)?.uuidString,
             treeNumber: captureTreeNumber,
             units: settings.unitSystem.rawValue)
-        viewModel.rawCaptureGPS = Self.currentGPS()
         // Manual entry is typed in whatever the active unit system is.
         viewModel.unitSystem = settings.unitSystem
         storageLow = viewModel.rawCaptureEnabled && RawCaptureStore.isStorageLow()
     }
 
     static func currentGPS() -> RawCaptureGPS? {
-        // Same freshness gate as the accept path — a bundle must not
-        // claim a position the app would refuse to draw.
-        guard let fix = FixFreshness.usable(LocationService.lastGlobalFix)
+        guard let fix = FixFreshness.forTreeCapture(LocationService.shared.latestSnapshot)
         else { return nil }
         return RawCaptureGPS(lat: fix.latitude, lon: fix.longitude,
                              accM: fix.horizontalAccuracyM)

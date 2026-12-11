@@ -1547,12 +1547,14 @@ public struct HeightScanScreen: View {
             crownCapture()
             return
         }
-        switch viewModel.state {
-        case .idle, .anchorSet:              anchorTap()
-        case .walking:                       aimBaseTap()
-        case .aimTopArmed, .aimTopCaptured:  aimTopTap()
-        case .aimBaseArmed:                  aimBaseTap()
-        default:                             break
+        viewModel.handleShutterTap {
+            switch viewModel.state {
+            case .idle, .anchorSet:              anchorTap()
+            case .walking:                       aimBaseTap()
+            case .aimTopArmed, .aimTopCaptured:  aimTopTap()
+            case .aimBaseArmed:                  aimBaseTap()
+            default:                             break
+            }
         }
     }
 

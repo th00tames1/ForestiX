@@ -45,6 +45,9 @@ object Routes {
     /// cluster, and the offline-basemap sheet. The app's start destination.
     const val MAP_HOME = "mapHome"
     const val FIELD_LOG = "fieldLog"
+    const val FIELD_LOG_CRUISE = "fieldLog/cruise"
+    const val FIELD_LOG_PROJECT = "fieldLog/project/{projectId}"
+    fun fieldLogProject(id: UUID) = "fieldLog/project/$id"
     /// The field log opened already narrowed to ONE cruise plot — the one
     /// the cruiser has open (cruise project sheet → "Field log · Plot N").
     /// Separate from [FIELD_LOG] so the unscoped entries keep showing
@@ -79,13 +82,18 @@ fun ForestixRoot() {
     NavHost(navController = nav, startDestination = Routes.MAP_HOME) {
         composable(Routes.MAP_HOME) { MapHomeScreen(nav) }
         composable(Routes.FIELD_LOG) { FieldLogScreen(nav) }
+        composable(Routes.FIELD_LOG_CRUISE) { FieldLogScreen(nav, initialScope = FieldLogScope.AllCruise) }
+        composable(Routes.FIELD_LOG_PROJECT) { back ->
+            val id = runCatching { UUID.fromString(back.arg("projectId")) }.getOrNull()
+            FieldLogScreen(nav, initialScope = id?.let { FieldLogScope.CruiseProject(it) } ?: FieldLogScope.AllCruise)
+        }
         composable(Routes.FIELD_LOG_PLOT) { back ->
             // A malformed id would be a bug in the caller, not something the
             // cruiser can produce — but parse it defensively and fall back to
             // the unscoped log rather than crashing on the way to a read-back.
             val plotId = runCatching { UUID.fromString(back.arg("plotId")) }.getOrNull()
             val scope: FieldLogScope =
-                if (plotId != null) FieldLogScope.CruisePlot(plotId) else FieldLogScope.Everything
+                if (plotId != null) FieldLogScope.CruisePlot(plotId) else FieldLogScope.AllCruise
             FieldLogScreen(nav, initialScope = scope)
         }
         composable(
@@ -117,7 +125,9 @@ fun ForestixRoot() {
         composable(Routes.SETTINGS) { SettingsScreen(nav) }
         composable(Routes.REFERENCE_LIBRARY) { ReferenceLibraryScreen(nav) }
         composable(Routes.RAW_CAPTURES) { RawCapturesScreen(nav) }
-        composable(Routes.DBH_DISTANCE_VALIDATION) { com.hcjeong.forestix.ui.screens.dbh.DbhDistanceValidationScreen(nav) }
+        composable(Routes.DBH_DISTANCE_VALIDATION) { entry ->
+            com.hcjeong.forestix.ui.screens.dbh.DbhDistanceValidationScreen(nav, entry)
+        }
 
         // MARK: - Cruise mode (v3.1: a MODE of the map home, not a route —
         // only its pushed flows live in the graph)

@@ -127,6 +127,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -158,6 +162,7 @@ import com.hcjeong.forestix.common.RegionalSpecies
 import com.hcjeong.forestix.common.TruthInput
 import com.hcjeong.forestix.common.UnitSystem
 import com.hcjeong.forestix.data.MeasureKind
+import com.hcjeong.forestix.data.FieldLogDeleteConflict
 import com.hcjeong.forestix.data.QuickMeasureEntry
 import com.hcjeong.forestix.data.TruthBackfill
 import com.hcjeong.forestix.data.TruthBackfillReport
@@ -206,11 +211,11 @@ import com.hcjeong.forestix.data.fieldstudy.FieldStudyException
 
 @OptIn(ExperimentalMaterial3Api::class)
 /// [initialScope] is what the log opens on. The cruise project sheet passes
-/// the plot in hand; everywhere else it stays [FieldLogScope.Everything].
+/// the plot in hand; everywhere else it stays [FieldLogScope.AllQuick].
 @Composable
 fun FieldLogScreen(
     nav: NavController,
-    initialScope: FieldLogScope = FieldLogScope.Everything,
+    initialScope: FieldLogScope = FieldLogScope.AllQuick,
 ) {
     val colors = Forestix.colors
     val env = LocalAppEnvironment.current
@@ -242,22 +247,33 @@ fun FieldLogScreen(
     var rescanScopeFailure by remember { mutableStateOf<String?>(null) }
     var rescanScopeBusy by remember { mutableStateOf(false) }
     /// The row a swipe asked to delete, held until the cruiser confirms.
-    /// Only multi-reading rows go through here (see onDelete below).
     var pendingDelete by remember { mutableStateOf<FieldLogRowModel?>(null) }
+    var pendingSelectionDelete by remember { mutableStateOf<FieldLogDeletePlan?>(null) }
+    var deletingSelection by remember { mutableStateOf(false) }
+    var selectionDeleteFailure by remember { mutableStateOf<String?>(null) }
     /// The "add a tree" the toolbar or the empty state raised. Null = closed.
     var newTree by remember { mutableStateOf<FieldLogNewTree?>(null) }
     /// What the log is showing, and whether the filter sheet is open.
-    var logScope by remember { mutableStateOf(initialScope) }
+    var logScope by rememberSaveable(initialScope) { mutableStateOf(initialScope) }
+    var otherScope by rememberSaveable(initialScope) {
+        mutableStateOf<FieldLogScope>(if (initialScope.isQuick) FieldLogScope.AllCruise else FieldLogScope.AllQuick)
+    }
     var choosingScope by remember { mutableStateOf(false) }
     /// Cruise trees, read ONCE per entry to this screen. A read-back surface
     /// must not put a Room query inside recomposition.
     var cruiseData by remember { mutableStateOf(FieldLogCruiseData()) }
-    LaunchedEffect(Unit) { cruiseData = loadFieldLogCruiseData(env) }
+    var cruiseLoaded by remember { mutableStateOf(false) }
+    LaunchedEffect(logScope.isQuick) {
+        if (!logScope.isQuick && !cruiseLoaded) {
+            cruiseData = loadFieldLogCruiseData(env)
+            cruiseLoaded = true
+        }
+    }
     /// What the summary card is showing — a function of [logScope]. Under
     /// Everything it is the one stand, or the log's counts; null only when
     /// nothing has been measured at all, or while the scope points at a plot
     /// the store no longer has. See FieldLogSummary.kt.
-    var summary by remember { mutableStateOf<FieldLogSummary?>(null) }
+    var summary by remember(logScope) { mutableStateOf<FieldLogSummary?>(null) }
     /// The cruise plot whose details the cruiser is editing, from a section
     /// heading. Item 8's second door: the first is the cruising map.
     var editingPlotDetail by remember { mutableStateOf<UUID?>(null) }
@@ -304,22 +320,24 @@ fun FieldLogScreen(
     // no quick plots under it, and pretending otherwise is exactly the
     // conflation this feature exists to avoid.
     val defaultPlotID = plots.firstOrNull { it.isDefault }?.id
-    val quickSections = remember(entries, plots, logScope, defaultPlotID) {
+    val quickEntriesInScope = remember(entries, logScope, defaultPlotID) {
         val current = logScope
-        val scoped = when (current) {
-            is FieldLogScope.Everything -> entries
+        when (current) {
+            FieldLogScope.AllQuick -> entries
             is FieldLogScope.QuickPlot ->
                 entries.filter { (it.plotID ?: defaultPlotID) == current.id }
             else -> emptyList()
         }
+    }
+    val quickSections = remember(quickEntriesInScope, plots, defaultPlotID) {
         // Entries whose plot row is missing (a plot deleted out from under
         // them) keep their own section, labelled for what is known, never
         // silently re-homed under another plot's heading.
-        scoped.groupBy { it.plotID }
+        quickEntriesInScope.groupBy { it.plotID ?: defaultPlotID }
             .map { (plotID, group) ->
                 FieldLogSection(
                     id = "q|${plotID ?: "-"}",
-                    projectLabel = FieldLogWords.NO_PROJECT,
+                    projectLabel = null,
                     plotLabel = plots.firstOrNull { it.id == plotID }?.name
                         ?: FieldLogWords.UNKNOWN_PLOT,
                     quickRows = fieldLogRows(group),
@@ -332,32 +350,13 @@ fun FieldLogScreen(
     val sections = remember(quickSections, cruiseData, logScope) {
         // Ties break on id so two sections stamped in the same millisecond
         // cannot swap places between two recompositions.
-        (quickSections + cruiseData.sections(logScope)).sortedWith(
+        if (logScope.isQuick) quickSections.sortedWith(
             compareByDescending<FieldLogSection> { it.measuredAt }.thenBy { it.id },
-        )
+        ) else cruiseData.sections(logScope)
     }
-    /// True while quick-measure rows can appear under the current scope.
-    val quickWorldVisible = logScope is FieldLogScope.Everything ||
-        logScope is FieldLogScope.QuickPlot
-    /// The whole log — both worlds — holds nothing at all. That is the only
-    /// case the "no readings yet" empty state describes; a scope that merely
-    /// happens to be empty gets EMPTY_SCOPE instead, so "you have measured
-    /// nothing" and "nothing in THIS plot" never read the same.
-    val logIsEmpty = entries.isEmpty() &&
-        cruiseData.rowsByPlot.values.all { it.isEmpty() } &&
-        cruiseData.failure == null
-
-    /// Whether to hand the screen over to "you have measured nothing yet".
-    ///
-    /// ONLY UNDER EVERYTHING. A cruiser who has filtered to one plot has asked
-    /// a question about that plot, and the answer is that plot's card reading
-    /// "Nothing measured in this plot yet." — not a screen-filling notice
-    /// about the whole app. Routing every empty log to EmptyState swallowed
-    /// the card in the case it was most wanted: a plot just planned, opened to
-    /// check its design before the first tree goes in. Mirrors iOS
-    /// `showsWholeLogEmptyState`.
-    val showsWholeLogEmptyState = logIsEmpty && logScope is FieldLogScope.Everything &&
-        (!settings.developerMode || (validationTrees.isEmpty() && validationError == null))
+    val quickWorldVisible = logScope.isQuick
+    val showsWholeLogEmptyState = entries.isEmpty() && logScope == FieldLogScope.AllQuick &&
+        (!settings.developerMode || (validationTrees.isEmpty() && validationError==null))
 
     val rows = remember(entries) { fieldLogRows(entries) }
 
@@ -381,6 +380,7 @@ fun FieldLogScreen(
     // deterministic and in the order the cruiser is looking at.
     val cruiseSelection = (selection as? FieldLogSelection.Cruise)?.ids
     val quickSelection = (selection as? FieldLogSelection.Quick)?.ids
+    val validationSelection = (selection as? FieldLogSelection.Validation)?.ids
 
     val selectedIDsInOrder: List<UUID> = cruiseSelection?.let { picked ->
         sections.flatMap { it.cruiseRows }.map { it.id }.filter { it in picked }
@@ -428,6 +428,19 @@ fun FieldLogScreen(
         }
     }
 
+    fun toggleValidation(id: String) {
+        val current = validationSelection ?: return
+        selection = FieldLogSelection.Validation(if (id in current) current - id else current + id)
+    }
+
+    fun longPressValidation(id: String) {
+        if (validationSelection != null) toggleValidation(id)
+        else {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            selection = FieldLogSelection.Validation(setOf(id))
+        }
+    }
+
     /// Destination picked. Plans the move — reading the destination plot's
     /// existing tree numbers — and raises the confirmation. NOTHING is
     /// written here.
@@ -460,6 +473,39 @@ fun FieldLogScreen(
             // and a stale feed would go on showing them under the old one.
             cruiseData = loadFieldLogCruiseData(env)
             if (!outcome.isClean) moveResult = outcome
+        }
+    }
+
+    fun deleteSelection(plan: FieldLogDeletePlan) {
+        if (deletingSelection) return
+        deletingSelection = true
+        scope.launch {
+            try {
+                when (plan) {
+                    is FieldLogDeletePlan.Quick -> env.history.deleteFieldLogReadings(plan.readings)
+                    is FieldLogDeletePlan.Cruise -> env.treeRepository.softDeleteFieldLogTrees(plan.trees)
+                    is FieldLogDeletePlan.Validation -> {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            DistanceValidationLog.deleteFromLog(plan.sessions, validationRoot)
+                        }
+                        validationRefresh++
+                    }
+                }
+                selection = null
+                if (plan is FieldLogDeletePlan.Cruise) cruiseData = loadFieldLogCruiseData(env)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: FieldLogDeleteConflict) {
+                selection = null
+                selectionDeleteFailure = "The selected rows changed. No rows were deleted. Review the log and try again."
+                if (plan is FieldLogDeletePlan.Cruise) cruiseData = loadFieldLogCruiseData(env)
+                if (plan is FieldLogDeletePlan.Validation) validationRefresh++
+            } catch (_: Exception) {
+                selectionDeleteFailure = "The selected rows could not be deleted. Try again."
+            } finally {
+                deletingSelection = false
+                pendingSelectionDelete = null
+            }
         }
     }
 
@@ -511,63 +557,65 @@ fun FieldLogScreen(
             // follows the same scope.
             IconButton(onClick = { choosingScope = true }) {
                 Icon(
-                    if (logScope is FieldLogScope.Everything) Icons.Outlined.FilterAlt
+                    if (logScope == logScope.allInSource) Icons.Outlined.FilterAlt
                     else Icons.Filled.FilterAlt,
                     contentDescription = FieldLogWords.FILTER_TITLE + ": " +
                         fieldLogScopeLabel(logScope, plots, cruiseData),
                     tint = colors.primary)
             }
-            IconButton(onClick = { menuOpen = true }) {
-                Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = colors.primary)
-            }
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                // Ungated, unlike Export, and FIRST in the menu: the case it
-                // exists for is a log with nothing in it yet and a stem the
-                // scan would not lock. It lost the (+) slot to the funnel, so
-                // it lives one tap deeper — but it is still in the toolbar,
-                // which is the only part of this screen that stays reachable
-                // however far the list is scrolled. The empty state keeps its
-                // full-width button, because an empty log is exactly where a
-                // cruiser looks for one.
-                DropdownMenuItem(
-                    text = { Text("New tree") },
-                    leadingIcon = {
-                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    },
-                    onClick = {
-                        menuOpen = false
-                        startNewTree()
-                    })
-                // Export writes the QUICK-MEASURE tables. Under a cruise scope
-                // none of the rows on screen are in them, so it is not
-                // offered: a file that silently holds different trees than the
-                // list above it is worse than no button. The cruise bundle has
-                // its own "Export all" on the project screen.
-                if (quickWorldVisible && entries.isNotEmpty()) {
-                    HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
+            if (quickWorldVisible) {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = colors.primary)
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     DropdownMenuItem(
-                        text = { Text("CSV (single file)") },
+                        text = { Text("New tree") },
                         leadingIcon = {
-                            Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         },
                         onClick = {
                             menuOpen = false
-                            scope.launch { env.history.exportCSV()?.let { shareFile(context, it, "text/csv") } }
+                            startNewTree()
                         })
-                    DropdownMenuItem(
-                        text = { Text("All tables (zip of 5 CSVs)") },
-                        leadingIcon = {
-                            Icon(Icons.Filled.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
-                        },
-                        onClick = {
-                            menuOpen = false
-                            scope.launch { env.history.exportBundle(settings.logRule, settings.country)?.let { shareFile(context, it, "application/zip") } }
-                        })
+                    if (entries.isNotEmpty()) {
+                        HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
+                        DropdownMenuItem(
+                            text = { Text("CSV (single file)") },
+                            leadingIcon = {
+                                Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                menuOpen = false
+                                scope.launch { env.history.exportCSV()?.let { shareFile(context, it, "text/csv") } }
+                            })
+                        DropdownMenuItem(
+                            text = { Text("All tables (zip of 5 CSVs)") },
+                            leadingIcon = {
+                                Icon(Icons.Filled.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                menuOpen = false
+                                scope.launch { env.history.exportBundle(settings.logRule, settings.country)?.let { shareFile(context, it, "application/zip") } }
+                            })
+                    }
                 }
             }
         },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = ForestixSpace.md)) {
+            listOf(FieldLogWords.QUICK, FieldLogWords.CRUISE).forEachIndexed { index, label ->
+                val selected = (index == 0) == logScope.isQuick
+                SegmentedButton(selected = selected, onClick = {
+                    if (!selected) {
+                        val next = otherScope
+                        otherScope = logScope
+                        logScope = next
+                        selection = null
+                    }
+                }, shape = SegmentedButtonDefaults.itemShape(index, 2)) { Text(label) }
+            }
+        }
         // The count of what is ticked, and the way out, PINNED above the
         // list rather than parked in a row of it — a selection the cruiser
         // has scrolled away from is exactly the hidden mode this must not
@@ -577,16 +625,25 @@ fun FieldLogScreen(
                 selected = when (picked) {
                     is FieldLogSelection.Cruise -> picked.ids.size
                     is FieldLogSelection.Quick -> picked.ids.size
+                    is FieldLogSelection.Validation -> picked.ids.size
                 },
                 moveTitle = when (picked) {
                     is FieldLogSelection.Cruise -> TreeMoveWords.MOVE_BUTTON
                     is FieldLogSelection.Quick -> QuickMoveWords.MOVE_BUTTON
+                    is FieldLogSelection.Validation -> null
                 },
                 onMove = {
                     when (picked) {
                         is FieldLogSelection.Cruise -> pickingDestination = true
                         is FieldLogSelection.Quick -> quickMoveRequest = selectedQuickRows
+                        is FieldLogSelection.Validation -> Unit
                     }
+                },
+                onDelete = {
+                    val visibleValidation = if (settings.developerMode && logScope == FieldLogScope.AllQuick) validationTrees else emptyList()
+                    val plan = fieldLogDeletePlan(picked, sections, visibleValidation)
+                    if (plan != null) pendingSelectionDelete = plan
+                    else selectionDeleteFailure = "The selected rows are no longer visible. Review the log and try again."
                 },
                 onCancel = { selection = null })
         }
@@ -597,19 +654,26 @@ fun FieldLogScreen(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(ForestixSpace.md),
             ) {
-                if(settings.developerMode && logScope is FieldLogScope.Everything && selection==null){
+                if(settings.developerMode && logScope == FieldLogScope.AllQuick && (selection==null || validationSelection!=null)){
                     validationError?.let{msg->item{Text(msg)}}
                     if(validationTrees.isNotEmpty()){
                         item{Text("1–5 m DBH validation",style=MaterialTheme.typography.titleSmall)}
-                        itemsIndexed(validationTrees,key={_,t->"validation-"+t.id}){_,t->ValidationTreeRow(t){validationDetail=t}}
+                        itemsIndexed(validationTrees,key={_,t->"validation-"+t.id}){_,t->
+                            ValidationTreeRow(t, selecting = validationSelection != null,
+                                selected = validationSelection?.contains(t.id) == true,
+                                select = { longPressValidation(t.id) }) {
+                                if (validationSelection == null) validationDetail = t else toggleValidation(t.id)
+                            }
+                        }
+                        if (selection == null) item(key="validationDeleteHint") {
+                            Text("Press and hold a validation run to select or delete it.",
+                                style = Forestix.type.caption, color = colors.textTertiary)
+                        }
                     }
                 }
                 // The summary card — the computed values for WHATEVER THE
                 // FILTER IS SHOWING, quick plot or cruise plot or cruise
-                // project, and under Everything the log's counts. It is always
-                // present when anything has been measured: the card going
-                // missing on the screen's own default scope was the original
-                // complaint.
+                // project. All Quick uses the readings header below.
                 summary?.let { current ->
                     item(key = "plotSummary") {
                         Box(Modifier.padding(bottom = ForestixSpace.md)) {
@@ -630,7 +694,7 @@ fun FieldLogScreen(
                                 .clip(ForestixRadius.card)
                                 .background(colors.surface),
                         ) {
-                            SummaryHeader(entries)
+                            SummaryHeader(quickEntriesInScope)
                             if (nearCapacity) {
                                 HorizontalDivider(
                                     color = colors.divider, thickness = 0.5.dp,
@@ -645,7 +709,7 @@ fun FieldLogScreen(
                 // rows would have been — an empty cruise side and an
                 // unreadable database look identical, and only one of them
                 // means "no trees".
-                cruiseData.failure?.let { failure ->
+                cruiseData.failure?.takeUnless { quickWorldVisible }?.let { failure ->
                     item(key = "cruiseFailure") {
                         Row(
                             Modifier
@@ -666,10 +730,11 @@ fun FieldLogScreen(
                     }
                 }
 
-                if (sections.isEmpty() && !(settings.developerMode && logScope is FieldLogScope.Everything && (validationTrees.isNotEmpty() || validationError != null))) {
+                if (sections.isEmpty() && (quickWorldVisible || (cruiseLoaded && cruiseData.failure == null)) &&
+                    !(settings.developerMode && logScope == FieldLogScope.AllQuick && (validationTrees.isNotEmpty() || validationError != null))) {
                     item(key = "emptyScope") {
                         Text(
-                            FieldLogWords.EMPTY_SCOPE,
+                            logScope.emptyMessage,
                             style = Forestix.type.caption, color = colors.textSecondary,
                             modifier = Modifier.padding(
                                 start = ForestixSpace.md, top = ForestixSpace.md))
@@ -745,7 +810,7 @@ fun FieldLogScreen(
                                 // EVERY swipe asks first — see the dialog
                                 // below for why a single-reading row is the
                                 // dangerous case, not the safe one.
-                                onDelete = { pendingDelete = row },
+                                onDelete = { if (selection == null) pendingDelete = row },
                             ) {
                                 // Press and hold now enters selection mode,
                                 // exactly as it does on a cruise row, and
@@ -756,9 +821,9 @@ fun FieldLogScreen(
                                 FieldLogRow(
                                     row, ordinal = index + 1, unitSystem = settings.unitSystem,
                                     onClick = {
-                                        if (quickSelection == null) {
+                                        if (selection == null) {
                                             inspectingId = row.id
-                                        } else {
+                                        } else if (quickSelection != null) {
                                             toggleQuick(row.id)
                                         }
                                     },
@@ -819,11 +884,13 @@ fun FieldLogScreen(
                     }
                 }
 
-                item(key = "swipeHint") {
-                    Text(
-                        "Tap a tree for the full record. Swipe left to delete.",
-                        style = Forestix.type.caption, color = colors.textTertiary,
-                        modifier = Modifier.padding(start = ForestixSpace.md, top = ForestixSpace.xs))
+                if (selection == null && quickWorldVisible) {
+                    item(key = "swipeHint") {
+                        Text(
+                            "Tap a tree for the full record. Swipe left to delete.",
+                            style = Forestix.type.caption, color = colors.textTertiary,
+                            modifier = Modifier.padding(start = ForestixSpace.md, top = ForestixSpace.xs))
+                    }
                 }
 
                 // Discoverability for the long press — one line per world,
@@ -1098,6 +1165,31 @@ fun FieldLogScreen(
     rescanScopeFailure?.let{message->AlertDialog(onDismissRequest={rescanScopeFailure=null},
         title={Text("Measurement target unavailable")},text={Text(message)},
         confirmButton={TextButton(onClick={rescanScopeFailure=null}){Text("OK")}})}
+    pendingSelectionDelete?.let { plan ->
+        AlertDialog(
+            onDismissRequest = { if (!deletingSelection) pendingSelectionDelete = null },
+            title = { Text(plan.confirmationTitle) },
+            text = { Text(plan.confirmationMessage) },
+            confirmButton = {
+                TextButton(onClick = { deleteSelection(plan) }, enabled = !deletingSelection) {
+                    Text(if (deletingSelection) "Deleting…" else "Delete", color = colors.confidenceBad)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSelectionDelete = null }, enabled = !deletingSelection) { Text("Cancel") }
+            },
+            containerColor = colors.surface,
+        )
+    }
+    selectionDeleteFailure?.let { message ->
+        AlertDialog(
+            onDismissRequest = { selectionDeleteFailure = null },
+            title = { Text("Could not delete selected rows") },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = { selectionDeleteFailure = null }) { Text("OK") } },
+            containerColor = colors.surface,
+        )
+    }
     // EVERY swipe asks, and names what it is about to take.
     //
     // This used to confirm only for a row carrying several readings and
@@ -1137,13 +1229,14 @@ internal fun fieldLogScopeLabel(
     quickPlots: List<com.hcjeong.forestix.data.QuickMeasurePlot>,
     data: FieldLogCruiseData,
 ): String = when (scope) {
-    is FieldLogScope.Everything -> FieldLogWords.EVERYTHING
+    FieldLogScope.AllQuick -> FieldLogWords.ALL_PLOTS
+    FieldLogScope.AllCruise -> "All projects"
     is FieldLogScope.CruiseProject ->
-        data.projects.firstOrNull { it.id == scope.id }?.name ?: FieldLogWords.EVERYTHING
+        data.projects.firstOrNull { it.id == scope.id }?.name ?: "Project not found"
     is FieldLogScope.CruisePlot -> {
         val plot = data.plot(scope.id)
         if (plot == null) {
-            FieldLogWords.EVERYTHING
+            FieldLogWords.UNKNOWN_PLOT
         } else {
             val plotName = FieldLogWords.plotName(plot.plotNumber)
             data.project(scope.id)?.name
@@ -1184,11 +1277,11 @@ private fun FieldLogScopeSheet(
                 style = Forestix.type.bodyBold, color = colors.textPrimary,
                 modifier = Modifier.padding(bottom = ForestixSpace.sm))
 
-            ScopeChoice(FieldLogWords.EVERYTHING, null,
-                selected = current is FieldLogScope.Everything, indented = false,
-                colors = colors) { onPick(FieldLogScope.Everything) }
+            ScopeChoice(if (current.isQuick) FieldLogWords.ALL_PLOTS else "All projects", null,
+                selected = current == current.allInSource, indented = false,
+                colors = colors) { onPick(current.allInSource) }
 
-            if (data.projects.isNotEmpty()) {
+            if (!current.isQuick && data.projects.isNotEmpty()) {
                 ScopeGroupHeader(FieldLogWords.CRUISE_PROJECTS_HEADER, colors)
                 data.projects.forEach { project ->
                     ScopeChoice(
@@ -1206,7 +1299,7 @@ private fun FieldLogScopeSheet(
                 }
             }
 
-            if (quickPlots.isNotEmpty()) {
+            if (current.isQuick && quickPlots.isNotEmpty()) {
                 ScopeGroupHeader(FieldLogWords.QUICK_PLOTS_HEADER, colors)
                 quickPlots.forEach { plot ->
                     ScopeChoice(
@@ -1216,15 +1309,6 @@ private fun FieldLogScopeSheet(
                     ) { onPick(FieldLogScope.QuickPlot(plot.id)) }
                 }
             }
-            // The cruiser's own question was "서브플롯? 스탠드?? 플롯??" — this is
-            // the answer, in one sentence. It used to sit above the list on the
-            // log itself, two lines of caption over every reading; it belongs
-            // here, under the two headers it explains, at the moment the
-            // cruiser is choosing between them.
-            Text(
-                FieldLogWords.WORLDS_CAPTION,
-                style = Forestix.type.caption, color = colors.textTertiary,
-                modifier = Modifier.padding(top = ForestixSpace.md))
             Spacer(Modifier.size(ForestixSpace.lg))
         }
     }
@@ -1477,6 +1561,8 @@ sealed interface FieldLogSelection {
     /// Quick rows are keyed by [FieldLogRowModel.id], not by entry id: a row
     /// is a TREE, and it is the tree that moves.
     data class Quick(val ids: Set<String>) : FieldLogSelection
+    /** Validation runs have their own raw index and can never be moved to a plot. */
+    data class Validation(val ids: Set<String>) : FieldLogSelection
 }
 
 /// The id of the row a TREE's readings collapse into.
@@ -1626,7 +1712,7 @@ private fun EmptyState(modifier: Modifier, onNewTree: () -> Unit) {
     ) {
         Spacer(Modifier.weight(1f))
         Icon(Icons.Filled.Inbox, contentDescription = null, tint = colors.textTertiary, modifier = Modifier.size(34.dp))
-        Text("No readings yet", style = type.bodyBold, color = colors.textPrimary)
+        Text(FieldLogScope.AllQuick.emptyMessage, style = type.bodyBold, color = colors.textPrimary)
         Text(
             "Accept a scan in a measurement tool and it'll land here.",
             style = type.caption, color = colors.textSecondary, textAlign = TextAlign.Center,

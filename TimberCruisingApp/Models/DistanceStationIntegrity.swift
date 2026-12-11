@@ -59,6 +59,7 @@ public enum DistanceStationIntegrity {
         var issues: [FieldExportIssue] = []
         for dir in try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil) {
             let session = dir.lastPathComponent
+            if session == DistanceValidationLog.deletionIndexName { continue }
             let prefix = "application/"+directory+"/"+session+"/"
             guard UUID(uuidString:session) != nil else { issues.append(.init("invalid_distance_session",prefix)); continue }
             let names = Set(try fm.contentsOfDirectory(atPath:dir.path))

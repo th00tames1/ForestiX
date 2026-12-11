@@ -3180,7 +3180,7 @@ private fun ProjectSheet(
             } else {
                 HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
                 SheetChoiceRow(Icons.AutoMirrored.Filled.ListAlt, "Field log", "") {
-                    onNavigate(Routes.FIELD_LOG)
+                    onNavigate(currentProject?.let { Routes.fieldLogProject(it.id) } ?: Routes.FIELD_LOG_CRUISE)
                 }
             }
 

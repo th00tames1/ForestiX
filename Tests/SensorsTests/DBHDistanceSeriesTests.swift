@@ -5,20 +5,19 @@ import simd
 @testable import Sensors
 
 final class DBHDistanceSeriesTests: XCTestCase {
-    func testMeasureToggleAndResumeRouting() throws {
+    func testMeasureToggleAndFreshRouting() throws {
         for dev in [false,true] { for enabled in [false,true] {
             XCTAssertEqual(DBHDistanceSeries.fromMeasure(developer:dev,enabled:enabled),dev && enabled)
         } }
         for full in [false,true] { for height in [false,true] {
-            let s=try DBHDistanceSeries.startOrResume(saved:Data(),tree:" A ",tape:"18,5",caliper:"17",full:full,includeHeight:height)
+            let s=try DBHDistanceSeries.start(tree:" A ",tape:"18,5",caliper:"17",full:full,includeHeight:height)
             XCTAssertEqual(s.treeID,"A");XCTAssertNil(s.referenceCM);XCTAssertEqual(s.tapeCM,18.5);XCTAssertEqual(s.caliperCM,17);XCTAssertEqual(s.includeHeight,full || height)
-            let resumed=try DBHDistanceSeries.startOrResume(saved:JSONEncoder().encode(s),tree:"B",full:!full,includeHeight:!height)
-            XCTAssertEqual(s,resumed)
+            let next=try DBHDistanceSeries.start(tree:"B",full:!full,includeHeight:!height)
+            XCTAssertNotEqual(s.id,next.id);XCTAssertEqual(next.treeID,"B");XCTAssertNil(next.tapeCM)
         } }
-        XCTAssertNil(try DBHDistanceSeries.startOrResume(saved:Data(),tree:"A",full:true,includeHeight:true).tapeCM)
-        XCTAssertThrowsError(try DBHDistanceSeries.startOrResume(saved:Data(),tree:" ",full:true,includeHeight:true))
-        XCTAssertThrowsError(try DBHDistanceSeries.startOrResume(saved:Data(),tree:"A",tape:"-1",full:true,includeHeight:true))
-        XCTAssertThrowsError(try DBHDistanceSeries.startOrResume(saved:Data([1]),tree:"B",full:false,includeHeight:false))
+        XCTAssertNil(try DBHDistanceSeries.start(tree:"A",full:true,includeHeight:true).tapeCM)
+        XCTAssertThrowsError(try DBHDistanceSeries.start(tree:" ",full:true,includeHeight:true))
+        XCTAssertThrowsError(try DBHDistanceSeries.start(tree:"A",tape:"-1",full:true,includeHeight:true))
     }
     let size = CGSize(width:80,height:10)
     private func inputs(_ z: Float = 1) -> (ARDepthFrame,RawCameraJPEG) {
@@ -35,6 +34,24 @@ final class DBHDistanceSeriesTests: XCTestCase {
         let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:url,withIntermediateDirectories:true)
         addTeardownBlock { try? FileManager.default.removeItem(at:url) }; return url
+    }
+    func testReopeningSameTreeStartsAtOneAndLeavesEarlierRawEvidenceIntact() throws {
+        let root = try base().appendingPathComponent(DBHDistanceSeries.directoryName)
+        let old = try DBHDistanceSeries.start(tree:"same-tree",tape:"18",full:true,includeHeight:false)
+        let (depth,photo) = inputs()
+        _ = try old.save(station:1,frame:depth,photo:photo,size:size,observation:nil,inferenceRan:true,root:root)
+        XCTAssertEqual(old.next(in:root),2)
+        let names = ["station.json","image_shutter.jpg","input_shutter.f32"]
+        let original = try names.map { try Data(contentsOf:old.folder(root).appendingPathComponent("1m/"+$0)) }
+
+        let next = try DBHDistanceSeries.start(tree:"same-tree",full:false,includeHeight:false)
+        XCTAssertNotEqual(old.id,next.id)
+        XCTAssertEqual(next.next(in:root),1)
+        XCTAssertNil(next.tapeCM);XCTAssertEqual(next.includeHeight,false)
+        _ = try next.save(station:1,frame:depth,photo:photo,size:size,observation:nil,inferenceRan:true,root:root)
+        XCTAssertEqual(Set(try DistanceValidationLog.list(root).map(\.id)),
+                       Set([old.id.uuidString.lowercased(),next.id.uuidString.lowercased()]))
+        XCTAssertEqual(try names.map { try Data(contentsOf:old.folder(root).appendingPathComponent("1m/"+$0)) },original)
     }
     func testFieldLogLateReferencesAndExportPreserveStationEvidence() throws {
         let base=try base(),root=base.appendingPathComponent(DBHDistanceSeries.directoryName)
@@ -73,10 +90,8 @@ final class DBHDistanceSeriesTests: XCTestCase {
     }
     func testCaptureTimeReferencesCanBeClearedWithoutRestoringOldValues() throws {
         let root=try base().appendingPathComponent("validation"),(f,p)=inputs()
-        let s=try DBHDistanceSeries.startOrResume(saved:Data(),tree:"Tree1",tape:"25.5",caliper:"24.3",full:false,includeHeight:false,
+        let s=try DBHDistanceSeries.start(tree:"Tree1",tape:"25.5",caliper:"24.3",full:false,includeHeight:false,
                                                   clinometer:"100",laser:"125",heightInFeet:true)
-        let resumed = try DBHDistanceSeries.startOrResume(saved:JSONEncoder().encode(s),tree:"Other",full:true,includeHeight:true)
-        XCTAssertEqual(resumed,s)
         _=try s.save(station:1,frame:f,photo:p,size:size,observation:nil,inferenceRan:true,root:root)
         let original=try XCTUnwrap(DistanceValidationLog.list(root).first)
         XCTAssertEqual(original.tape,25.5);XCTAssertEqual(original.caliper,24.3)
@@ -99,15 +114,14 @@ final class DBHDistanceSeriesTests: XCTestCase {
         XCTAssertNil(edited.clinometerHeightM);XCTAssertEqual(edited.laserHeightM,original.laserHeightM)
         XCTAssertNil(edited.issue);XCTAssertEqual(edited.stations.count,2)
     }
-    func testFiveMissesResumeAndExportWithOriginalBytes() throws {
+    func testFiveMissesAdvanceAndExportWithOriginalBytes() throws {
         let base=try base(),root=base.appendingPathComponent(DBHDistanceSeries.directoryName)
         let series=try DBHDistanceSeries(treeID:"test-tree",referenceCM:17)
         let (f,photo)=inputs(5.01)
         for station in 1...5 {
             XCTAssertNil(try series.save(station:station,frame:f,photo:photo,size:size,observation:nil,inferenceRan:true,root:root))
             XCTAssertThrowsError(try series.save(station:station,frame:f,photo:photo,size:size,observation:nil,inferenceRan:true,root:root))
-            let restored=try JSONDecoder().decode(DBHDistanceSeries.self,from:JSONEncoder().encode(series))
-            XCTAssertEqual(restored.next(in:root),station==5 ? nil : station+1)
+            XCTAssertEqual(series.next(in:root),station==5 ? nil : station+1)
         }
         let output=try FieldStudyExport.build(archive:FieldStudyArchive(root:base.appendingPathComponent("field")),
             rawRoot:base.appendingPathComponent("empty"),results:[],outputDirectory:base.appendingPathComponent("exports"),
@@ -168,6 +182,36 @@ final class DBHDistanceSeriesTests: XCTestCase {
         XCTAssertEqual(try s.save(station:1,frame:f,photo:photo,size:size,observation:observation,inferenceRan:true,root:root),Double(expected.diameterCm))
         let (far,image)=inputs(5.01)
         XCTAssertNil(try s.save(station:2,frame:far,photo:image,size:size,observation:observation,inferenceRan:true,root:root))
+    }
+
+    func testFieldLogDeletionKeepsOriginalCaptureAndExcludesOnlySelectedSeries() throws {
+        let base = try base(), root = base.appendingPathComponent(DBHDistanceSeries.directoryName)
+        let removed = try DBHDistanceSeries(treeID: "Synthetic tree A")
+        let kept = try DBHDistanceSeries(treeID: "Synthetic tree B")
+        let (frame, photo) = inputs()
+        for series in [removed, kept] {
+            _ = try series.save(station: 1, frame: frame, photo: photo, size: size,
+                                observation: nil, inferenceRan: true, root: root)
+        }
+        let records = try DistanceValidationLog.list(root)
+        let first = try XCTUnwrap(records.first { $0.treeID == removed.treeID })
+        let second = try XCTUnwrap(records.first { $0.treeID == kept.treeID })
+        let station = removed.folder(root).appendingPathComponent("1m")
+        let files = try FileManager.default.contentsOfDirectory(at: station, includingPropertiesForKeys: nil)
+        let before = try files.map { try Data(contentsOf: $0) }
+        try DistanceValidationLog.update(second, tape: "17", caliper: "", root: root)
+        XCTAssertThrowsError(try DistanceValidationLog.delete([first, second], root: root))
+        XCTAssertEqual(try DistanceValidationLog.list(root).count, 2)
+        try DistanceValidationLog.delete([first], root: root)
+        let remaining = try DistanceValidationLog.list(root)
+        XCTAssertEqual(remaining.map(\.id), [second.id])
+        XCTAssertFalse(DistanceValidationLog.csv(remaining).contains(first.id))
+        XCTAssertThrowsError(try DistanceValidationLog.update(first, tape: "17", caliper: "", root: root))
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, before)
+        let export = try FieldStudyExport.build(archive: FieldStudyArchive(root: base.appendingPathComponent("study")),
+            rawRoot: base.appendingPathComponent("raw"), results: [], outputDirectory: base.appendingPathComponent("export"),
+            applicationDirectories: [(DBHDistanceSeries.directoryName, root)])
+        XCTAssertTrue(export.report.integrityPassed)
     }
 
     func testIncompleteStationIsReportedAndOnlyThatStationIsRetaken() throws {

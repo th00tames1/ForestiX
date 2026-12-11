@@ -59,6 +59,13 @@ internal object CruiseInventoryWriteChecks {
             val deleted=repo.createIfNumberFree(tree());repo.delete(deleted.id,200)
             check(runCatching{repo.createIfNumberFree(tree(deleted.plotId))}.isFailure){"Soft-deleted number was reused"}
             check(runCatching{repo.replaceIfUnchanged(deleted,deleted)}.isFailure){"Conditional replacement resurrected a deleted row"}
+            val selectedA=repo.createIfNumberFree(tree());val selectedB=repo.createIfNumberFree(tree())
+            val notSelected=repo.createIfNumberFree(tree())
+            check(runCatching{repo.softDeleteFieldLogTrees(listOf(selectedA,selectedB.copy(plotId=UUID.randomUUID())),300)}.isFailure)
+            check(repo.readCurrent(selectedA.id)==selectedA&&repo.readCurrent(selectedB.id)==selectedB){"A stale selection partially deleted the batch"}
+            repo.softDeleteFieldLogTrees(listOf(selectedA,selectedB),300)
+            check(repo.readCurrent(selectedA.id)==null&&repo.readCurrent(selectedB.id)==null&&repo.readCurrent(notSelected.id)==notSelected)
+            check(repo.readCurrent(selectedA.id,true)?.photoPath==selectedA.photoPath){"Soft deletion removed the source row or photo reference"}
             val plot=UUID.randomUUID()
             val contenders=listOf(tree(plot),tree(plot)).map{candidate->async(Dispatchers.IO){runCatching{repo.createIfNumberFree(candidate)}}}.awaitAll()
             check(contenders.count{it.isSuccess}==1&&repo.listByPlot(plot).size==1){"Concurrent creation did not reserve one number"}

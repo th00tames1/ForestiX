@@ -114,6 +114,12 @@ class QuickMeasureHistory private constructor(
         }
     }
 
+    /** Await the durable, all-or-nothing log operation before leaving selection. */
+    suspend fun deleteFieldLogReadings(expected: List<QuickMeasureEntry>) = withContext(Dispatchers.IO) {
+        _entries.value = dao.deleteFieldLogReadings(expected)
+        recomputeCapacity()
+    }
+
     /// Replace an existing entry by id (map-peek "Edit this tree"). Upsert
     /// carries REPLACE semantics, so the same-id row is overwritten in place;
     /// mirror of `delete` for the mutating quick-edit sheet.

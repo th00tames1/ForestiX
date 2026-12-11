@@ -14,12 +14,11 @@ public struct DBHDistanceSeries: Codable, Equatable, Sendable {
     public let includeHeight: Bool?
     public static let heightPreference = "tc.distanceValidation.includeHeight"
     public static let modePreference = "tc.distanceValidation.fromMeasure"
-    public static let activePreference = "tc.distanceValidation.active.v1"
     public static func fromMeasure(developer:Bool, enabled:Bool) -> Bool { developer && enabled }
-    /// Resuming must never rebind previously captured stations to the chooser's next tree.
-    public static func startOrResume(saved:Data,tree:String,tape:String = "",caliper:String = "",full:Bool,includeHeight:Bool,
-                                     clinometer: String = "", laser: String = "", heightInFeet: Bool = false) throws -> Self {
-        if !saved.isEmpty { return try JSONDecoder().decode(Self.self,from:saved) }
+    /// A new opening owns a new ID even when the same tree is measured again.
+    /// Old station folders remain distinct and exportable.
+    public static func start(tree:String,tape:String = "",caliper:String = "",full:Bool,includeHeight:Bool,
+                             clinometer: String = "", laser: String = "", heightInFeet: Bool = false) throws -> Self {
         return try Self(treeID:tree,includeHeight:full || includeHeight,
                         tapeCM:DistanceValidationLog.parse(tape),caliperCM:DistanceValidationLog.parse(caliper),
                         clinometerHeightM:DistanceValidationLog.parseHeight(clinometer,inFeet:heightInFeet),

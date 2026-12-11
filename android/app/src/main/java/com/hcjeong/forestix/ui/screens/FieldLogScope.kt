@@ -38,9 +38,9 @@ import com.hcjeong.forestix.data.cruise.Project
 import com.hcjeong.forestix.data.cruise.Tree
 import java.util.UUID
 
-sealed interface FieldLogScope {
-    /// Both worlds, every plot.
-    data object Everything : FieldLogScope
+sealed interface FieldLogScope : java.io.Serializable {
+    data object AllQuick : FieldLogScope
+    data object AllCruise : FieldLogScope
     /// One cruise project — all of its plots.
     data class CruiseProject(val id: UUID) : FieldLogScope
     /// One cruise plot.
@@ -49,25 +49,35 @@ sealed interface FieldLogScope {
     data class QuickPlot(val id: UUID) : FieldLogScope
 }
 
+internal val FieldLogScope.isQuick: Boolean
+    get() = when (this) {
+        FieldLogScope.AllQuick, is FieldLogScope.QuickPlot -> true
+        FieldLogScope.AllCruise, is FieldLogScope.CruiseProject, is FieldLogScope.CruisePlot -> false
+    }
+
+internal val FieldLogScope.emptyMessage: String
+    get() = when (this) {
+        FieldLogScope.AllCruise -> "No cruise trees recorded yet."
+        is FieldLogScope.CruiseProject -> "No trees recorded in this project yet."
+        FieldLogScope.AllQuick -> "No quick measurements yet."
+        is FieldLogScope.QuickPlot, is FieldLogScope.CruisePlot -> FieldLogWords.EMPTY_SCOPE
+    }
+
+internal val FieldLogScope.allInSource: FieldLogScope
+    get() = if (isQuick) FieldLogScope.AllQuick else FieldLogScope.AllCruise
+
 /// The words this feature uses, in one place, so the two platforms and the
 /// two worlds cannot drift apart. iOS holds the identical strings in
 /// `FieldLogWords`.
 object FieldLogWords {
     /// Filter sheet title.
     const val FILTER_TITLE = "Show"
-    const val EVERYTHING = "Everything"
+    const val QUICK = "Quick Measure"
+    const val CRUISE = "Cruise Projects"
     const val CRUISE_PROJECTS_HEADER = "Cruise projects"
     const val QUICK_PLOTS_HEADER = "Quick measurement plots"
     /// A project row that means "every plot in it".
     const val ALL_PLOTS = "All plots"
-    /// What the PROJECT half of a quick-measure row's heading says. Not a
-    /// placeholder — it is the fact: quick measurements are filed under no
-    /// project at all.
-    const val NO_PROJECT = "No project"
-    /// Explains the split, in the cruiser's terms, above the list.
-    const val WORLDS_CAPTION =
-        "Cruise trees belong to a project and a plot. Quick measurements belong to a plot only " +
-            "— they are not part of any project."
     /// Scope has no rows (as opposed to the whole log being empty).
     const val EMPTY_SCOPE = "Nothing recorded in this plot yet."
     /// The hint on a cruise section's heading, which opens that plot.
@@ -127,10 +137,8 @@ object FieldLogWords {
 
 /// One cruise tree, flattened for the log's three-column table.
 ///
-/// NOT WRITTEN here. The quick rows beside it can be edited, re-measured and
-/// swiped away, because the field log owns that store. A cruise tree is
-/// owned by the cruise flow and edited on TreeDetailScreen — duplicating
-/// that editing here would give the same row two save paths.
+/// Individually edited on Tree Detail. A confirmed bulk log delete uses
+/// that store's same soft deletion and revalidates the displayed snapshot.
 ///
 /// It is still OPENED here: clicking the row navigates to TreeDetailScreen,
 /// so the cruiser can inspect a tree from the surface they are reading it on.
@@ -145,6 +153,7 @@ data class FieldLogCruiseRow(
     val heightM: Double?,
     val speciesCode: String,
     val recordedAt: Long,
+    val deletionSnapshot: Tree? = null,
 ) {
     companion object {
         fun from(tree: Tree) = FieldLogCruiseRow(
@@ -155,6 +164,7 @@ data class FieldLogCruiseRow(
             heightM = tree.heightM?.toDouble(),
             speciesCode = tree.speciesCode,
             recordedAt = tree.createdAt,
+            deletionSnapshot = tree.copy(damageCodes = tree.damageCodes.toList()),
         )
     }
 }
@@ -174,7 +184,7 @@ data class FieldLogSection(
     /// changes the prefix. The header needs the id to open the plot's own
     /// detail sheet, so the section states it. Mirrors iOS `cruisePlotID`.
     val cruisePlotID: UUID? = null,
-    val projectLabel: String,
+    val projectLabel: String?,
     val plotLabel: String,
     /// Editable quick-measure rows. Empty on a cruise section.
     val quickRows: List<FieldLogRowModel> = emptyList(),
@@ -190,7 +200,7 @@ data class FieldLogSection(
     /// place the moment its first tree is measured and then stays there.
     val measuredAt: Long,
 ) {
-    val heading: String get() = projectLabel + FieldLogWords.HEADING_SEPARATOR + plotLabel
+    val heading: String get() = projectLabel?.let { it + FieldLogWords.HEADING_SEPARATOR + plotLabel } ?: plotLabel
     val isEmpty: Boolean get() = quickRows.isEmpty() && cruiseRows.isEmpty()
 }
 
@@ -224,10 +234,10 @@ data class FieldLogCruiseData(
         for (project in projects) {
             for (plot in plotsByProject[project.id].orEmpty()) {
                 val keep = when (scope) {
-                    is FieldLogScope.Everything -> true
+                    FieldLogScope.AllCruise -> true
                     is FieldLogScope.CruiseProject -> scope.id == project.id
                     is FieldLogScope.CruisePlot -> scope.id == plot.id
-                    is FieldLogScope.QuickPlot -> false
+                    FieldLogScope.AllQuick, is FieldLogScope.QuickPlot -> false
                 }
                 if (!keep) continue
                 val rows = rowsByPlot[plot.id].orEmpty()

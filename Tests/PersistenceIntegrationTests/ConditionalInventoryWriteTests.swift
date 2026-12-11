@@ -78,6 +78,52 @@ final class ConditionalInventoryWriteTests: XCTestCase {
         XCTAssertThrowsError(try repo.replaceIfUnchanged(old,expected: tombstone))
         XCTAssertThrowsError(try repo.deleteIfUnchanged(tombstone))
     }
+    func testFieldLogDeleteSoftDeletesOnlyTheSelectedTreeIDs() throws {
+        let repo = try repository(), firstPlot = UUID(), secondPlot = UUID()
+        var selected = tree(plot: firstPlot, number: 1)
+        selected.dbhMeasurementId = UUID().uuidString
+        selected.heightMeasurementId = UUID().uuidString
+        let first = try repo.createIfNumberFree(selected)
+        let second = try repo.createIfNumberFree(tree(plot: secondPlot, number: 2))
+        let untouchedFirstPlot = try repo.createIfNumberFree(tree(plot: firstPlot, number: 2))
+        let untouchedSecondPlot = try repo.createIfNumberFree(tree(plot: secondPlot, number: 1))
+
+        try repo.softDeleteFieldLogTrees([first, second])
+
+        XCTAssertEqual(try repo.listCurrentByPlot(firstPlot, includeDeleted: false), [untouchedFirstPlot])
+        XCTAssertEqual(try repo.listCurrentByPlot(secondPlot, includeDeleted: false), [untouchedSecondPlot])
+        XCTAssertNil(try repo.readCurrent(id: first.id))
+        XCTAssertNil(try repo.readCurrent(id: second.id))
+        let firstTombstone = try XCTUnwrap(repo.readCurrent(id: first.id, includeDeleted: true))
+        let secondTombstone = try XCTUnwrap(repo.readCurrent(id: second.id, includeDeleted: true))
+        let deletedAt = try XCTUnwrap(firstTombstone.deletedAt)
+        for (original, tombstone) in [(first, firstTombstone), (second, secondTombstone)] {
+            var expected = original
+            expected.deletedAt = deletedAt
+            expected.updatedAt = deletedAt
+            XCTAssertEqual(tombstone, expected)
+        }
+    }
+
+    func testFieldLogDeleteWithAStaleSelectedTreeLeavesEveryTreeUnchanged() throws {
+        let repo = try repository(), plot = UUID()
+        let unchanged = try repo.createIfNumberFree(tree(plot: plot, number: 1))
+        let reviewed = try repo.createIfNumberFree(tree(plot: plot, number: 2))
+        let unselected = try repo.createIfNumberFree(tree(plot: plot, number: 3))
+        var edited = reviewed
+        edited.notes = "Changed after selection"
+        edited.updatedAt = Date(timeIntervalSince1970: 202)
+        let latest = try repo.replaceIfUnchanged(edited, expected: reviewed)
+
+        // Put the valid row first so a partially applied deletion would be visible.
+        XCTAssertThrowsError(try repo.softDeleteFieldLogTrees([unchanged, reviewed])) { error in
+            guard let failure = error as? FieldStudyError, case .conflict = failure else {
+                return XCTFail("Expected a selection conflict, got \(error)")
+            }
+        }
+        XCTAssertEqual(try repo.listCurrentByPlot(plot, includeDeleted: true), [unchanged, latest, unselected])
+    }
+
     func testConcurrentConditionalCreationsReserveNumberOnlyOnce() throws {
         let repo = try repository(),plot = UUID(),a = tree(plot: plot),b = tree(plot: plot)
         let group = DispatchGroup(),lock = NSLock()

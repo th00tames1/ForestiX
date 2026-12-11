@@ -19,18 +19,10 @@ data class DbhDistanceSeries(val id:UUID,val treeID:String,val referenceCM:Doubl
         const val HEIGHT_PREF="includeHeight"
         const val MODE_PREF="fromMeasure"
         fun fromMeasure(developer:Boolean,enabled:Boolean)=developer && enabled
-        fun decodeSession(data:String):DbhDistanceSeries {
-            val o=Json.parseToJsonElement(data).jsonObject
-            return DbhDistanceSeries(UUID.fromString(o.getValue("id").jsonPrimitive.content),
-                o.getValue("tree").jsonPrimitive.content,o["cm"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double,
-                o["height"]?.jsonPrimitive?.boolean ?: false,o["dtape"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double,
-                o["caliper"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double,
-                o["clinometerHeightM"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double,
-                o["laserHeightM"]?.takeUnless{it==JsonNull}?.jsonPrimitive?.double)
-        }
-        fun startOrResume(saved:String?,tree:String,tape:String,full:Boolean,includeHeight:Boolean,caliper:String="",
+        // A new screen always gets its own ID. Previously saved station
+        // directories are not touched, even for the same reference tree.
+        fun start(tree:String,tape:String,full:Boolean,includeHeight:Boolean,caliper:String="",
             clinometer:String="",laser:String="",heightInFeet:Boolean=false):DbhDistanceSeries {
-            if(saved!=null)return decodeSession(saved)
             return DbhDistanceSeries(UUID.randomUUID(),tree.trim(),null,full || includeHeight,
                 DistanceValidationLog.parse(tape),DistanceValidationLog.parse(caliper),
                 DistanceValidationLog.parseHeight(clinometer,heightInFeet),DistanceValidationLog.parseHeight(laser,heightInFeet))
@@ -48,9 +40,6 @@ data class DbhDistanceSeries(val id:UUID,val treeID:String,val referenceCM:Doubl
             }?.toDouble()
         }
     }
-    fun encodeSession()=buildJsonObject{put("id",id.toString());put("tree",treeID);put("cm",JsonPrimitive(referenceCM))
-        put("dtape",JsonPrimitive(tapeCM));put("caliper",JsonPrimitive(caliperCM));put("height",includeHeight)
-        put("clinometerHeightM",JsonPrimitive(clinometerHeightM));put("laserHeightM",JsonPrimitive(laserHeightM))}.toString()
     fun next(root:File,startingAt:Int=1):Int?=(startingAt..5).firstOrNull{
         DistanceStationIntegrity.problem(File(root,"$id/${it}m"),id.toString(),it,treeID)!=null
     }

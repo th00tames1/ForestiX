@@ -4,7 +4,7 @@ import Common
 /// Metadata-only index: opening the log never reads a photo or a depth grid.
 /// A session UUID identifies one validation tree, not five inventory readings.
 public enum DistanceValidationLog {
-    public struct Station: Decodable, Sendable {
+    public struct Station: Decodable, Equatable, Sendable {
         public let session_id, tree_id, measurement_id, recorded_at, auto_status: String
         public let target_distance_m: Int
         public let auto_dbh_cm, sensor_center_distance_m, reference_dbh_cm: Double?
@@ -18,7 +18,7 @@ public enum DistanceValidationLog {
         let clinometer_height_m, laser_height_m: Double?
     }
     private struct Height: Decodable { let session_id, tree_id: String; let height_m: Double }
-    public struct Tree: Identifiable, Sendable {
+    public struct Tree: Identifiable, Equatable, Sendable {
         public let id, treeID: String
         public let stations: [Int:Station]
         public let tape, caliper, legacy, height: Double?
@@ -45,6 +45,15 @@ public enum DistanceValidationLog {
         return n
     }
     private static let lock=NSLock()
+    static let deletionIndexName = "field-log-deleted.json"
+    private static func deletionIndex(_ root: URL) -> URL {
+        root.appendingPathComponent(deletionIndexName)
+    }
+    private static func deletedSessions(_ root: URL) throws -> Set<String> {
+        let index = deletionIndex(root)
+        guard FileManager.default.fileExists(atPath: index.path) else { return [] }
+        return Set(try read(index, [String].self))
+    }
     private static func read<T:Decodable>(_ file:URL,_ type:T.Type) throws -> T {
         let info=try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
         guard info.isRegularFile==true, info.isSymbolicLink != true, (info.fileSize ?? Int.max)<=16*1024*1024 else {
@@ -86,16 +95,37 @@ public enum DistanceValidationLog {
                     height:height,clinometerHeightM:clinometer,laserHeightM:laser,issue:issue,revision:revision)
     }
     public static func list(_ root:URL) throws -> [Tree] {
-        guard FileManager.default.fileExists(atPath:root.path) else {return []}
-        return try FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)
-            .compactMap {try tree($0)}.sorted {($0.date,$0.id)>($1.date,$1.id)}
+        try lock.withLock {
+            guard FileManager.default.fileExists(atPath:root.path) else {return []}
+            let deleted = try deletedSessions(root)
+            return try FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)
+                .filter { UUID(uuidString: $0.lastPathComponent) != nil && !deleted.contains($0.lastPathComponent) }
+                .compactMap {try tree($0)}.sorted {($0.date,$0.id)>($1.date,$1.id)}
+        }
+    }
+    /// Remove sessions from the Field Log and its CSV, without altering the
+    /// captured stations, height files, or original raw-data directory.
+    public static func delete(_ snapshots: [Tree], root: URL) throws {
+        guard !snapshots.isEmpty else { return }
+        try lock.withLock {
+            var deleted = try deletedSessions(root)
+            for snapshot in snapshots {
+                guard UUID(uuidString: snapshot.id) != nil, !deleted.contains(snapshot.id),
+                      try tree(root.appendingPathComponent(snapshot.id)) == snapshot else {
+                    throw FieldStudyError.conflict("Selected validation records changed")
+                }
+                deleted.insert(snapshot.id)
+            }
+            try JSONEncoder().encode(deleted.sorted()).write(to: deletionIndex(root), options: .atomic)
+        }
     }
     public static func update(_ snapshot:Tree,tape:String,caliper:String,root:URL,
                               clinometer: String? = nil, laser: String? = nil, heightInFeet: Bool = false) throws {
         let a=try parse(tape),b=try parse(caliper)
         try lock.withLock {
             let dir=root.appendingPathComponent(snapshot.id)
-            guard let now=try tree(dir),now.treeID==snapshot.treeID,now.issue==nil,now.revision==snapshot.revision else {
+            guard !(try deletedSessions(root)).contains(snapshot.id),
+                  let now=try tree(dir),now.treeID==snapshot.treeID,now.issue==nil,now.revision==snapshot.revision else {
                 throw FieldStudyError.conflict("Record changed or unreadable. Reopen it before editing.")
             }
             let clinometerM = try clinometer.map { try parseHeight($0, inFeet: heightInFeet) } ?? now.clinometerHeightM

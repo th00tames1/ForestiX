@@ -16,39 +16,61 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavController
+import androidx.navigation.NavBackStackEntry
 import com.hcjeong.forestix.LocalAppEnvironment
 import com.hcjeong.forestix.ar.ArController
 import com.hcjeong.forestix.ar.ArSessionHub
 import com.hcjeong.forestix.common.AutoSafetyPolicy
 import com.hcjeong.forestix.sensors.*
+import com.hcjeong.forestix.ui.Routes
 import com.hcjeong.forestix.ui.rememberSafeBack
 import kotlinx.coroutines.*
 import java.io.File
 import java.util.Locale
 
+/** State belongs to the open navigation entry, not to SharedPreferences or
+ * saved-state restoration. Configuration changes can keep the current run;
+ * popping the entry or killing the process cannot reopen the old run. */
+internal class DbhDistanceValidationRun : ViewModel() {
+    var series by mutableStateOf<DbhDistanceSeries?>(null)
+        private set
+
+    fun begin(value: DbhDistanceSeries) {
+        check(series == null)
+        series = value
+    }
+}
+
+internal fun openDbhDistanceValidation(nav: NavController, series: DbhDistanceSeries) {
+    nav.navigate(Routes.DBH_DISTANCE_VALIDATION)
+    ViewModelProvider(nav.getBackStackEntry(Routes.DBH_DISTANCE_VALIDATION))[DbhDistanceValidationRun::class.java].begin(series)
+}
+
 @Composable
-fun DbhDistanceValidationScreen(nav:NavController) {
+fun DbhDistanceValidationScreen(nav:NavController, entry:NavBackStackEntry) {
     val context=LocalContext.current
     val settings by LocalAppEnvironment.current.settings.state.collectAsStateWithLifecycle()
     val back=rememberSafeBack(nav)
     val prefs=remember{context.getSharedPreferences("dbh-distance-validation",Context.MODE_PRIVATE)}
     if(!DbhDistanceSeries.fromMeasure(settings.developerMode,prefs.getBoolean(DbhDistanceSeries.MODE_PREF,false))){TextButton(onClick=back){Text("Back to map")};return}
     val root=remember{File(context.filesDir,DbhDistanceSeries.DIRECTORY)}
-    val series=remember{prefs.getString("active",null)?.let{runCatching{DbhDistanceSeries.decodeSession(it)}.getOrNull()}}
+    val run=remember(entry){ViewModelProvider(entry)[DbhDistanceValidationRun::class.java]}
+    val series=run.series
     var station by remember(series?.id){mutableStateOf<Int?>(null)}
     var checked by remember(series?.id){mutableStateOf(false)}
-    var notice by remember{mutableStateOf("")}
-    var heightDone by remember{mutableStateOf(series?.heightSaved(root)==true)}
+    var heightDone by remember(series?.id){mutableStateOf(series?.heightSaved(root)==true)}
     val active=series;val target=station
     LaunchedEffect(active?.id){
         station=withContext(Dispatchers.IO){active?.next(root)};checked=true
     }
-    if(active!=null && !checked){Text("Checking saved stations…",Modifier.systemBarsPadding());return}
-    val endTree:()->Unit={if(prefs.edit().remove("active").commit())back() else notice="Session could not be closed. Retry."}
+    if(active!=null && !checked){Text("Preparing validation…",Modifier.systemBarsPadding());return}
+    val endTree:()->Unit=back
     if(active==null){TextButton(onClick=back){Text("Back to map")};return}
     if(target==null && (!active.includeHeight || heightDone)){
         Column(Modifier.fillMaxSize().systemBarsPadding().padding(20.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
@@ -57,7 +79,6 @@ fun DbhDistanceValidationScreen(nav:NavController) {
             Text("Review or add reference measurements in the Field Log.")
             Text("Export: Raw captures → Complete field-study ZIP.")
             Button(onClick=endTree){Text("Done")}
-            if(notice.isNotEmpty())Text(notice)
         }
         return
     }

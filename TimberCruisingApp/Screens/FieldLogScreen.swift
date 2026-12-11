@@ -41,15 +41,14 @@
 // trees and quick measurements live in two separate stores whose plot ids
 // are not interchangeable, so the screen shows them in separate sections
 // under a heading naming the project and the plot, and never interleaves
-// them. Quick rows keep every edit path they had; cruise rows are read-only
-// here, because TreeDetailScreen owns that store's writes.
+// them. Measurements for a cruise tree are edited in TreeDetailScreen;
+// selection mode here supports moving or removing the chosen records.
 //
 // READ-ONLY MEANS NOT WRITTEN, NOT UNOPENABLE. That rule was over-applied:
 // a cruise row had no chevron and no tap target at all, so the log listed a
 // tree the cruiser could not inspect from the surface they were reading it
 // on. A cruise row now OPENS — it pushes the existing TreeDetailScreen, the
-// one surface that owns this store's writes. What the original argument was
-// actually about survives untouched: the log still writes no MEASUREMENT
+// surface that edits its measurements. The log still writes no MEASUREMENT
 // onto a cruise tree. There is no inline editor and no swipe-delete for
 // those rows, so a diameter or a height on a cruise stem still has exactly
 // one save path.
@@ -59,10 +58,6 @@
 // columns on a phone had every cell scaling to fit. The section heading
 // carries the project and the plot for every row beneath it instead.
 //
-// The `QuickMeasureEntry` / `QuickMeasureHistory` backing store is unchanged
-// — no changes to the durability / schema layer, and nothing here writes to
-// the cruise store at all.
-
 import SwiftUI
 import Common
 import Models
@@ -106,9 +101,21 @@ public struct FieldLogScreen: View {
     /// the tree back out of the cruise store — the row here is a flattened
     /// three-column projection, not the record.
     @State private var openingCruiseTree: UUID?
-    /// The row a swipe asked to delete, held until the cruiser confirms.
-    /// EVERY row a swipe reaches goes through here (see `requestDelete`).
-    @State private var pendingDelete: FieldLogRowModel?
+    /// Exact records shown in the confirmation, not the live selection.
+    private struct PendingDeletion {
+        enum Records {
+            case quick([QuickMeasureEntry])
+            case cruise([Tree])
+            case validation([DistanceValidationLog.Tree])
+        }
+        let scope: FieldLogScope
+        let records: Records
+        let title: String
+        let message: String
+        let action: String
+    }
+    @State private var pendingDelete: PendingDeletion?
+    @State private var deleteFailed = false
     /// A "measure again" the detail sheet asked for. Held here, not in the
     /// sheet, because the scan is a full-screen cover: it has to present
     /// AFTER the sheet has gone, from the screen the sheet was raised from.
@@ -151,6 +158,7 @@ public struct FieldLogScreen: View {
         /// Quick rows are keyed by `FieldLogRowModel.id`, not by entry id: a
         /// row is a TREE, and it is the tree that moves.
         case quick(Set<String>)
+        case validation(Set<String>)
     }
     @State private var selection: Selection?
     @State private var pickingDestination = false
@@ -272,12 +280,13 @@ public struct FieldLogScreen: View {
         // Leaving the screen ends selection mode. A ticked set that survived
         // a pop would re-appear over a list the cruiser has since filtered,
         // pointing at trees they can no longer see.
-        .onDisappear { selection = nil }
+        .onDisappear { selection = nil; pendingDelete = nil }
         // Same argument for the filter: changing scope hides rows, and a
         // tick on a row that is no longer on screen still counts toward the
         // move. The bar would say "12 selected" over a list of three.
         .onChange(of: scope) { _, newScope in
             selection = nil
+            pendingDelete = nil
             if !newScope.isQuick && !cruiseFeed.hasLoaded { cruiseFeed.load(environment: environment) }
             rebuildSummary()
         }
@@ -399,46 +408,20 @@ public struct FieldLogScreen: View {
         #endif
         .modifier(FieldScopeFailureAlert(message: $rescanScopeFailure))
         .onDisappear { rescanPreparation?.cancel() }
-        // EVERY swipe asks, and names what it is about to take.
-        //
-        // This used to confirm only for a row carrying several readings and
-        // delete a single-reading row on the spot. Most rows ARE a single
-        // reading, so in practice a swipe — a cheap, easily-misfired gesture
-        // on a list the cruiser scrolls one-handed — destroyed a measurement
-        // with nothing in the way. What it destroys is field data: getting it
-        // back means walking to the tree again, and in an accuracy-validation
-        // set the tree that gets re-measured is not the same observation.
-        // One tap of friction is nothing against that.
-        //
-        // IT IS AN ALERT, NOT A CONFIRMATION DIALOG. A confirmationDialog is
-        // an action sheet, and an action sheet raised from a List row adopts
-        // that row as its source: in a regular size class UIKit turns it into
-        // a popover pinned to the swiped row, so a delete confirmation for the
-        // first tree in a plot renders against the top edge of the screen and
-        // one for the last renders at the bottom. The cruiser reads this
-        // sentence while deciding whether to destroy a measurement, and where
-        // it lands must not depend on which row they swiped. An alert is
-        // centred in every size class and orientation, and it is already what
-        // every other delete in this app uses — "Delete plot?", "Delete tree?",
-        // "Delete planned plot?", "Delete this reading?", "Delete this
-        // project?". Android has always shown this as a centred AlertDialog.
-        .alert(
-            pendingDelete.map { "Delete \($0.title)?" } ?? "",
-            isPresented: Binding(get: { pendingDelete != nil },
-                                 set: { if !$0 { pendingDelete = nil } })
-        ) {
-            if let row = pendingDelete {
-                Button(FieldLogRowModel.deleteActionTitle(row.entries.count),
-                       role: .destructive) {
-                    for entry in row.entries { history.delete(id: entry.id) }
-                    pendingDelete = nil
-                }
-            }
+        // An alert stays centred on iPad, including when raised from a row swipe.
+        .alert(pendingDelete?.title ?? "Delete records?",
+               isPresented: Binding(get: { pendingDelete != nil },
+                                    set: { if !$0 { pendingDelete = nil } }),
+               presenting: pendingDelete) { request in
+            Button(request.action, role: .destructive) { confirmDeletion(request) }
             Button("Cancel", role: .cancel) { pendingDelete = nil }
+        } message: { request in
+            Text(request.message)
+        }
+        .alert("Couldn’t delete records", isPresented: $deleteFailed) {
+            Button("OK", role: .cancel) { }
         } message: {
-            if let row = pendingDelete {
-                Text(row.deleteWarning)
-            }
+            Text("No records were removed. Check the Field Log and try again.")
         }
         #if os(iOS)
         .sheet(item: Binding(
@@ -550,15 +533,14 @@ public struct FieldLogScreen: View {
     /// line, always visible while selecting.
     ///
     /// ONE bar for both worlds. Only the destination differs, so only the
-    /// Move button's words differ; the count, the Cancel and the layout are
-    /// the same object, because two selection modes on one list that behaved
-    /// differently would be worse than the gap they close.
+    /// Move button's words differ; the count, Delete and Cancel are shared.
     private func selectionBar(_ selection: Selection) -> some View {
         let count: Int
-        let moveTitle: String
+        let moveTitle: String?
         switch selection {
         case .cruise(let ids): count = ids.count; moveTitle = TreeMoveWords.moveButton
         case .quick(let ids):  count = ids.count; moveTitle = QuickMoveWords.moveButton
+        case .validation(let ids): count = ids.count; moveTitle = nil
         }
         return HStack(spacing: ForestixSpace.sm) {
             Text(TreeMoveWords.selectionCount(count))
@@ -567,14 +549,26 @@ public struct FieldLogScreen: View {
                 .lineLimit(1)
                 .accessibilityIdentifier("fieldLog.selectionCount")
             Spacer(minLength: 4)
-            Button(moveTitle) { startMove() }
-                .font(ForestixType.bodyBold)
-                .foregroundStyle(count == 0
-                                 ? ForestixPalette.textTertiary
-                                 : ForestixPalette.primary)
-                .buttonStyle(.plain)
-                .disabled(count == 0)
-                .accessibilityIdentifier("fieldLog.moveTo")
+            if let moveTitle {
+                Button(moveTitle) { startMove() }
+                    .font(ForestixType.bodyBold)
+                    .foregroundStyle(count == 0
+                                     ? ForestixPalette.textTertiary
+                                     : ForestixPalette.primary)
+                    .buttonStyle(.plain)
+                    .disabled(count == 0)
+                    .accessibilityIdentifier("fieldLog.moveTo")
+            }
+            Button(role: .destructive) { startDeletion() } label: {
+                Image(systemName: "trash")
+                    .foregroundStyle(count == 0 ? ForestixPalette.textTertiary : Color.red)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(count == 0)
+            .accessibilityLabel("Delete selected")
+            .accessibilityIdentifier("fieldLog.deleteSelected")
             Button(TreeMoveWords.cancel) { self.selection = nil }
                 .font(ForestixType.body)
                 .foregroundStyle(ForestixPalette.textSecondary)
@@ -592,7 +586,7 @@ public struct FieldLogScreen: View {
         switch selection {
         case .cruise:            pickingDestination = true
         case .quick:             quickMoveRequest = selectedQuickRows
-        case .none:              break
+        case .validation, .none: break
         }
     }
 
@@ -626,6 +620,22 @@ public struct FieldLogScreen: View {
     private var quickSelection: Set<String>? {
         if case .quick(let ids) = selection { return ids }
         return nil
+    }
+
+    private var validationSelection: Set<String>? {
+        if case .validation(let ids) = selection { return ids }
+        return nil
+    }
+
+    private func longPressValidation(_ id: String) {
+        if validationSelection == nil { HapticFeedback.play(.success) }
+        toggleValidation(id)
+    }
+
+    private func toggleValidation(_ id: String) {
+        var ids = validationSelection ?? []
+        if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
+        selection = .validation(ids)
     }
 
     /// A long press on a cruise row. The first one opens selection mode with
@@ -753,14 +763,18 @@ public struct FieldLogScreen: View {
 
     private var populatedList: some View {
         List {
-            if settings.developerMode,scope == .allQuick,selection == nil {
+            if settings.developerMode, scope == .allQuick, selection == nil || validationSelection != nil {
                 if let validationReadError {Text(validationReadError)}
-                if !validationTrees.isEmpty {DistanceValidationLogSection(records:validationTrees){validationRefresh += 1}}
+                if !validationTrees.isEmpty {
+                    DistanceValidationLogSection(records: validationTrees, selection: validationSelection,
+                        onToggle: toggleValidation, onLongPress: longPressValidation,
+                        onDelete: { requestValidationDeletion([$0]) }, didSave: { validationRefresh += 1 })
+                }
             }
             // The summary card — the computed values for WHATEVER THE FILTER
             // IS SHOWING, quick plot or cruise plot or cruise project, and
             // and cruise projects. All Quick uses the readings header below.
-            if let summary {
+            if validationSelection == nil, let summary {
                 Section {
                     PlotSummaryCard(summary: summary) {
                         showingSummaryDetail = true
@@ -773,7 +787,7 @@ public struct FieldLogScreen: View {
                         .listRowBackground(Color.clear)
                 }
             }
-            if quickWorldVisible {
+            if validationSelection == nil, quickWorldVisible {
                 Section {
                     summaryHeader
                         .listRowInsets(EdgeInsets(top: ForestixSpace.sm,
@@ -815,7 +829,7 @@ public struct FieldLogScreen: View {
                 }
             }
 
-            ForEach(sections) { section in
+            ForEach(validationSelection == nil ? sections : []) { section in
                 Section {
                     // Quick rows keep every path they had: tap to inspect,
                     // swipe to delete, re-measure from the detail sheet.
@@ -1294,10 +1308,93 @@ public struct FieldLogScreen: View {
         }
     }
 
-    /// EVERY swipe asks first — see the dialog attached to `body` for why a
-    /// single-reading row is the dangerous case, not the safe one.
+    // MARK: - Confirmed deletion
+
+    private func startDeletion() {
+        do {
+            switch selection {
+            case .quick(let ids):
+                guard !ids.isEmpty else { return }
+                let rows = sections.flatMap(\.quickRows).filter { ids.contains($0.id) }
+                guard rows.count == ids.count else { deleteFailed = true; return }
+                let readings = rows.flatMap(\.entries)
+                guard !readings.isEmpty else { return }
+                pendingDelete = PendingDeletion(
+                    scope: scope, records: .quick(readings),
+                    title: rows.count == 1 ? "Delete selected row?" : "Delete \(rows.count) selected rows?",
+                    message: "This removes all readings in the selected rows from the Field Log. This cannot be undone in the app.",
+                    action: FieldLogRowModel.deleteActionTitle(readings.count))
+            case .cruise(let ids):
+                guard !ids.isEmpty else { return }
+                let rows = sections.flatMap(\.cruiseRows).filter { ids.contains($0.id) }
+                guard rows.count == ids.count else { deleteFailed = true; return }
+                let trees: [Tree] = try rows.map { row in
+                    guard let tree = try environment.treeRepository.readCurrent(id: row.id),
+                          FieldLogCruiseRow(tree: tree) == row else {
+                        throw FieldStudyError.conflict("Selected trees changed")
+                    }
+                    return tree
+                }
+                let action = trees.count == 1 ? "Delete 1 tree" : "Delete \(trees.count) trees"
+                pendingDelete = PendingDeletion(
+                    scope: scope, records: .cruise(trees), title: "\(action)?",
+                    message: "This removes the selected trees from the cruise inventory and Field Log. This cannot be undone in the app.",
+                    action: action)
+            case .validation(let ids):
+                guard !ids.isEmpty else { return }
+                let records = validationTrees.filter { ids.contains($0.id) }
+                guard records.count == ids.count else { deleteFailed = true; return }
+                requestValidationDeletion(records)
+            case .none:
+                break
+            }
+        } catch {
+            cruiseFeed.load(environment: environment)
+            rebuildSummary()
+            deleteFailed = true
+        }
+    }
+
     private func requestDelete(_ row: FieldLogRowModel) {
-        pendingDelete = row
+        guard !row.entries.isEmpty else { return }
+        pendingDelete = PendingDeletion(scope: scope, records: .quick(row.entries),
+                                        title: "Delete \(row.title)?", message: row.deleteWarning,
+                                        action: FieldLogRowModel.deleteActionTitle(row.entries.count))
+    }
+
+    private func requestValidationDeletion(_ records: [DistanceValidationLog.Tree]) {
+        guard !records.isEmpty, settings.developerMode, scope == .allQuick else { return }
+        let count = records.count
+        pendingDelete = PendingDeletion(scope: scope, records: .validation(records),
+            title: count == 1 ? "Delete validation record?" : "Delete \(count) validation records?",
+            message: "This removes the selected sessions from the Field Log and validation CSV. Original photos and depth files are kept.",
+            action: count == 1 ? "Delete record" : "Delete \(count) records")
+    }
+
+    private func confirmDeletion(_ request: PendingDeletion) {
+        pendingDelete = nil
+        guard request.scope == scope else { deleteFailed = true; return }
+        do {
+            switch request.records {
+            case .quick(let entries):
+                try history.deleteFieldLogReadings(entries)
+            case .cruise(let trees):
+                try environment.treeRepository.softDeleteFieldLogTrees(trees)
+                cruiseFeed.load(environment: environment)
+            case .validation(let records):
+                guard settings.developerMode else { deleteFailed = true; return }
+                try DistanceValidationLog.delete(records, root: DBHDistanceSeries.root)
+                let ids = Set(records.map(\.id))
+                validationTrees.removeAll { ids.contains($0.id) }
+                validationRefresh += 1
+            }
+            selection = nil
+            rebuildSummary()
+        } catch {
+            if case .cruise = request.records { cruiseFeed.load(environment: environment); rebuildSummary() }
+            if case .validation = request.records { validationRefresh += 1 }
+            deleteFailed = true
+        }
     }
 
     // MARK: - Summary header

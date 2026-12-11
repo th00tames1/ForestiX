@@ -1,6 +1,7 @@
 package com.hcjeong.forestix.data.fieldstudy
 
 import com.hcjeong.forestix.common.Units
+import com.hcjeong.forestix.data.FieldLogDeleteConflict
 import kotlinx.serialization.json.*
 import java.io.File
 import java.nio.file.Files
@@ -10,6 +11,7 @@ import java.util.UUID
 
 /** Session-scoped references and five metadata rows. Do not load camera payloads on log entry. */
 object DistanceValidationLog {
+    internal const val DELETED_INDEX = "field-log-tombstones.json"
     data class Station(val id:String,val date:String,val status:String,val cm:Double?,val range:Double?)
     data class Tree(val id:String,val treeID:String,val stations:Map<Int,Station>,val tape:Double?,val caliper:Double?,
         val legacy:Double?,val height:Double?,val issue:String?,val revision:String?,
@@ -72,13 +74,50 @@ object DistanceValidationLog {
         }catch(_:Exception){issue="Unreadable height metadata."}
         return Tree(id,name?:id,rows,tape,caliper,legacy,height,issue,revision,clinometer,laser)
     }
-    fun list(root:File):List<Tree> = if(!root.exists())emptyList() else checkNotNull(root.listFiles()).mapNotNull(::tree)
-        .sortedWith(compareByDescending<Tree>{it.date}.thenByDescending{it.id})
+    private fun deletedSessionIds(root: File): Set<String> {
+        val file = File(root, DELETED_INDEX)
+        if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) return emptySet()
+        val index = read(file)
+        require(index.s("schema") == "dbh_distance_field_log_tombstones_v1")
+        val ids = index.getValue("session_ids").jsonArray.map {
+            it.jsonPrimitive.content.also { id -> require(UUID.fromString(id).toString() == id) }
+        }
+        require(ids.distinct().size == ids.size)
+        return ids.toSet()
+    }
+
+    @Synchronized fun list(root:File):List<Tree> {
+        if (!root.exists()) return emptyList()
+        val deleted = deletedSessionIds(root)
+        return checkNotNull(root.listFiles()).filterNot { it.name in deleted }.mapNotNull(::tree)
+            .sortedWith(compareByDescending<Tree>{it.date}.thenByDescending{it.id})
+    }
+
+    /** Atomically hide exactly the selected validation runs from the log/CSV.
+     * Leave every station, raw capture, reference and height file in place. */
+    @Synchronized fun deleteFromLog(expected: List<Tree>, root: File) {
+        val deleted = deletedSessionIds(root)
+        val ids = expected.map { it.id }
+        if (ids.isEmpty() || ids.distinct().size != ids.size || expected.any {
+                runCatching { UUID.fromString(it.id).toString() }.getOrNull() != it.id ||
+                    it.id in deleted || tree(File(root, it.id)) != it
+            }) throw FieldLogDeleteConflict()
+        val index = buildJsonObject {
+            put("schema", "dbh_distance_field_log_tombstones_v1")
+            put("session_ids", JsonArray((deleted + ids).sorted().map(::JsonPrimitive)))
+        }
+        val tmp = File.createTempFile(".dbh-distance-log-", ".tmp", root.parentFile)
+        try {
+            tmp.outputStream().use { it.write(index.toString().toByteArray(Charsets.UTF_8)); it.fd.sync() }
+            Files.move(tmp.toPath(), File(root, DELETED_INDEX).toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        } finally { tmp.delete() }
+    }
     @Synchronized fun update(snapshot:Tree,tape:String,caliper:String,root:File,
         clinometer:String?=null,laser:String?=null,heightInFeet:Boolean=false){
         val a=parse(tape);val b=parse(caliper);require(UUID.fromString(snapshot.id).toString()==snapshot.id)
         val dir=File(root,snapshot.id);val now=tree(dir)
-        check(now!=null && now.treeID==snapshot.treeID && now.issue==null && now.revision==snapshot.revision){"Record changed or unreadable. Reopen it before editing."}
+        check(now!=null && now.treeID==snapshot.treeID && now.issue==null && now.revision==snapshot.revision &&
+            snapshot.id !in deletedSessionIds(root)){"Record changed or unreadable. Reopen it before editing."}
         val clinometerM=if(clinometer==null)now.clinometerHeightM else parseHeight(clinometer,heightInFeet)
         val laserM=if(laser==null)now.laserHeightM else parseHeight(laser,heightInFeet)
         val e=buildJsonObject{put("session_id",now.id);put("tree_id",now.treeID);put("revision",UUID.randomUUID().toString())

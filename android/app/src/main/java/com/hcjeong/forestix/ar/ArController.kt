@@ -98,7 +98,8 @@ class ArController {
             kotlin.math.atan2(-z[1], sqrt(z[0]*z[0] + z[2]*z[2])),
             camera.trackingState == TrackingState.TRACKING,
             FloatArray(16).also { pose.toMatrix(it, 0) },
-            frame.timestamp, if (observer == null) null else ArSessionHub.heightAnchorWorld(requireTracking = true),
+            // The base/top taps need this even when developer recording is off.
+            frame.timestamp, if (camera.trackingState == TrackingState.TRACKING) ArSessionHub.heightAnchorWorld(requireTracking = true) else null,
         )
         val firstReceived = previousHeightFrame?.takeIf {
             it.first.timestampNanos == heightSample.timestampNanos
@@ -422,6 +423,47 @@ class ArController {
             !s.position.x.isFinite() || !s.position.y.isFinite() || !s.position.z.isFinite() ||
             !s.elevationRad.isFinite()) return null
         return s
+    }
+
+    /** One shutter snapshot for both the measured pitch and the green/yellow marker. */
+    internal data class HeightAimSighting(
+        val camera: HeightCameraSnapshot,
+        private val direction: Vec3,
+        val source: String,
+    ) {
+        val elevationRad: Float = HeightReticleGeometry.pitch(direction)
+
+        fun markerAtHorizontalDistance(distanceM: Float): Vec3? =
+            HeightReticleGeometry.pointAtHorizontalDistance(camera.position, direction, distanceM)
+    }
+
+    internal fun heightAimSighting(): HeightAimSighting? {
+        val f = frame ?: return null
+        val sample = heightCameraSnapshot() ?: return null
+        if (f.timestamp != sample.timestampNanos) return null
+        val reticle = if (viewWidthPx > 1 && viewHeightPx > 1) {
+            try {
+                val imageCenter = floatArrayOf(Float.NaN, Float.NaN)
+                f.transformCoordinates2d(Coordinates2d.VIEW_NORMALIZED, floatArrayOf(0.5f, 0.5f),
+                    Coordinates2d.IMAGE_PIXELS, imageCenter)
+                val intrinsics = f.camera.imageIntrinsics
+                val focal = intrinsics.focalLength
+                val principal = intrinsics.principalPoint
+                HeightReticleGeometry.worldDirectionForImagePixel(
+                    imageCenter[0], imageCenter[1], focal[0], focal[1], principal[0], principal[1], sample.poseMatrix,
+                )
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        // Never mix another frame's view transform/intrinsics with the tap pose.
+        if (frame !== f || f.timestamp != sample.timestampNanos) return null
+        // A missing view transform must not block a capture: retain the old
+        // optical angle and put the marker on that same saved ray as well.
+        val p = sample.poseMatrix
+        val sighting = if (reticle != null) HeightAimSighting(sample, reticle, "view_center")
+            else HeightAimSighting(sample, Vec3(-p[8], -p[9], -p[10]), "optical_axis_fallback")
+        return sighting.takeIf { it.elevationRad.isFinite() }
     }
 
     fun currentCameraPosition(): Vec3? {

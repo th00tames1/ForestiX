@@ -1069,8 +1069,8 @@ fun HeightScanScreen(
             // The first tap after walking captures the base, not a Continue step.
             Stage.WALKING, Stage.AIM_BASE -> {
                 val id = fieldCapture.currentId ?: return
-                val sighting = controller.heightCameraSnapshot()
-                val a = sighting?.elevationRad
+                val aim = controller.heightAimSighting()
+                val sighting = aim?.camera
                 val s = sighting?.position
                 // The anchor's CURRENT pose, not the one remembered from the
                 // anchoring frame — it has been drift-corrected for the whole
@@ -1082,7 +1082,7 @@ fun HeightScanScreen(
                     fieldCapture.stageRefused(id, "base", "anchor_lost"); return
                 }
                 val anchor = sighting?.trackedTrunk
-                if (a == null || s == null || anchor == null) {
+                if (aim == null || s == null || anchor == null) {
                     failure = CAMERA_NOT_READY; fieldCapture.stageRefused(id, "base", "no_camera_pose"); return
                 }
                 if (MeasurementTargetRange.rejection(MeasurementTargetRange.distance(s.x,s.y,s.z,anchor.x,anchor.y,anchor.z)) != null) {
@@ -1092,54 +1092,38 @@ fun HeightScanScreen(
                 // Lock the standing pose on the first aim; both angles must
                 // come from the same spot (the §7.2 formula assumes it).
                 anchorPt = anchor
-                failure = null; alphaBase = a
+                failure = null; alphaBase = aim.elevationRad
                 standingOffset = Vec3(s.x - anchor.x, s.y - anchor.y, s.z - anchor.z)
+                val dh = kotlin.math.sqrt((s.x - anchor.x) * (s.x - anchor.x) + (s.z - anchor.z) * (s.z - anchor.z))
+                // Put the marker on the same tap ray as the angle, not a later
+                // camera frame or a hit on a background surface.
+                baseOffset = aim.markerAtHorizontalDistance(dh)?.minus(anchor)
                 if (rawCaptureArmed) {
-                    basePose = sighting.poseMatrix
-                    rawIMU?.mark("base",sighting.timestampNanos,basePose)
+                    basePose = aim.camera.poseMatrix
+                    rawIMU?.mark("base",aim.camera.timestampNanos,basePose,aim.source)
                     val (fr, rgb) = captureAim()
                     baseAimFrame = fr; baseAimRgb = rgb
                 }
-                val dh = kotlin.math.sqrt((s.x - anchor.x) * (s.x - anchor.x) + (s.z - anchor.z) * (s.z - anchor.z))
-                // ON THE AIM RAY, not on the anchor's vertical axis
-                // (FIELD REPORT 3). The marker is a receipt for "this is
-                // the point you sighted", so it has to be built from the
-                // SAME camera pose the angle came from. Placing it at
-                // (anchor.x, standing.y + dh·tanα, anchor.z) used the
-                // locked standing HEIGHT while α came from the live camera,
-                // so any change in how the phone was held between the two —
-                // and raising it to find a treetop is the normal way to
-                // sight one — dropped the sphere below the crosshair.
-                //
-                // This is the same construction crown capture already uses,
-                // and for the same reason: no fresh hit-test, because at
-                // 10–30 m those fall back to planes and land nowhere near
-                // the aim.
-                val basePt = controller.forwardPointAtHorizontalDistance(dh)
-                    ?: Vec3(anchor.x, s.y + dh * kotlin.math.tan(a), anchor.z)
-                // Held against THIS anchor pose, so a later correction to the
-                // anchor carries the sphere with it — see `markers()`.
-                baseOffset = Vec3(basePt.x - anchor.x, basePt.y - anchor.y, basePt.z - anchor.z)
                 stage = Stage.AIM_TOP
             }
             Stage.AIM_TOP -> {
                 val id = fieldCapture.currentId ?: return
-                val sighting = controller.heightCameraSnapshot()
-                val aTop = sighting?.elevationRad
+                val aim = controller.heightAimSighting()
                 // Same rule as the base aim: the live anchor pose or nothing.
                 if (anchorLost || ArSessionHub.heightAnchorWorld() == null) {
                     anchorLost = true; failure = ANCHOR_LOST
                     fieldCapture.stageRefused(id, "top", "anchor_lost"); return
                 }
-                val anchor = sighting?.trackedTrunk
+                val anchor = aim?.camera?.trackedTrunk
                 // Rebuilt against the anchor just re-read above, so `standing`
                 // and `anchor` are in ONE world frame — see `standingOffset`.
                 if (anchor != null) anchorPt = anchor
                 val standing = standingNow(); val aBase = alphaBase
-                if (aTop == null || standing == null || aBase == null || anchor == null) {
+                if (aim == null || standing == null || aBase == null || anchor == null) {
                     failure = CAMERA_NOT_READY; fieldCapture.stageRefused(id, "top", "no_camera_pose"); return
                 }
-                val currentPosition = sighting.position
+                val aTop = aim.elevationRad
+                val currentPosition = aim.camera.position
                 if (MeasurementTargetRange.rejection(MeasurementTargetRange.distance(currentPosition.x,currentPosition.y,currentPosition.z,anchor.x,anchor.y,anchor.z)) != null) {
                     failure = MeasurementTargetRange.tooCloseMessage(settings.unitSystem == UnitSystem.IMPERIAL)
                     fieldCapture.stageRefused(id,"top","target_too_close"); return
@@ -1153,19 +1137,17 @@ fun HeightScanScreen(
                 // round-trip to drift that never touched the angle, and only
                 // in developer mode, which is exactly the configuration the
                 // study data is collected in.
-                val topPosNow = sighting.position
+                val topPosNow = currentPosition
+                val dh = kotlin.math.sqrt((standing.x - anchor.x) * (standing.x - anchor.x) + (standing.z - anchor.z) * (standing.z - anchor.z))
+                // Use the actual top tap's origin, even though the distance in
+                // the estimator is still the one locked at the base tap.
+                topOffset = aim.markerAtHorizontalDistance(dh)?.minus(anchor)
                 if (rawCaptureArmed) {
-                    topPose = sighting.poseMatrix
-                    rawIMU?.mark("top",sighting.timestampNanos,topPose)
+                    topPose = aim.camera.poseMatrix
+                    rawIMU?.mark("top",aim.camera.timestampNanos,topPose,aim.source)
                     val (fr, rgb) = captureAim()
                     topAimFrame = fr; topAimRgb = rgb
                 }
-                val dh = kotlin.math.sqrt((standing.x - anchor.x) * (standing.x - anchor.x) + (standing.z - anchor.z) * (standing.z - anchor.z))
-                // On the aim ray — see the AIM_BASE handler for why.
-                val topPt = controller.forwardPointAtHorizontalDistance(dh)
-                    ?: Vec3(anchor.x, standing.y + dh * kotlin.math.tan(aTop), anchor.z)
-                // Held against THIS anchor pose — see the AIM_BASE handler.
-                topOffset = Vec3(topPt.x - anchor.x, topPt.y - anchor.y, topPt.z - anchor.z)
                 // HOW FAR THE INSTRUMENT MOVED between the two sightings.
                 //
                 // The §7.2 tangent formula assumes both angles were taken

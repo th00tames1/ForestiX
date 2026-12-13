@@ -4,11 +4,11 @@ import com.hcjeong.forestix.ar.Vec3
 import kotlin.math.abs
 import kotlin.math.sqrt
 
-/** Keep the policy and tolerances identical to iOS CameraPoseSpeedGuard. */
+/** Shared walk checks mirror iOS; Android also verifies distance across pitch changes. */
 class CameraPoseSpeedGuard {
     enum class Verdict { USABLE, IGNORED, CHECKING, RETAKE }
     companion object { const val MAXIMUM_SPEED_MPS = 4f }
-    private data class Sample(val p: Vec3, val x: Float, val z: Float, val r: Float, val t: Double)
+    private data class Sample(val p: Vec3, val x: Float, val z: Float, val r: Float, val t: Double, val pitch: Float?)
     private var previous: Sample? = null
     private var last: Sample? = null
     private var latestTime: Double? = null
@@ -19,11 +19,30 @@ class CameraPoseSpeedGuard {
     private var station: Sample? = null
     private var recent: Sample? = null
     private var stationCount = 0
+    private var pitchWindow: Sample? = null
+    private var tiltReference: Sample? = null
+    private var tiltQuietStart: Sample? = null
+    private var tiltRecent: Sample? = null
+    private var tiltQuietCount = 0
+    val heldTiltOffset: Vec3?
+        get() = tiltReference?.let { Vec3(it.x, 0f, it.z) }
+    internal val trustedRangeM: Float?
+        get() = (tiltReference ?: last)?.r
     var state = Verdict.IGNORED
         private set
-    fun reset() { last = null; previous = null; latestTime = null; state = Verdict.IGNORED; interrupt() }
+    fun reset() {
+        last = null; previous = null; latestTime = null; tiltReference = null
+        state = Verdict.IGNORED; interrupt()
+    }
+
+    private fun resetTiltEvidence() {
+        tiltQuietStart = null; tiltRecent = null; tiltQuietCount = 0
+    }
+
     fun interrupt(): Verdict {
         if (state == Verdict.RETAKE) return state
+        pitchWindow = null
+        resetTiltEvidence()
         if (state != Verdict.CHECKING) { quick = previous != null; suspectRange = null }
         else if (witness != null || recent != null) quick = false
         witness = null; station = null; recent = null; stationCount = 0
@@ -36,7 +55,58 @@ class CameraPoseSpeedGuard {
         return state
     }
     private fun len(x: Float, z: Float) = sqrt(x*x + z*z)
-    fun observe(p: Vec3, t: Double, trackedAnchor: Vec3?): Verdict {
+
+    // Tilt is not horizontal travel. Freeze at the verified pre-tilt range
+    // before a gradual AR correction can turn into a walk. Off-screen alone
+    // is not a reason to freeze; stable-pitch walking follows the normal path.
+    private fun checkTilt(s: Sample, good: Sample): Verdict? {
+        val pitch = s.pitch ?: return null
+        val oldPitch = good.pitch
+        if (tiltReference == null && state == Verdict.USABLE && oldPitch != null && s.t - good.t <= .25) {
+            val window = pitchWindow?.takeIf { s.t - it.t <= .45 } ?: good
+            val windowPitch = window.pitch ?: oldPitch
+            val step = abs(pitch - oldPitch)
+            if (abs(pitch - windowPitch) >= .070f || // ~4 degrees within the short window
+                (step >= .025f && step >= .60 * (s.t - good.t))
+            ) {
+                tiltReference = window
+                resetTiltEvidence()
+            }
+        }
+        val reference = tiltReference
+        if (reference == null) {
+            if (pitchWindow == null || s.t - checkNotNull(pitchWindow).t >= .40) pitchWindow = s
+            return null
+        }
+
+        // No fresh, steady agreement with the reference means no tap. The
+        // operator can aim back at the original scene or explicitly retake.
+        // A steady but different range isn't evidence that the walk changed.
+        val tolerance = (0.015f * reference.r).coerceIn(.08f, .20f)
+        val start = tiltQuietStart
+        val recent = tiltRecent
+        if (abs(s.r - reference.r) > tolerance) {
+            resetTiltEvidence()
+        } else {
+            if (start == null || recent == null || s.t - recent.t > .20 || abs(pitch - checkNotNull(start.pitch)) > .035f) {
+                tiltQuietStart = s
+                tiltQuietCount = 1
+            } else {
+                tiltQuietCount++
+                if (tiltQuietCount >= 3 && s.t - start.t >= .35) {
+                    tiltReference = null
+                    pitchWindow = s
+                    resetTiltEvidence()
+                    return admit(s, null)
+                }
+            }
+            tiltRecent = s
+        }
+        state = Verdict.CHECKING
+        return state
+    }
+
+    fun observe(p: Vec3, t: Double, trackedAnchor: Vec3?, elevationRad: Float? = null): Verdict {
         if (state == Verdict.RETAKE) return state
         if (!t.isFinite()) return interrupt()
         val good = last
@@ -53,8 +123,10 @@ class CameraPoseSpeedGuard {
             !a.x.isFinite() || !a.y.isFinite() || !a.z.isFinite()) return interrupt()
         val x=p.x-a.x; val z=p.z-a.z; val r=len(x,z)
         if (!r.isFinite()) return interrupt()
-        val s=Sample(p,x,z,r,t)
-        if (good == null) return admit(s,null)
+        val s=Sample(p,x,z,r,t,elevationRad?.takeIf { it.isFinite() })
+        if (good == null) { pitchWindow = s; return admit(s,null) }
+        if (tiltReference != null && s.pitch == null) return interrupt()
+        checkTilt(s, good)?.let { return it }
         val elapsed=t-good.t; val radialDelta=abs(r-good.r)
         val tol=minOf(.10f,maxOf(.025f,.008f*good.r))
         val prev=previous

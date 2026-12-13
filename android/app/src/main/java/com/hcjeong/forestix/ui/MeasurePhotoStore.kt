@@ -80,6 +80,7 @@ import java.io.FileOutputStream
 import java.util.UUID
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -233,6 +234,7 @@ object MeasurePhotoStore {
     /// to Dispatchers.IO. The suspension costs the caller wall-clock time,
     /// not main-thread time, which is the difference between waiting and
     /// freezing.
+    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun captureScene(activity: Activity): String? {
         // The AR view, not the window. Null while no AR screen owns the
         // shared session — nothing to photograph.
@@ -254,69 +256,63 @@ object MeasurePhotoStore {
             Log.w(TAG, "no photo: the AR surface is not ready")
             return null
         }
-        val bitmap = Bitmap.createBitmap(
+        val destination = Bitmap.createBitmap(
             (view.width / CAPTURE_DOWNSCALE).coerceAtLeast(1),
             (view.height / CAPTURE_DOWNSCALE).coerceAtLeast(1),
             Bitmap.Config.ARGB_8888,
         )
-        val status = suspendCancellableCoroutine { cont ->
+        // PixelCopy may still be writing after the caller leaves the screen.
+        // Free its destination at delivery, never while that copy is in flight.
+        val bitmap = suspendCancellableCoroutine<Bitmap?> { cont ->
             try {
                 PixelCopy.request(
-                    view, bitmap,
-                    { result -> cont.resume(result) },
+                    view, destination,
+                    { result ->
+                        if (result == PixelCopy.SUCCESS) {
+                            cont.resume(destination) { destination.recycle() }
+                        } else {
+                            destination.recycle()
+                            Log.w(TAG, "no photo: the AR surface copy failed (PixelCopy status $result)")
+                            cont.resume(null)
+                        }
+                    },
                     Handler(Looper.getMainLooper()),
                 )
             } catch (t: Throwable) {
                 // IllegalArgumentException when the surface went away between
                 // the check above and the request.
+                destination.recycle()
                 Log.w(TAG, "no photo: the AR surface copy was refused", t)
-                cont.resume(PixelCopy.ERROR_UNKNOWN)
+                cont.resume(null)
             }
-        }
-        if (status != PixelCopy.SUCCESS) {
+        } ?: return null
+        var output: File? = null
+        var delivered = false
+        try {
+            val name = "m-${UUID.randomUUID()}.jpg"
+            val saved = withContext(Dispatchers.IO) {
+                try {
+                    if (!hasContent(bitmap)) {
+                        Log.w(TAG, "no photo: the copied AR frame was empty (blank/black)")
+                        return@withContext null
+                    }
+                    val target = file(activity, name)
+                    output = target
+                    FileOutputStream(target).use { out ->
+                        check(bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out))
+                    }
+                    name
+                } catch (t: Exception) {
+                    Log.w(TAG, "no photo: writing $name failed", t)
+                    null
+                }
+            }
+            delivered = saved != null
+            return saved
+        } finally {
+            // Also runs when the IO dispatch/return itself is cancelled.
             bitmap.recycle()
-            Log.w(TAG, "no photo: the AR surface copy failed (PixelCopy status $status)")
-            return null
-        }
-        val name = "m-${UUID.randomUUID()}.jpg"
-        // OFF THE MAIN THREAD FROM HERE. The PixelCopy callback is delivered
-        // on the main looper, so this continuation resumes on the main
-        // thread; the pixel sampling, the JPEG encode and the write used to
-        // run there, 40-80 ms of frozen screen at the moment the result
-        // panel appeared. None of it needs the main thread.
-        return withContext(Dispatchers.IO) {
-            try {
-                // SUCCESS with nothing in it is exactly the bug being fixed
-                // here, so it is a failure, not a photo.
-                if (!hasContent(bitmap)) {
-                    Log.w(TAG, "no photo: the copied AR frame was empty (blank/black) — " +
-                        "nothing had been rendered into the surface")
-                    return@withContext null
-                }
-                // Resolved here rather than on the way in: `file` creates the
-                // directory, and that is a filesystem call the main thread
-                // has no reason to make.
-                val target = file(activity, name)
-                FileOutputStream(target).use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
-                }
-                // THE SCREEN CAN BE LEFT WHILE THE BYTES ARE GOING DOWN. The
-                // caller's scope is cancelled with the composition, so this
-                // name would never reach `heldPhoto` and no `onDispose` could
-                // ever delete the file — an orphan in the photo store. The
-                // write has no suspension point inside it, so cancellation
-                // cannot interrupt it; clean up after ourselves instead.
-                if (!isActive) {
-                    target.delete()
-                    return@withContext null
-                }
-                name
-            } catch (t: Exception) {
-                Log.w(TAG, "no photo: writing $name failed", t)
-                null
-            } finally {
-                bitmap.recycle()
-            }
+            if (!delivered) output?.delete()
         }
     }
 

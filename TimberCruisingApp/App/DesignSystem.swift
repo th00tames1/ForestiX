@@ -166,6 +166,7 @@ public enum ForestixRadius {
     public static let chip: CGFloat    = 5
     public static let control: CGFloat = 8
     public static let card: CGFloat    = 10
+    public static let floatingCard: CGFloat = 14
 }
 
 // MARK: - View helpers
@@ -189,6 +190,157 @@ public extension View {
                 .fill(ForestixPalette.divider)
                 .frame(height: 0.5)
         }
+    }
+
+    /// Common treatment for data lists and settings, without replacing the
+    /// native list navigation, row actions, scrolling or accessibility.
+    func forestixGroupedSurface() -> some View {
+        scrollContentBackground(.hidden)
+            .background(ForestixPalette.canvas.ignoresSafeArea())
+            .tint(ForestixPalette.confidenceOk)
+    }
+
+    /// Same selected treatment whether the option is text-only or a map tile.
+    func forestixChoiceSurface(selected: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ForestixRadius.control, style: .continuous)
+        return background {
+            ZStack {
+                shape.fill(ForestixPalette.surface)
+                if selected { shape.fill(ForestixPalette.primaryMuted) }
+            }
+        }
+            .overlay { shape.strokeBorder(selected ? ForestixPalette.confidenceOk : ForestixPalette.divider).allowsHitTesting(false) }
+            .contentShape(shape)
+    }
+
+    func forestixMapPanel() -> some View {
+        let shape = RoundedRectangle(cornerRadius: ForestixRadius.floatingCard, style: .continuous)
+        return padding(ForestixSpace.md)
+            .background(shape.fill(ForestixPalette.surface))
+            .overlay { shape.strokeBorder(ForestixPalette.divider).allowsHitTesting(false) }
+            .shadow(color: .black.opacity(0.22), radius: 14, y: -4)
+    }
+
+    @ViewBuilder
+    fileprivate func forestixOptionIdentifier(_ identifier: String?) -> some View {
+        if let identifier { accessibilityIdentifier(identifier) } else { self }
+    }
+}
+
+struct ForestixSectionHeading: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(ForestixType.sectionHead)
+            .foregroundStyle(ForestixPalette.textSecondary)
+            .textCase(nil)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// Short sets of mutually exclusive choices. Keep a check as well as a tint
+/// so selection is readable without color; stack at accessibility sizes.
+struct ForestixSegmentedPicker<Value: Hashable>: View {
+    let title: String
+    @Binding var selection: Value
+    let options: [(value: Value, title: String)]
+    let optionAccessibilityIDs: [Value: String]
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .subheadline) private var textSize: CGFloat = 15
+
+    init(title: String, selection: Binding<Value>, options: [(value: Value, title: String)],
+         optionAccessibilityIDs: [Value: String] = [:]) {
+        self.title = title
+        _selection = selection
+        self.options = options
+        self.optionAccessibilityIDs = optionAccessibilityIDs
+    }
+
+    private var layout: AnyLayout {
+        if typeSize.isAccessibilitySize { return AnyLayout(VStackLayout(spacing: ForestixSpace.xxs)) }
+        return AnyLayout(HStackLayout(spacing: ForestixSpace.xxs))
+    }
+
+    var body: some View {
+        layout {
+            ForEach(options.indices, id: \.self) { index in
+                let option = options[index]
+                let selected = option.value == selection
+                Button {
+                    if !selected { selection = option.value }
+                } label: {
+                    HStack(spacing: ForestixSpace.xxs) {
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(ForestixPalette.confidenceOk)
+                                .accessibilityHidden(true)
+                        }
+                        Text(option.title)
+                            .font(.system(size: textSize, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? ForestixPalette.textPrimary : ForestixPalette.textSecondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.horizontal, ForestixSpace.xxs)
+                    .padding(.vertical, ForestixSpace.xxs)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .forestixChoiceSurface(selected: selected)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .forestixOptionIdentifier(optionAccessibilityIDs[option.value])
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+    }
+}
+
+struct ForestixSettingOptions<Value: Hashable>: View {
+    let title: String
+    @Binding var selection: Value
+    let options: [(value: Value, title: String)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ForestixSpace.xs) {
+            ForestixSectionHeading(title: title).accessibilityHidden(true)
+            ForestixSegmentedPicker(title: title, selection: $selection, options: options)
+        }
+        .padding(.vertical, ForestixSpace.xxs)
+    }
+}
+
+/// Screen/panel actions, not AR-view controls. A surface action is outlined;
+/// only the action that advances the workflow gets the solid signal green.
+struct ForestixPanelActionStyle: ButtonStyle {
+    let primary: Bool
+    let destructive: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    init(primary: Bool = false, destructive: Bool = false) {
+        self.primary = primary
+        self.destructive = destructive
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ForestixRadius.control, style: .continuous)
+        configuration.label
+            .font(ForestixType.bodyBold)
+            .foregroundStyle(destructive ? ForestixPalette.confidenceBad : primary ? ForestixPalette.primaryInk : ForestixPalette.textPrimary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, ForestixSpace.sm)
+            .padding(.vertical, ForestixSpace.xxs)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(shape.fill(primary ? ForestixPalette.primary : ForestixPalette.surface))
+            .overlay {
+                if !primary {
+                    shape.strokeBorder(destructive ? ForestixPalette.confidenceBad.opacity(0.5) : ForestixPalette.divider)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(shape)
+            .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.75 : 1)
     }
 }
 

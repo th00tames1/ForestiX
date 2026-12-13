@@ -19,6 +19,7 @@ public struct RawCapturesScreen: View {
     /// exists but can't be read is visible instead of vanishing from every
     /// count on this screen.
     @State private var inventory = RawCaptureStore.Inventory(directories: 0, parsed: 0)
+    @State private var storageBytes: Int64 = 0
     @State private var rerunSummary: String?
     @State private var isRerunning = false
     /// The repair is two steps on purpose — see `previewRepair`. `pendingRepairs`
@@ -29,242 +30,127 @@ public struct RawCapturesScreen: View {
     @EnvironmentObject private var history: QuickMeasureHistory
     @EnvironmentObject private var environment: AppEnvironment
     @State private var confirmClear = false
-    /// Export runs off the main actor and can fail; both states are visible.
-    @State private var isExporting = false
-    @State private var exportError: String?
-    @State private var exportNotice: String?
     #if os(iOS)
-    @State private var shareURL: URL?
-    @State private var completeExportURL: URL?
+    @StateObject private var zipExport = ZIPFilesExport()
     #endif
 
     public init() {}
 
     public var body: some View {
         List {
-            #if os(iOS)
-            if let completeExportURL {
-                Section {
-                    ShareLink("Share complete ZIP",item: completeExportURL)
-                        .accessibilityIdentifier("rawCaptures.shareComplete")
-                }
-            }
-            #endif
-            if let exportNotice {
-                Section { Text(exportNotice).font(ForestixType.caption).foregroundStyle(ForestixPalette.textSecondary) }
-                    .accessibilityIdentifier("rawCaptures.exportNotice")
-            }
-            if summaries.isEmpty {
-                Section {
-                    // "No captures yet" is only true when the FOLDER is empty
-                    // too. With unreadable bundles on disk it was a flat lie —
-                    // the exact failure this screen exists to make impossible.
-                    if inventory.unparseable > 0 {
-                        Text(unreadableNotice)
-                            .font(ForestixType.caption)
-                            .foregroundStyle(ForestixPalette.confidenceWarn)
-                            .accessibilityIdentifier("rawCaptures.unreadable")
-                    } else {
-                        Text("No captures yet. Turn on Settings › Developer › Record raw captures, then measure a tree.")
-                            .font(ForestixType.caption)
-                            .foregroundStyle(ForestixPalette.textSecondary)
-                    }
-                }
-            } else {
-                Section {
-                    Button {
-                        rerunAll()
-                    } label: {
-                        HStack {
-                            Label("Re-run all (current estimators)",
-                                  systemImage: "arrow.triangle.2.circlepath")
-                            Spacer()
-                            if isRerunning { ProgressView() }
-                        }
-                    }
-                    .disabled(isRerunning)
-                    .accessibilityIdentifier("rawCaptures.rerunAll")
-                    if let s = rerunSummary {
-                        Text(s)
-                            .font(ForestixType.dataSmall)
-                            .foregroundStyle(ForestixPalette.textSecondary)
-                            .accessibilityIdentifier("rawCaptures.rerunSummary")
-                    }
-                } header: {
-                    Text("Stored captures")
-                }
-
-                // Re-run above only REPORTS. This is the one that writes, so
-                // it is a separate section, it previews first, and Apply only
-                // appears once there is something to apply.
-                Section {
-                    Button {
-                        previewRepair()
-                    } label: {
-                        HStack {
-                            Label("Check readings against captures",
-                                  systemImage: "checkmark.gobackward")
-                            Spacer()
-                            if isRepairing { ProgressView() }
-                        }
-                    }
-                    .disabled(isRepairing)
-                    .accessibilityIdentifier("rawCaptures.checkReadings")
-                    if let s = repairSummary {
-                        Text(s)
-                            .font(ForestixType.dataSmall)
-                            .foregroundStyle(ForestixPalette.textSecondary)
-                            .accessibilityIdentifier("rawCaptures.repairSummary")
-                    }
-                    if !pendingRepairs.isEmpty {
-                        Button(role: .destructive) {
-                            applyRepair()
-                        } label: {
-                            Label("Apply \(pendingRepairs.count) correction\(pendingRepairs.count == 1 ? "" : "s")",
-                                  systemImage: "square.and.pencil")
-                        }
-                        .accessibilityIdentifier("rawCaptures.applyRepair")
-                    }
-                } header: {
-                    Text("Field log")
-                } footer: {
-                    Text("Replays each capture with the current estimator and compares it with the reading it produced. Readings you typed are never touched.")
-                }
-
-                // The other writer on this screen. It is filed with the
-                // captures rather than with the field log because what it
-                // rewrites is a CRUISE row, and the only thing that can
-                // re-derive one is the bundle it was measured from.
-                Section {
-                    NavigationLink {
-                        DBHEpochRecomputeScreen()
-                    } label: {
-                        Label("Recompute diameters", systemImage: "function")
-                    }
-                    .accessibilityIdentifier("rawCaptures.recomputeDiameters")
-                } header: {
-                    Text("Cruise diameters")
-                } footer: {
-                    Text("Re-derives cruise diameters from their raw captures with this build's estimator (epoch \(DBHEstimator.estimatorEpoch)). Previews every change before anything is written.")
-                }
-
-                Section {
-                    NavigationLink {
-                        DBHAlgorithmSweepView()
-                    } label: {
-                        Label("Compare algorithms (DBH)", systemImage: "list.number")
-                    }
-                    .accessibilityIdentifier("rawCaptures.compareAlgorithms")
-                    NavigationLink {
-                        HeightAlgorithmSweepView()
-                    } label: {
-                        Label("Compare algorithms (height)", systemImage: "list.number")
-                    }
-                    .accessibilityIdentifier("rawCaptures.compareAlgorithmsHeight")
-                } header: {
-                    Text("Accuracy validation")
-                } footer: {
-                    Text("Runs every candidate algorithm over the stored captures from the same recorded inputs and ranks them by error vs your entered ground truth — raw, plus an in-sample fitted bias/slope correction.")
-                }
-
-                Section {
-                    ForEach(summaries) { sum in
-                        NavigationLink {
-                            RawCaptureDetailView(id: sum.id) { reload() }
-                        } label: {
-                            row(sum)
-                        }
-                    }
-                    .onDelete(perform: deleteRows)
-                } header: {
-                    // Readable / on disk — the two numbers differ exactly when
-                    // captures are unreadable, and the header says so first.
-                    Text(inventory.unparseable > 0
-                         ? "Captures (\(summaries.count) of \(inventory.directories) readable)"
-                         : "Captures (\(summaries.count))")
-                } footer: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if inventory.unparseable > 0 {
-                            Text(unreadableNotice)
-                                .foregroundStyle(ForestixPalette.confidenceWarn)
-                                .accessibilityIdentifier("rawCaptures.unreadable")
-                        }
-                        // Free space sits WITH the corpus size: the field
-                        // session that fills the phone stops recording, and you
-                        // want to see that coming, not discover it at the truck.
-                        Text(storageFooter)
-                            .foregroundStyle(RawCaptureStore.isStorageLow()
-                                             ? ForestixPalette.confidenceWarn
-                                             : ForestixPalette.textSecondary)
-                            .accessibilityIdentifier("rawCaptures.storage")
-                        // WHAT THE ZIP IS, said where the ZIP is exported. The
-                        // research CSV export splits itself against the field
-                        // log; this one deliberately does not, because a
-                        // complete capture archive is the thing worth having
-                        // and a bundle whose reading was retaken is exactly
-                        // what an accuracy study wants to see. Nothing is left
-                        // out — so the honest notice is the inverse one: what
-                        // is IN it that the field log no longer shows.
-                        Text(Self.corpusCompletenessNotice)
-                            .foregroundStyle(ForestixPalette.textSecondary)
-                            .accessibilityIdentifier("rawCaptures.completeness")
-                    }
-                }
-            }
+            storageSection
+            if !summaries.isEmpty { diagnosticsLink }
+            capturesSection
         }
+        .forestixGroupedSurface()
         .navigationTitle("Raw captures")
         #if os(iOS)
+        .listStyle(.insetGrouped)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
             #if os(iOS)
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button { exportCompleteStudy() } label: {
-                        Label(isExporting ? "Exporting…" : "Complete field-study ZIP",systemImage: "square.and.arrow.up")
+                    Button { zipExport.prepareCompleteStudy(environment: environment) } label: {
+                        Label("Complete field-study ZIP", systemImage: "doc.zipper")
                     }
-                    .disabled(isExporting)
+                    .disabled(zipExport.isBusy)
                     .accessibilityIdentifier("rawCaptures.exportComplete")
                     Button {
                         exportCorpus()
                     } label: {
-                        Label(isExporting ? "Exporting…" : "Raw ZIP (sensor files only)",
-                              systemImage: "square.and.arrow.up")
+                        Label("Raw ZIP (sensor files only)", systemImage: "archivebox")
                     }
-                    .disabled(!RawCaptureExportAvailability.canExportRaw(inventory,isExporting: isExporting))
+                    .disabled(!RawCaptureExportAvailability.canExportRaw(inventory,isExporting: zipExport.isBusy))
                     .accessibilityIdentifier("rawCaptures.exportRaw")
-                    Button(role: .destructive) {
-                        confirmClear = true
-                    } label: {
-                        Label("Clear all", systemImage: "trash")
-                    }
-                    .disabled(summaries.isEmpty || isExporting)
                 } label: {
-                    Image(systemName: "ellipsis.circle")
+                    Text("Export")
                 }
                 .accessibilityIdentifier("rawCaptures.menu")
             }
             #endif
         }
         #if os(iOS)
-        .sheet(item: Binding(
-            get: { shareURL.map(ShareURLItem.init) },
-            set: { shareURL = $0?.url })
-        ) { item in
-            RawCaptureShareSheet(url: item.url)
-        }
+        .modifier(ZIPFilesExportPresentation(export: zipExport))
         #endif
-        .alert("Export failed",
-               isPresented: Binding(get: { exportError != nil },
-                                    set: { if !$0 { exportError = nil } })) {
-            Button("OK", role: .cancel) { exportError = nil }
-        } message: {
-            Text(exportError ?? "")
+        .onAppear(perform: reload)
+    }
+
+    private var storageSection: some View {
+        Section {
+            let lowSpace = RawCaptureStore.isStorageLow()
+            Label(storageSummary(lowSpace: lowSpace), systemImage: lowSpace ? "exclamationmark.triangle" : "internaldrive")
+                .font(ForestixType.bodyBold)
+                .foregroundStyle(lowSpace ? ForestixPalette.confidenceWarn : ForestixPalette.textPrimary)
+                .accessibilityIdentifier("rawCaptures.storage")
+            if inventory.unparseable > 0 {
+                Label(unreadableNotice, systemImage: "exclamationmark.triangle")
+                    .font(ForestixType.caption)
+                    .foregroundStyle(ForestixPalette.confidenceWarn)
+                    .accessibilityIdentifier("rawCaptures.unreadable")
+            }
+        } header: {
+            ForestixSectionHeading(title: "Storage")
+        } footer: {
+            Text(Self.corpusCompletenessNotice)
+                .font(ForestixType.caption)
+                .foregroundStyle(ForestixPalette.textSecondary)
+                .accessibilityIdentifier("rawCaptures.completeness")
         }
-        // ALERT, not a confirmationDialog: a destructive confirmation is
-        // centred and reads the same wherever the control that raised it sits.
-        // Same rule as every other delete in this app; see the field log's
-        // delete for the full argument.
+        .listRowBackground(ForestixPalette.surface)
+    }
+
+    private var diagnosticsLink: some View {
+        Section {
+            NavigationLink {
+                diagnostics
+            } label: {
+                Label("Diagnostics", systemImage: "waveform.path.ecg")
+                    .font(ForestixType.body)
+                    .foregroundStyle(ForestixPalette.textPrimary)
+            }
+            .accessibilityIdentifier("rawCaptures.diagnostics")
+        }
+        .listRowBackground(ForestixPalette.surface)
+    }
+
+    private var capturesSection: some View {
+        Section {
+            if summaries.isEmpty {
+                Text(inventory.unparseable > 0 ? "No readable captures." : "No captures yet. Enable Record raw captures in Developer settings, then measure a tree.")
+                    .font(ForestixType.body)
+                    .foregroundStyle(ForestixPalette.textSecondary)
+            } else {
+                ForEach(summaries) { sum in
+                    NavigationLink {
+                        RawCaptureDetailView(id: sum.id) { reload() }
+                    } label: {
+                        row(sum)
+                    }
+                }
+                .onDelete(perform: deleteRows)
+            }
+        } header: {
+            ForestixSectionHeading(title: inventory.unparseable > 0
+                ? "Captures (\(summaries.count) of \(inventory.directories) readable)"
+                : "Captures (\(summaries.count))")
+        }
+        .listRowBackground(ForestixPalette.surface)
+    }
+
+    private var diagnostics: some View {
+        List {
+            replaySection
+            readingCorrectionsSection
+            maintenanceSection
+        }
+        .forestixGroupedSurface()
+        .navigationTitle("Diagnostics")
+        #if os(iOS)
+        .listStyle(.insetGrouped)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .alert("Clear all raw captures?", isPresented: $confirmClear) {
             Button("Delete all", role: .destructive) {
                 RawCaptureStore.clearAll()
@@ -274,7 +160,94 @@ public struct RawCapturesScreen: View {
         } message: {
             Text("Deletes every stored bundle (depth, poses, images). This cannot be undone.")
         }
-        .onAppear(perform: reload)
+    }
+
+    private var replaySection: some View {
+        Section {
+            Button(action: rerunAll) {
+                HStack {
+                    Label(isRerunning ? "Replaying captures…" : "Replay all captures", systemImage: "arrow.triangle.2.circlepath")
+                    Spacer()
+                    if isRerunning { ProgressView() }
+                }
+            }
+            .buttonStyle(.borderless)
+            .disabled(isRerunning)
+            .accessibilityIdentifier("rawCaptures.rerunAll")
+            if let s = rerunSummary {
+                Text(s).font(ForestixType.dataSmall).foregroundStyle(ForestixPalette.textSecondary)
+                    .accessibilityIdentifier("rawCaptures.rerunSummary")
+            }
+            NavigationLink {
+                DBHAlgorithmSweepView()
+            } label: {
+                Label("Compare DBH algorithms", systemImage: "list.number")
+            }
+            .accessibilityIdentifier("rawCaptures.compareAlgorithms")
+            NavigationLink {
+                HeightAlgorithmSweepView()
+            } label: {
+                Label("Compare height algorithms", systemImage: "list.number")
+            }
+            .accessibilityIdentifier("rawCaptures.compareAlgorithmsHeight")
+        } header: {
+            ForestixSectionHeading(title: "Replay and comparison")
+        } footer: {
+            Text("Replays stored inputs or ranks algorithms against ground truth. Leaves saved readings unchanged.")
+        }
+        .listRowBackground(ForestixPalette.surface)
+    }
+
+    private var readingCorrectionsSection: some View {
+        Section {
+            Button(action: previewRepair) {
+                HStack {
+                    Label(isRepairing ? "Checking readings…" : "Preview reading corrections", systemImage: "checkmark.gobackward")
+                    Spacer()
+                    if isRepairing { ProgressView() }
+                }
+            }
+            .buttonStyle(.borderless)
+            .disabled(isRepairing)
+            .accessibilityIdentifier("rawCaptures.checkReadings")
+            if let s = repairSummary {
+                Text(s).font(ForestixType.dataSmall).foregroundStyle(ForestixPalette.textSecondary)
+                    .accessibilityIdentifier("rawCaptures.repairSummary")
+            }
+            if !pendingRepairs.isEmpty {
+                Button(role: .destructive, action: applyRepair) {
+                    Label("Apply \(pendingRepairs.count) correction\(pendingRepairs.count == 1 ? "" : "s")", systemImage: "square.and.pencil")
+                }
+                .accessibilityIdentifier("rawCaptures.applyRepair")
+            }
+        } header: {
+            ForestixSectionHeading(title: "Field Log corrections")
+        } footer: {
+            Text("Preview first. Apply updates only readings created by the app, not values you typed.")
+        }
+        .listRowBackground(ForestixPalette.surface)
+    }
+
+    private var maintenanceSection: some View {
+        Section {
+            NavigationLink {
+                DBHEpochRecomputeScreen()
+            } label: {
+                Label("Recompute cruise diameters", systemImage: "function")
+            }
+            .accessibilityIdentifier("rawCaptures.recomputeDiameters")
+            #if os(iOS)
+            Button(role: .destructive) {
+                confirmClear = true
+            } label: {
+                Label("Delete all raw captures", systemImage: "trash")
+            }
+            .disabled(summaries.isEmpty || zipExport.isBusy)
+            #endif
+        } header: {
+            ForestixSectionHeading(title: "Maintenance")
+        }
+        .listRowBackground(ForestixPalette.surface)
     }
 
     // MARK: - Row
@@ -282,47 +255,41 @@ public struct RawCapturesScreen: View {
     @ViewBuilder
     private func row(_ sum: RawCaptureSummary) -> some View {
         let m = sum.manifest
-        HStack(spacing: ForestixSpace.sm) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(titleLine(m))
-                    .font(ForestixType.bodyBold)
-                    .foregroundStyle(ForestixPalette.textPrimary)
-                Text(subtitleLine(m))
+        VStack(alignment: .leading, spacing: ForestixSpace.xxs) {
+            Text(titleLine(m))
+                .font(ForestixType.bodyBold)
+                .foregroundStyle(ForestixPalette.textPrimary)
+            Text(subtitleLine(m))
+                .font(ForestixType.caption)
+                .foregroundStyle(ForestixPalette.textSecondary)
+            if m.replaySelfcheck.status != "pass" {
+                Label("Replay check failed", systemImage: "exclamationmark.circle")
                     .font(ForestixType.caption)
-                    .foregroundStyle(ForestixPalette.textSecondary)
+                    .foregroundStyle(ForestixPalette.confidenceWarn)
             }
-            Spacer()
-            selfcheckBadge(m.replaySelfcheck.status)
         }
+        .frame(minHeight: 44, alignment: .leading)
+        .accessibilityElement(children: .combine)
         .accessibilityIdentifier("rawCaptures.row")
     }
 
     private func titleLine(_ m: RawCaptureManifest) -> String {
+        let kind = m.kind == "height" ? "Height" : m.kind.uppercased()
         let unit = m.kind == "height" ? "m" : "cm"
         let actual = RawCapturePresentation(m).displayedValue
-        var s = actual.map { String(format: "%@ %.1f %@",m.kind.uppercased(),$0,unit) }
-            ?? m.kind.uppercased()+" · No valid measurement"
-        if let t = m.truth.value {
-            s += String(format: "  ·  truth %.1f", t)
-        }
-        return s
+        return actual.map { String(format: "%@ · %.1f %@", kind, $0, unit) }
+            ?? "\(kind) · No valid measurement"
     }
 
     private func subtitleLine(_ m: RawCaptureManifest) -> String {
-        var bits: [String] = [m.context.mode]
-        if let n = m.context.treeNumber { bits.append("tree \(n)") }
-        bits.append(shortDate(m.createdAt))
+        var bits: [String] = []
+        if let n = m.context.treeNumber { bits.append("Tree \(n)") }
+        bits += [m.context.mode, shortDate(m.createdAt)]
+        if let t = m.truth.value {
+            let unit = m.kind == "height" ? "m" : "cm"
+            bits.append(String(format: "Reference %.1f %@", t, unit))
+        }
         return bits.joined(separator: " · ")
-    }
-
-    private func selfcheckBadge(_ status: String) -> some View {
-        let pass = status == "pass"
-        return Text(pass ? "self-check" : "check fail")
-            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 6).padding(.vertical, 3)
-            .background(pass ? ForestixPalette.confidenceOk : ForestixPalette.confidenceBad,
-                        in: Capsule())
     }
 
     // MARK: - Actions
@@ -334,20 +301,20 @@ public struct RawCapturesScreen: View {
         let listing = RawCaptureStore.listing()
         summaries = listing.summaries
         inventory = listing.inventory
+        // Don't walk the entire archive every time the visible header redraws.
+        storageBytes = RawCaptureStore.totalSizeBytes()
     }
 
-    /// The ZIP holds every bundle, including ones the field log has moved on
-    /// from. Byte-identical to the Android sibling.
+    /// A reading can disappear from the field log while its bundle remains on disk.
     static let corpusCompletenessNotice =
-        "Raw ZIP contains every raw bundle, including retaken or deleted readings. "
-        + "Complete field-study ZIP also includes measurement UUIDs, reference observations, "
-        + "elapsed times, protocol snapshots, application results and an integrity audit."
+        "Raw ZIP includes all stored captures, even for retaken or deleted readings. "
+        + "The field-study ZIP also includes IDs, references, timings, settings, results and an integrity audit."
 
     /// "X MB on device · Y GB free".
-    private var storageFooter: String {
-        let bytes = RawCaptureStore.totalSizeBytes()
-        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        return "\(size) on device · \(RawCaptureStore.freeSpaceText())"
+    private func storageSummary(lowSpace: Bool) -> String {
+        let size = ByteCountFormatter.string(fromByteCount: storageBytes, countStyle: .file)
+        let usage = "\(size) on device · \(RawCaptureStore.freeSpaceText())"
+        return lowSpace ? "\(usage) · Raw recording blocked" : usage
     }
 
     /// The vanishing class, stated plainly. A bundle whose manifest.json is
@@ -358,11 +325,8 @@ public struct RawCapturesScreen: View {
     /// captures exist which nothing can read.
     private var unreadableNotice: String {
         let n = inventory.unparseable
-        return "\(n) capture folder\(n == 1 ? "" : "s") on disk cannot be read "
-            + "(manifest.json missing or corrupt). \(n == 1 ? "It is" : "They are") "
-            + "NOT in the count above, in either algorithm sweep, or in any skip "
-            + "tally — export the corpus and inspect \(n == 1 ? "it" : "them") "
-            + "before trusting the totals."
+        return "\(n) capture\(n == 1 ? "" : "s") cannot be read (missing or damaged manifest). "
+            + "Excluded from the capture list and comparisons. Export the ZIP to inspect."
     }
 
     /// Zip the corpus OFF the main actor, streaming entry by entry to a temp
@@ -372,41 +336,12 @@ public struct RawCapturesScreen: View {
     /// Failures now surface in an alert instead of silently doing nothing.
     private func exportCorpus() {
         #if os(iOS)
-        guard !isExporting else { return }
-        isExporting = true
-        exportError = nil
-        exportNotice = nil
-        completeExportURL = nil
-        Task.detached(priority: .userInitiated) {
-            do {
-                let url = try RawCaptureStore.exportZIPStreaming()
-                await MainActor.run {
-                    shareURL = url
-                    isExporting = false
-                }
-            } catch {
-                let message = (error as? LocalizedError)?.errorDescription
-                    ?? error.localizedDescription
-                await MainActor.run {
-                    exportError = message
-                    isExporting = false
-                }
-            }
-        }
-        #endif
-    }
-    private func exportCompleteStudy() {
-        #if os(iOS)
-        guard !isExporting else { return }
-        guard environment.fieldStudy.loaded else { exportError = "Field-study archive is still loading. Retry shortly."; return }
-        isExporting = true; exportError = nil; exportNotice = nil; completeExportURL = nil
-        Task { @MainActor in
-            defer { isExporting = false }
-            do {
-                let artifact = try await FieldStudyExportApplication.build(environment: environment)
-                exportNotice = artifact.report.distanceWarning ?? "Exported \(artifact.report.measurementCount) attempts and \(artifact.report.rawBundleCount) raw bundles. Integrity issues: \(artifact.report.issues.count). See audit.json."
-                completeExportURL = artifact.url // System ShareLink supplies the iPad presentation anchor.
-            } catch { exportError = error.localizedDescription }
+        zipExport.prepare {
+            await PendingWorkRegistry.rawCapture.waitUntilIdle()
+            let url = try await Task.detached(priority: .userInitiated) {
+                try RawCaptureStore.exportZIPStreaming()
+            }.value
+            return ZIPFilesExport.Prepared(url: url)
         }
         #endif
     }
@@ -592,15 +527,25 @@ struct RawCaptureDetailView: View {
     var body: some View {
         Form {
             if let m = manifest {
-                overviewSection(m)
-                comparisonSection(m)
-                if settings.developerMode,RawCapturePresentation(m).allowsTruth { truthSection(m) }
-                metaSection(m)
+                overviewSection(m).listRowBackground(ForestixPalette.surface)
+                if settings.developerMode, RawCapturePresentation(m).allowsTruth {
+                    truthSection(m).listRowBackground(ForestixPalette.surface)
+                } else if let truth = m.truth.value {
+                    Section {
+                        labeled("Recorded reference", String(format: "%.2f %@", truth, unit))
+                    } header: {
+                        ForestixSectionHeading(title: "Ground truth")
+                    }
+                    .listRowBackground(ForestixPalette.surface)
+                }
+                comparisonSection(m).listRowBackground(ForestixPalette.surface)
+                metaSection(m).listRowBackground(ForestixPalette.surface)
             } else {
                 Text("Bundle unavailable.")
                     .foregroundStyle(ForestixPalette.textSecondary)
             }
         }
+        .forestixGroupedSurface()
         .navigationTitle("Capture detail")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -652,7 +597,7 @@ struct RawCaptureDetailView: View {
             labeled("Fit tier OK (record time)", m.resultLive.tierOk ? "yes" : "no")
             labeled("Operator accepted", m.resultLive.operatorAccepted ? "yes" : "no")
         } header: {
-            Text("Result")
+            ForestixSectionHeading(title: "Results")
         }
     }
 
@@ -660,31 +605,26 @@ struct RawCaptureDetailView: View {
     private func comparisonSection(_ m: RawCaptureManifest) -> some View {
         Section {
             let actual = RawCapturePresentation(m).displayedValue
-            labeled("Displayed measurement",actual.map { String(format: "%.2f %@",$0,unit) } ?? "No valid measurement")
-            labeled("Re-run (current)",
-                    didRerun ? (rerunPrimary.map { String(format: "%.2f %@", $0, unit) } ?? "—")
-                             : "tap Re-run")
-            if didRerun, let r = rerunPrimary,let actual {
-                labeled("Δ re-run − displayed", String(format: "%+.3f %@", r - actual, unit))
-            }
-            if m.kind == "height", didRerun {
-                labeled("Re-run (reposed d_h)",
-                        rerunReposed.map { String(format: "%.2f %@", $0, unit) } ?? "—")
-            }
-            if let t = m.truth.value {
-                labeled("Truth", String(format: "%.2f %@", t, unit))
-                if didRerun, let r = rerunPrimary {
-                    labeled("Δ re-run − truth", String(format: "%+.3f %@", r - t, unit))
-                }
-            }
             Button {
                 rerun(m)
             } label: {
-                Label("Re-run this capture", systemImage: "arrow.triangle.2.circlepath")
+                Label("Replay this capture", systemImage: "arrow.triangle.2.circlepath")
             }
             .accessibilityIdentifier("rawCaptures.detail.rerun")
+            if didRerun {
+                labeled("Replay result", rerunPrimary.map { String(format: "%.2f %@", $0, unit) } ?? "—")
+                if let r = rerunPrimary, let actual {
+                    labeled("Difference from recorded", String(format: "%+.3f %@", r - actual, unit))
+                }
+                if m.kind == "height" {
+                    labeled("Replay (reposed d_h)", rerunReposed.map { String(format: "%.2f %@", $0, unit) } ?? "—")
+                }
+                if let r = rerunPrimary, let t = m.truth.value {
+                    labeled("Difference from ground truth", String(format: "%+.3f %@", r - t, unit))
+                }
+            }
         } header: {
-            Text("Original vs re-run vs truth")
+            ForestixSectionHeading(title: "Replay")
         }
     }
 
@@ -698,10 +638,10 @@ struct RawCaptureDetailView: View {
                     #if os(iOS)
                     .keyboardType(.decimalPad)
                     #endif
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
                     .accessibilityIdentifier("rawCaptures.detail.truthField")
                 Button("Save") { saveTruth() }
-                .buttonStyle(.forestixProminent)
+                .buttonStyle(ForestixPanelActionStyle(primary: true))
                 .frame(width: 90)
             }
             if let warning = truthWarning() {
@@ -728,9 +668,9 @@ struct RawCaptureDetailView: View {
                     .foregroundStyle(ForestixPalette.textSecondary)
             }
         } header: {
-            Text("Ground truth (\(unit))")
+            ForestixSectionHeading(title: "Ground truth (\(unit))")
         } footer: {
-            Text("Persists into the bundle manifest; used as the reference in Re-run comparisons. Blank or unreadable input is never saved — use Clear to remove a stored value.")
+            Text("Used as the reference in replay comparisons. To remove a stored value, use Clear stored truth.")
         }
     }
 
@@ -793,7 +733,7 @@ struct RawCaptureDetailView: View {
                 labeled("GPS", String(format: "%.5f, %.5f ±%.0fm", g.lat, g.lon, g.accM))
             }
         } header: {
-            Text("Provenance")
+            ForestixSectionHeading(title: "Capture information")
         }
     }
 
@@ -801,14 +741,15 @@ struct RawCaptureDetailView: View {
     /// (not dropped) but shouldn't pass unnoticed.
     private func labeled(_ k: String, _ v: String, warn: Bool = false) -> some View {
         HStack {
-            Text(k).foregroundStyle(ForestixPalette.textSecondary)
-            Spacer()
+            Text(k).font(ForestixType.body).foregroundStyle(ForestixPalette.textSecondary)
+            Spacer(minLength: ForestixSpace.sm)
             Text(v)
                 .font(ForestixType.dataSmall)
                 .foregroundStyle(warn ? ForestixPalette.confidenceWarn
                                       : ForestixPalette.textPrimary)
                 .multilineTextAlignment(.trailing)
         }
+        .accessibilityElement(children: .combine)
     }
 
     private func load() {
@@ -863,15 +804,17 @@ struct DBHAlgorithmSweepView: View {
                 }
             }
             if let r = report {
-                summarySection(r)
+                summarySection(r).listRowBackground(ForestixPalette.surface)
                 if r.rankings.contains(where: { $0.n > 0 }) {
-                    rankingSection(r)
-                    perCaptureSection(r)
+                    rankingSection(r).listRowBackground(ForestixPalette.surface)
+                    perCaptureSection(r).listRowBackground(ForestixPalette.surface)
                 }
             }
         }
-        .navigationTitle("Compare algorithms (DBH)")
+        .forestixGroupedSurface()
+        .navigationTitle("Compare DBH algorithms")
         #if os(iOS)
+        .listStyle(.insetGrouped)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .onAppear(perform: runIfNeeded)
@@ -902,7 +845,7 @@ struct DBHAlgorithmSweepView: View {
                 }
             }
         } header: {
-            Text("Corpus")
+            ForestixSectionHeading(title: "Capture coverage")
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(SweepCopy.corpusFooter(
@@ -926,7 +869,7 @@ struct DBHAlgorithmSweepView: View {
             AlgorithmRankingTable(rankings: r.rankings, unit: "cm")
             AlgorithmRankingLegend()
         } header: {
-            Text("Algorithm ranking (DBH, vs truth)")
+            ForestixSectionHeading(title: "Algorithm ranking")
         } footer: {
             Text(SweepCopy.rankingFooter(unit: "cm"))
         }
@@ -954,7 +897,7 @@ struct DBHAlgorithmSweepView: View {
                 .padding(.vertical, 2)
             }
         } header: {
-            Text("Per capture (★ = closest to truth)")
+            ForestixSectionHeading(title: "Per capture (★ = closest to ground truth)")
         }
     }
 
@@ -1185,15 +1128,17 @@ struct HeightAlgorithmSweepView: View {
                 }
             }
             if let r = report {
-                summarySection(r)
+                summarySection(r).listRowBackground(ForestixPalette.surface)
                 if r.rankings.contains(where: { $0.n > 0 }) {
-                    rankingSection(r)
-                    perCaptureSection(r)
+                    rankingSection(r).listRowBackground(ForestixPalette.surface)
+                    perCaptureSection(r).listRowBackground(ForestixPalette.surface)
                 }
             }
         }
-        .navigationTitle("Compare algorithms (height)")
+        .forestixGroupedSurface()
+        .navigationTitle("Compare height algorithms")
         #if os(iOS)
+        .listStyle(.insetGrouped)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .onAppear(perform: runIfNeeded)
@@ -1222,7 +1167,7 @@ struct HeightAlgorithmSweepView: View {
                 }
             }
         } header: {
-            Text("Corpus")
+            ForestixSectionHeading(title: "Capture coverage")
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(SweepCopy.corpusFooter(
@@ -1246,7 +1191,7 @@ struct HeightAlgorithmSweepView: View {
             AlgorithmRankingTable(rankings: r.rankings, unit: "m")
             AlgorithmRankingLegend()
         } header: {
-            Text("Algorithm ranking (Height, vs truth)")
+            ForestixSectionHeading(title: "Algorithm ranking")
         } footer: {
             Text(SweepCopy.rankingFooter(unit: "m"))
         }
@@ -1274,7 +1219,7 @@ struct HeightAlgorithmSweepView: View {
                 .padding(.vertical, 2)
             }
         } header: {
-            Text("Per capture (★ = closest to truth)")
+            ForestixSectionHeading(title: "Per capture (★ = closest to ground truth)")
         }
     }
 
@@ -1327,20 +1272,3 @@ struct HeightAlgorithmSweepView: View {
         }
     }
 }
-
-// MARK: - Share sheet (iOS)
-
-#if os(iOS)
-private struct ShareURLItem: Identifiable {
-    let url: URL
-    var id: URL { url }
-}
-
-private struct RawCaptureShareSheet: UIViewControllerRepresentable {
-    let url: URL
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
-    }
-    func updateUIViewController(_: UIActivityViewController, context: Context) {}
-}
-#endif

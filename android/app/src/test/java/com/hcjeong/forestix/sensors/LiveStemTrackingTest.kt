@@ -39,7 +39,7 @@ class LiveStemTrackingTest {
         assertEquals(stem(), preview.guideExtent)
         assertNull(tracker.update(observation.extent, 100.0))
         assertFalse(preview.matchesMeasurement(null, 100.0))
-        assertEquals("Stem found — checking depth…", preview.guidance(false))
+        assertNull(preview.guidance())
     }
     @Test fun guideUsesActualCentreIntersectionWhenNearbyRowsRejectMeasurement() {
         val shape: (Double, Double) -> Boolean = { x, y ->
@@ -82,7 +82,7 @@ class LiveStemTrackingTest {
         assertFalse(preview.matchesMeasurement(stem(), 100.0))
         preview.update(LiveStemObservation(null, mask(), stem()), 101.0)
         preview.reset(); assertNull(preview.guideExtent)
-        assertEquals("Finding stem…", preview.guidance(false))
+        assertEquals("Finding stem…", preview.guidance())
     }
     @Test fun centreIntersectionMissKeepsOnlyHalfSecondBracketWithoutRefreshingClock() {
         val preview = LiveStemMaskPreview()
@@ -96,7 +96,7 @@ class LiveStemTrackingTest {
         assertNull(preview.bracketForDepth(100.5001))
         assertNotNull(preview.expire(100.51))
         assertNull(preview.guideExtent)
-        assertEquals("Aim at the trunk centre.", preview.guidance(false))
+        assertEquals("Aim at the trunk centre.", preview.guidance())
     }
     @Test fun slowInferenceCanDisplayButCannotMeasure() {
         val decision = LiveStemResultPolicy.evaluate(0.8, 0.01, 0.9998)

@@ -84,6 +84,32 @@ final class RawInertialRecordingTests: XCTestCase {
         try Data([0]).write(to: dir.appendingPathComponent("imu.json"))
         XCTAssertThrowsError(try a.file.read(in: dir))
     }
+
+    func testFullRecordingStreamsAllRowsAndDoesNotReplaceAnExistingSidecar() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir,withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let b = buffer()
+        begin(b)
+        for i in 1...40_000 { append(b, 10 + Double(i) / 500, i.isMultiple(of: 2) ? "accelerometer" : "gyroscope") }
+        b.mark(.init(event: "base", hostTimestamp: "30", note: "Quote \" and newline\n"))
+        b.mark(.init(event: "top", hostTimestamp: "90"))
+        b.observe(.init(arTimestamp: "89", observedHostTimestamp: "89.01", cameraPose: nil, anchorPose: nil,
+            trackingState: "limited", trackingReason: nil, thermalState: "nominal", deliveredArTimestamp: nil,
+            deliveryHostTimestamp: nil, nativeFrameIntervalSeconds: nil))
+        let recording = try XCTUnwrap(b.finish())
+        let proof = try recording.write(id: "synthetic-tree", directory: dir).file
+        let original = try proof.read(in: dir)
+        let written = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? NSDictionary)
+        let expected = try XCTUnwrap(try JSONSerialization.jsonObject(with: JSONEncoder().encode(recording)) as? [String: Any])
+        XCTAssertEqual(proof.bytes, original.count)
+        XCTAssertEqual((written["samples"] as? NSArray)?.count, 40_000)
+        for (key, value) in expected { XCTAssertEqual(written[key] as? NSObject, value as? NSObject, key) }
+        XCTAssertEqual(written["status"] as? String, "captured")
+        XCTAssertThrowsError(try recording.write(id: "synthetic-tree", directory: dir))
+        XCTAssertEqual(try proof.read(in: dir), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["imu.json"])
+    }
     func testHistoricalHeightAnchorStillDecodesWithoutNewEvidence() throws {
         let bytes = Data(#"{"world":[0,0,0],"hit_type":"synthetic","distance_m":1,"camera_pose":[]}"#.utf8)
         let a = try JSONDecoder().decode(RawCaptureManifest.HeightBundle.Anchor.self,from: bytes)

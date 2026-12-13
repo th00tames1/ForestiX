@@ -25,6 +25,62 @@ import Models
 import Common
 import Sensors
 
+/// Quick plot identity and analysis shared by the Field Log and its ZIP
+/// export. Loose readings still belong in the history, not the tree tally.
+enum QuickPlotAggregation {
+    struct NumberedTree {
+        let number: Int
+        let readings: [QuickMeasureEntry]
+
+        var dbhCm: Double? { readings.first { $0.kind == .dbh }?.value }
+        var heightM: Double? { readings.first { $0.kind == .height }?.value }
+        var speciesCode: String {
+            readings.lazy.compactMap { $0.speciesCode?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? ""
+        }
+    }
+
+    static func numberedTrees(_ entries: [QuickMeasureEntry]) -> [NumberedTree] {
+        var groups: [QuickTreeKey: [QuickMeasureEntry]] = [:]
+        for reading in entries {
+            guard let tree = reading.quickTreeKey,
+                  reading.kind == .dbh || reading.kind == .height || reading.kind == .crown else { continue }
+            groups[tree, default: []].append(reading)
+        }
+        return groups.sorted {
+            let left = $0.key.plotID?.uuidString ?? "", right = $1.key.plotID?.uuidString ?? ""
+            return left == right ? $0.key.number < $1.key.number : left < right
+        }.map { NumberedTree(number: $0.key.number, readings: $0.value) }
+    }
+
+    static func meanHeight(_ trees: [NumberedTree]) -> Double? {
+        let heights = trees.compactMap(\.heightM)
+        return heights.isEmpty ? nil : heights.reduce(0, +) / Double(heights.count)
+    }
+
+    static let assumedAcres = 0.1
+    static let minimumAcres = 0.05
+    static let squareMetresPerAcre = 4046.8564224
+
+    static func divisorAcres(_ acres: Double?) -> Double { max(acres ?? assumedAcres, minimumAcres) }
+
+    /// Prefer manually entered plot area, then the latest recorded ring area.
+    /// An assumed denominator isn't recorded as an actual measured area.
+    static func resolvedArea(plot: QuickMeasurePlot, entries: [QuickMeasureEntry]) -> (acres: Double, assumed: Bool) {
+        if let typed = plot.acres, typed.isFinite, typed > 0 {
+            return (divisorAcres(typed), false)
+        }
+        let latestRing = entries.filter {
+            guard $0.kind == .samplingPlot, let squareMetres = $0.secondaryValue else { return false }
+            return squareMetres.isFinite && squareMetres > 0
+        }.max { $0.createdAt < $1.createdAt }
+        if let squareMetres = latestRing?.secondaryValue {
+            return (divisorAcres(squareMetres / squareMetresPerAcre), false)
+        }
+        return (assumedAcres, true)
+    }
+}
+
 // MARK: - Entry
 
 /// Lightweight Quick Measure plot — owned entirely by `QuickMeasureHistory`,
@@ -109,7 +165,39 @@ public struct QuickMeasurePlot: Codable, Identifiable, Sendable, Equatable {
     public var isNested: Bool { parentPlotID != nil }
 }
 
+/// Quick numbers are only meaningful together with their stored plot.
+struct QuickTreeKey: Hashable, Sendable {
+    let plotID: UUID?
+    let number: Int
+
+    var rowID: String { "t|\(plotID?.uuidString ?? "-")|\(number)" }
+
+    static func captureTarget(scopedTo selected: Self?, nextNumber: Int, activePlotID: UUID?) -> Self {
+        selected ?? Self(plotID: activePlotID, number: nextNumber)
+    }
+}
+
+/// Editable metadata starts on the reading being replaced, never its sibling.
+struct QuickRemeasureDetails {
+    let note: String?
+    let damageCodes: [String]
+
+    init(reading: QuickMeasureEntry?, kind: QuickMeasureEntry.Kind) {
+        let matchingReading = reading.flatMap { $0.kind == kind ? $0 : nil }
+        note = matchingReading?.note
+        damageCodes = matchingReading?.damageCodes ?? []
+    }
+}
+
 public struct QuickMeasureEntry: Codable, Identifiable, Sendable, Equatable {
+    var quickTreeKey: QuickTreeKey? { treeNumber.map { QuickTreeKey(plotID: plotID, number: $0) } }
+
+    /// Prefer the near-trunk DBH fix, then the height's trunk fix. Read-only:
+    /// all individual coordinates stay available on their original readings.
+    static func preferredTreePosition(in entries: [Self]) -> Self? {
+        let located = entries.filter { $0.latitude != nil && $0.longitude != nil }
+        return located.first { $0.kind == .dbh } ?? located.first { $0.kind == .height } ?? located.first
+    }
 
     public enum Kind: String, Codable, Sendable {
         case dbh
@@ -939,6 +1027,49 @@ public final class QuickMeasureHistory: ObservableObject {
         recomputeCapacityFlag()
     }
 
+    /// The map editor changes the selected reading's value and note, but
+    /// species belongs to the whole Field Log tree (exact plot + number).
+    /// Persist those edits together; never show success after a failed write.
+    func saveTreeReadingEdit(_ original: QuickMeasureEntry, typedValue: Double?, note: String?,
+                             changeSpecies: Bool, speciesCode: String?) throws {
+        Self.captureWriteLock.lock(); defer { Self.captureWriteLock.unlock() }
+        guard let url = sidecarURL else { throw FieldStudyError.missing("quick history journal") }
+        let current = try durableCaptureBase()
+        let byID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard byID.count == current.count, byID[original.id] == original,
+              entries.allSatisfy({ byID[$0.id] == $0 }) else {
+            throw FieldStudyError.conflict("Quick measurement changed before save")
+        }
+        let next = current.map { reading -> QuickMeasureEntry in
+            let isPrimary = reading.id == original.id
+            let editsSpecies = changeSpecies && Self.belongsToSameTree(reading, as: original)
+            guard isPrimary || editsSpecies else { return reading }
+            let updated = isPrimary ? (typedValue.map { reading.typedValue($0) } ?? reading) : reading
+            return updated.settingDetails(speciesCode: editsSpecies ? speciesCode : updated.speciesCode,
+                                          note: isPrimary ? note : updated.note)
+        }
+        guard next != current else { return }
+        let encoder = JSONEncoder()
+        var data = Data("#v \(Self.schemaVersion)\n".utf8)
+        for entry in next.reversed() {
+            data.append(try encoder.encode(entry)); data.append(10)
+        }
+        try data.write(to: url, options: .atomic)
+        entries = next
+        persistCache()
+        recomputeCapacityFlag()
+    }
+
+    /// A loose reading is its own row, and numbers can repeat on different plots.
+    private static func belongsToSameTree(_ candidate: QuickMeasureEntry, as anchor: QuickMeasureEntry) -> Bool {
+        guard let key = anchor.quickTreeKey else { return candidate.id == anchor.id }
+        return candidate.quickTreeKey == key
+    }
+
+    func speciesCode(forTreeOf anchor: QuickMeasureEntry) -> String? {
+        entries.first { Self.belongsToSameTree($0, as: anchor) && Self.hasSpecies($0) }?.speciesCode
+    }
+
     /// Attach recovered ground truths to readings, in ONE persist.
     ///
     /// The per-entry `update` rewrites the whole sidecar and the whole cache
@@ -1678,6 +1809,11 @@ public final class QuickMeasureHistory: ObservableObject {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
 
+        // Use the same plot membership as the Field Log (including its
+        // default-plot fallback for legacy readings with no plot ID).
+        let defaultPlot = defaultPlotID()
+        let byPlot = Dictionary(grouping: entries) { $0.plotID ?? defaultPlot }
+
         // -- Samples.csv --
         var samples = "id,name,unit,acres,type,baf_ft2_ac,radius_ft,created\r\n"
         for p in plots {
@@ -1694,18 +1830,17 @@ public final class QuickMeasureHistory: ObservableObject {
             samples += row + "\r\n"
         }
 
-        // -- Trees.csv (plot × treeNumber, with first-found metadata) --
+        // -- Trees.csv (one numbered tree per plot) --
         var trees = "plot_id,plot,tree_number,tree_name,species,damage,note,species_common_name,species_scientific_name\r\n"
-        let byPlotTree = Dictionary(grouping: entries) { e -> String in
-            "\(e.plotID?.uuidString ?? "")|\(e.treeNumber ?? -1)"
-        }
-        for (_, group) in byPlotTree.sorted(by: { $0.key < $1.key }) {
-            guard let any = group.first else { continue }
+        for tree in QuickPlotAggregation.numberedTrees(entries) {
+            let group = tree.readings
+            let any = group[0]  // Every group is constructed from at least one reading.
             let plotName = any.plotID
                 .flatMap { id in plots.first { $0.id == id } }?.name ?? ""
-            let species = group.compactMap { $0.speciesCode }.first ?? ""
-            let dmg = Set(group.flatMap { $0.damageCodes }).joined(separator: "|")
-            let note = group.compactMap { $0.note }.first ?? ""
+            let species = tree.speciesCode
+            let dmg = Set(group.flatMap { $0.damageCodes }).sorted().joined(separator: "|")
+            let note = group.compactMap { $0.note?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }.joined(separator: "\n")
             // Any one reading on the tree carries the name; take the first
             // that has one rather than `any`'s, which may be a later
             // re-measurement recorded before the name existed.
@@ -1713,7 +1848,7 @@ public final class QuickMeasureHistory: ObservableObject {
             let row = [
                 any.plotID?.uuidString ?? "",
                 plotName,
-                any.treeNumber.map(String.init) ?? "",
+                String(tree.number),
                 name, species, dmg, note,
                 SpeciesNameLookup.shared.record(species)?.commonName ?? "",
                 SpeciesNameLookup.shared.record(species)?.scientificName ?? ""
@@ -1722,13 +1857,14 @@ public final class QuickMeasureHistory: ObservableObject {
         }
 
         // -- Stems.csv (one per DBH measurement) --
-        // "capture_mode", "truth_source" then "time_source" appended as the
-        // LAST columns (Android parity). truth_source qualifies truth_cm:
+        // `note` trails the existing columns; keep the exact per-reading text
+        // even when multiple measurements contribute to the tree-level note.
+        // truth_source qualifies truth_cm:
         // "typed" here, "capture" when the value was recovered from a
         // raw-capture manifest and matched to this stem. Blank when there is
         // no truth. time_source qualifies "timestamp" and is never blank —
         // "device" for the clock, "typed" for a time set by hand.
-        var stems = "id,plot_id,tree_number,timestamp,dbh_cm,truth_cm,sigma_mm,position,confidence,method,capture_mode,truth_source,time_source,measurement_id\r\n"
+        var stems = "id,plot_id,tree_number,timestamp,dbh_cm,truth_cm,sigma_mm,position,confidence,method,capture_mode,truth_source,time_source,measurement_id,note\r\n"
         for e in entries where e.kind == .dbh {
             // Spelled out rather than inlined: adding the truth column tipped
             // this literal past what the type-checker will solve in one go.
@@ -1746,14 +1882,14 @@ public final class QuickMeasureHistory: ObservableObject {
                 e.confidenceRaw, e.method,
                 e.captureMode ?? "",
                 e.truthRecordedSource ?? "",
-                e.timeRecordedSource,e.measurementId ?? ""
+                e.timeRecordedSource,e.measurementId ?? "", e.note ?? ""
             ]
             stems += row.map(Self.csvField).joined(separator: ",") + "\r\n"
         }
 
         // -- Heights.csv (one per Height measurement) --
-        // "truth_source" then "time_source" appended LAST — see Stems.csv.
-        var heights = "id,plot_id,tree_number,timestamp,height_m,truth_m,sigma_m,confidence,method,truth_source,time_source,measurement_id\r\n"
+        // `note` trails the existing columns — see Stems.csv.
+        var heights = "id,plot_id,tree_number,timestamp,height_m,truth_m,sigma_m,confidence,method,truth_source,time_source,measurement_id,note\r\n"
         for e in entries where e.kind == .height {
             let truth: String = e.truth.map { String(format: "%.3f", $0) } ?? ""
             let sigma: String = e.sigma.map { String(format: "%.3f", $0) } ?? ""
@@ -1767,7 +1903,7 @@ public final class QuickMeasureHistory: ObservableObject {
                 sigma,
                 e.confidenceRaw, e.method,
                 e.truthRecordedSource ?? "",
-                e.timeRecordedSource,e.measurementId ?? ""
+                e.timeRecordedSource,e.measurementId ?? "", e.note ?? ""
             ]
             heights += row.map(Self.csvField).joined(separator: ",") + "\r\n"
         }
@@ -1775,32 +1911,23 @@ public final class QuickMeasureHistory: ObservableObject {
         // -- Calculations.csv (per-plot summary) --
         var calcs = "plot_id,plot,trees,ba_per_acre_ft2,tpa,qmd_cm,mean_h_m,total_bf,bf_per_acre,log_rule\r\n"
         for p in plots {
-            let plotEntries = entries.filter { $0.plotID == p.id }
-            guard !plotEntries.isEmpty else { continue }
-            let byTree = Dictionary(grouping: plotEntries) { $0.treeNumber ?? -1 }
-            let dbhTrees = byTree.compactMap { (_, group) -> (Double, Double?)? in
-                guard let dbh = group.first(where: { $0.kind == .dbh })?.value
-                else { return nil }
-                let h = group.first(where: { $0.kind == .height })?.value
-                return (dbh, h)
-            }
-            guard !dbhTrees.isEmpty else { continue }
-            let acres = max(p.acres ?? 0.1, 0.05)
-            let baFt2 = dbhTrees.map { (dbh, _) -> Double in
+            guard let plotEntries = byPlot[p.id] else { continue }
+            let trees = QuickPlotAggregation.numberedTrees(plotEntries)
+            let dbhTrees = trees.compactMap(\.dbhCm)
+            let meanH = QuickPlotAggregation.meanHeight(trees)
+            guard !dbhTrees.isEmpty || meanH != nil else { continue }
+            let acres = QuickPlotAggregation.resolvedArea(plot: p, entries: plotEntries).acres
+            let baFt2 = dbhTrees.map { dbh -> Double in
                 let inches = dbh / 2.54
                 return 0.005454 * inches * inches
             }.reduce(0, +)
             let baPerAcre = baFt2 / acres
             let tpa = Double(dbhTrees.count) / acres
-            let qmd = (dbhTrees.map { $0.0 * $0.0 }.reduce(0, +)
+            let qmd = dbhTrees.isEmpty ? nil : (dbhTrees.map { $0 * $0 }.reduce(0, +)
                        / Double(dbhTrees.count)).squareRoot()
-            let heightsM = dbhTrees.compactMap { $0.1 }
-            let meanH = heightsM.isEmpty
-                ? "" : String(format: "%.2f",
-                              heightsM.reduce(0, +) / Double(heightsM.count))
             var bfTotal: Double = 0
-            for (dbh, hOpt) in dbhTrees where includeBoardFeet {
-                guard let h = hOpt,
+            for tree in trees where includeBoardFeet {
+                guard let dbh = tree.dbhCm, let h = tree.heightM,
                       let bf = VolumeConversion.boardFeet(
                           dbhCm: dbh, totalHeightM: h, rule: logRule)
                 else { continue }
@@ -1814,8 +1941,8 @@ public final class QuickMeasureHistory: ObservableObject {
                 String(dbhTrees.count),
                 String(format: "%.1f", baPerAcre),
                 String(format: "%.1f", tpa),
-                String(format: "%.2f", qmd),
-                meanH,
+                qmd.map { String(format: "%.2f", $0) } ?? "",
+                meanH.map { String(format: "%.2f", $0) } ?? "",
                 bfTotal > 0 ? String(format: "%.0f", bfTotal) : "",
                 bfPerAcre,
                 includeBoardFeet ? logRule.rawValue : ""

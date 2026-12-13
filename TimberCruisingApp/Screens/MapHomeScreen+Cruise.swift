@@ -1499,10 +1499,9 @@ extension MapHomeScreen {
                 viewModel: HeightScanViewModel(
                     calibration: chainDBHCalibration),
                 onAccept: { result, meta in
-                    let stored = saveChainHeight(result, meta: meta)
-                    if stored { chainingHeight = false }
-                    return stored
+                    saveChainHeight(result, meta: meta)
                 },
+                onAccepted: { chainingHeight = false },
                 onSkip: { chainingHeight = false },
                 cruisePlotInfo: cruiseMiniMapInfo(plotID: chainPlotID),
                 // Raw-capture join keys: the height session measures a KNOWN
@@ -1535,10 +1534,9 @@ extension MapHomeScreen {
                     // tree row. This used to pop unconditionally, so a
                     // dropped reading looked identical to a saved one and
                     // the tree peek kept showing DBH alone.
-                    let stored = saveChainHeight(result, meta: meta)
-                    if stored { presentingCruiseHeight = false }
-                    return stored
+                    return saveChainHeight(result, meta: meta)
                 },
+                onAccepted: { presentingCruiseHeight = false },
                 cruisePlotInfo: cruiseMiniMapInfo(plotID: chainPlotID),
                 // Raw-capture join keys: the height session measures a KNOWN
                 // tree, so its bundle must carry that tree's number.
@@ -2497,32 +2495,16 @@ extension MapHomeScreen {
                         startScopedHeight(plotID: tree.plotId, treeID: tree.id)
                     } label: {
                         Text("Measure height")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(ForestixPalette.textPrimary)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(
-                                RoundedRectangle(cornerRadius: ForestixRadius.control,
-                                                 style: .continuous)
-                                    .stroke(ForestixPalette.divider, lineWidth: 1))
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(CruisePressableStyle())
+                    .buttonStyle(ForestixPanelActionStyle())
                     .accessibilityIdentifier("cruiseMap.treePeek.measureHeight")
 
                     Button {
                         pushed = .treeDetails(tree.id)
                     } label: {
                         Text("Edit this tree")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(ForestixPalette.primaryInk)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(
-                                RoundedRectangle(cornerRadius: ForestixRadius.control,
-                                                 style: .continuous)
-                                    .fill(ForestixPalette.primary))
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(CruisePressableStyle())
+                    .buttonStyle(ForestixPanelActionStyle(primary: true))
                     .accessibilityIdentifier("cruiseMap.treePeek.edit")
                 }
 
@@ -2532,29 +2514,13 @@ extension MapHomeScreen {
                     deleteTreeCandidateID = tree.id
                 } label: {
                     Text("Delete tree")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(ForestixPalette.confidenceBad)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(
-                            RoundedRectangle(cornerRadius: ForestixRadius.control,
-                                             style: .continuous)
-                                .stroke(ForestixPalette.confidenceBad.opacity(0.5),
-                                        lineWidth: 1))
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(CruisePressableStyle())
+                .buttonStyle(ForestixPanelActionStyle(destructive: true))
                 .accessibilityIdentifier("cruiseMap.treePeek.delete")
             }
             .padding(.top, ForestixSpace.sm)
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(ForestixPalette.surface))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(ForestixPalette.divider, lineWidth: 1))
-        .shadow(color: Color.black.opacity(0.22), radius: 14, y: -4)
+        .forestixMapPanel()
         .padding(.horizontal, ForestixSpace.sm)
         .padding(.bottom, 20)
         .transition(.move(edge: .bottom).combined(with: .opacity))

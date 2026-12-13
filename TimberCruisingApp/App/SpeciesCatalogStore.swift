@@ -22,7 +22,12 @@ public final class SpeciesCatalogStore: ObservableObject {
                 }
             }
             for (code, name) in Country.allNonUSSpecies { all[code] = SpeciesRecord(code: code, commonName: name) }
-            for s in try repository.list() { all[s.code] = SpeciesRecord(s) }
+            // A repository entry cannot disambiguate old results carrying a bare
+            // shared code. Keep their storage untouched and exclude that code
+            // from both new choices and the global display/export snapshot.
+            for s in try repository.list() where !RegionalSpecies.isAmbiguousLegacyCode(s.code) {
+                all[s.code] = SpeciesRecord(s)
+            }
             all["OT"] = SpeciesRecord(code: "OT", commonName: "Other")
             records = all.values.sorted {
                 let order = $0.commonName.localizedCaseInsensitiveCompare($1.commonName)
@@ -34,9 +39,8 @@ public final class SpeciesCatalogStore: ObservableObject {
     }
     public func options(country: Country, region: Region?) -> [SpeciesRecord] {
         if country == .international || (country == .unitedStates && (region == nil || region == .all)) { return records }
-        // Legacy US codes collide between regions (e.g. LP). Keep each
-        // curated region's original label/order; never relabel those choices
-        // using a different region's canonical display-name fallback.
+        // Regional choices carry the same unique identifiers as the global
+        // catalog, in the original order of the curated region.
         let byCode = Dictionary(records.map { ($0.code, $0) }, uniquingKeysWith: { first, _ in first })
         let presets = country.speciesPresets(region: region).map { code, name in
             SpeciesRecord(code: code, commonName: name,

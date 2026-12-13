@@ -19,6 +19,17 @@ private final class SpeciesTestRepository: SpeciesConfigRepository {
 }
 
 final class SpeciesCatalogTests: XCTestCase {
+    @MainActor func testGrandFirIsASelectablePresetOnBothSidesOfThePNW() throws {
+        let repo = SpeciesTestRepository()
+        let catalog = SpeciesCatalogStore(repository: repo)
+        for region in [Region.pnwWest, .pnwEast] {
+            let matches = catalog.options(country: .unitedStates, region: region).filter { $0.code == "GF" }
+            XCTAssertEqual(matches.map(\.commonName), ["Grand fir"])
+        }
+        XCTAssertEqual(RegionalSpecies.name(forCode: "GF"), "Grand fir")
+        XCTAssertNil(try repo.read(code: "GF")) // A species choice is not a volume equation.
+    }
+
     @MainActor func testInternationalBundleDoesNotApplyAnImplicitUSLogRule() throws {
         let history = QuickMeasureHistory.ephemeral()
         let plot = history.createPlot(name: "Synthetic plot", acres: 0.1)
@@ -49,8 +60,8 @@ final class SpeciesCatalogTests: XCTestCase {
     @MainActor func testAllSpeciesNoLongerEmptyAndRegisteredSpeciesAvailableEverywhere() throws {
         let repo = SpeciesTestRepository(), catalog = SpeciesCatalogStore(repository: SpeciesTestRepository())
         XCTAssertGreaterThan(catalog.options(country: .unitedStates, region: .all).count, 30)
-        XCTAssertEqual(catalog.options(country: .unitedStates, region: .pnwEast).first { $0.code == "LP" }?.commonName, "Lodgepole pine")
-        XCTAssertEqual(catalog.options(country: .unitedStates, region: .coastalPlain).first { $0.code == "LP" }?.commonName, "Loblolly pine")
+        XCTAssertEqual(catalog.options(country: .unitedStates, region: .pnwEast).first { $0.code == "US-LP-LODGEPOLE" }?.commonName, "Lodgepole pine")
+        XCTAssertEqual(catalog.options(country: .unitedStates, region: .coastalPlain).first { $0.code == "US-LP-LOBLOLLY" }?.commonName, "Loblolly pine")
         let store = SpeciesCatalogStore(repository: repo)
         let registered = try store.add(commonName: "Synthetic oak", scientificName: "Testus oak")
         for country in Country.allCases { XCTAssertTrue(store.options(country: country, region: .pnwWest).contains(registered)) }
@@ -59,6 +70,41 @@ final class SpeciesCatalogTests: XCTestCase {
         let reopened = SpeciesCatalogStore(repository: repo)
         XCTAssertTrue(reopened.records.contains(registered))
         XCTAssertEqual(try repo.read(code: registered.code)?.volumeEquationId, "")
+    }
+    @MainActor func testConflictingShortAliasesNeverGuessHistoricSpecies() throws {
+        let repo = SpeciesTestRepository()
+        let oldConfig = try repo.create(SpeciesRecord(code: "LP", commonName: "Previously configured pine").unconfigured)
+        let store = SpeciesCatalogStore(repository: repo)
+        let candidates = store.options(country: .unitedStates, region: .all)
+        let distinct = Dictionary(grouping: candidates.filter { $0.code.hasPrefix("US-") }) { RegionalSpecies.pickerCode(for: $0.code) }
+        XCTAssertEqual(distinct.mapValues { Set($0.map(\.commonName)) }, [
+            "BG": ["Baldcypress", "Blackgum"], "BO": ["Bur oak", "California black oak"],
+            "LP": ["Loblolly pine", "Lodgepole pine"], "SP": ["Shortleaf pine", "Slash pine", "Sugar pine"],
+            "WO": ["Water oak", "White oak"]
+        ])
+        for (alias, species) in distinct {
+            XCTAssertFalse(candidates.contains { $0.code == alias })
+            XCTAssertNil(SpeciesNameLookup.shared.record(alias))
+            XCTAssertEqual(RegionalSpecies.name(forCode: alias.lowercased()), "\(alias) (legacy code)")
+            for candidate in species {
+                XCTAssertEqual(RegionalSpecies.name(forCode: candidate.code), candidate.commonName)
+                XCTAssertNil(try repo.read(code: candidate.code))
+            }
+        }
+        XCTAssertEqual(try repo.read(code: "LP")?.commonName, oldConfig.commonName)
+
+        let history = QuickMeasureHistory.ephemeral()
+        let legacy = QuickMeasureEntry.typed(kind: .dbh, value: 25, treeNumber: 1, plotID: nil, speciesCode: "LP")
+        history.append(legacy)
+        history.append(.typed(kind: .dbh, value: 26, treeNumber: 2, plotID: nil, speciesCode: "US-LP-LOBLOLLY"))
+        history.append(.typed(kind: .dbh, value: 27, treeNumber: 3, plotID: nil, speciesCode: "US-LP-LODGEPOLE"))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let csv = try String(contentsOf: XCTUnwrap(history.exportCSV(directory: root)), encoding: .utf8)
+        XCTAssertTrue(csv.contains("\"Loblolly pine\"")); XCTAssertTrue(csv.contains("\"Lodgepole pine\""))
+        let legacyLine = try XCTUnwrap(csv.split(whereSeparator: \.isNewline).first { $0.contains(legacy.id.uuidString) })
+        XCTAssertTrue(legacyLine.contains("\"LP\""))
+        XCTAssertFalse(String(legacyLine).localizedCaseInsensitiveContains("pine"))
     }
     @MainActor func testStandaloneBackupRestoreWithoutProjectAndNoOverwrite() throws {
         let source = SpeciesCatalogStore(repository: SpeciesTestRepository())

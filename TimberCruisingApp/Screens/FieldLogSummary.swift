@@ -256,8 +256,8 @@ public enum FieldLogSummaryBuilder {
                                      finiteNumberFormat("%@%.0f", mark, $0.tpa * factor)
                                  } ?? "—"),
             FieldLogSummary.Cell(label: "MEAN DBH",
-                                 value: stats.map {
-                                     MeasurementFormatter.diameter(cm: $0.qmdCm,
+                                 value: stats?.qmdCm.map {
+                                     MeasurementFormatter.diameter(cm: $0,
                                                                    in: settings.unitSystem)
                                  } ?? "—")]
 
@@ -273,8 +273,9 @@ public enum FieldLogSummaryBuilder {
                       value: finiteNumberFormat("%@%.0f %@", mark, stats.tpa * factor,
                                     areaUnit.densitySuffix)),
                 .init(label: "Quadratic mean diameter",
-                      value: MeasurementFormatter.diameter(cm: stats.qmdCm,
-                                                           in: settings.unitSystem)),
+                      value: stats.qmdCm.map {
+                          MeasurementFormatter.diameter(cm: $0, in: settings.unitSystem)
+                      } ?? "—"),
                 .init(label: "Mean height",
                       value: stats.meanHeightM.map {
                           MeasurementFormatter.height(m: $0, in: settings.unitSystem)
@@ -630,9 +631,8 @@ public enum FieldLogSummaryBuilder {
 
 // MARK: - Quick-measure plot statistics
 
-/// The quick world's plot math, lifted out of `PlotSummaryCard` when that card
-/// became a renderer. Unchanged: same grouping by tree number, same basal-area
-/// numerator rule, same invented tenth of an acre when no acreage was entered.
+/// Quick plot statistics. Enrollment, plot-area priority and mean-height
+/// math are shared with the downloadable calculations.
 ///
 /// It stays a plain value type with a static entry point because it is pure —
 /// a list of readings in, a set of numbers out — and because the field log now
@@ -641,10 +641,7 @@ public struct QuickPlotStats: Equatable {
 
     /// The acreage a plot with none entered is divided by. Not a measurement:
     /// see the note on `FieldLogSummaryBuilder.quick`.
-    public static let assumedAcres: Double = 0.1
-    /// Floor under a typed acreage, so a plot entered as 0 cannot divide by
-    /// nothing.
-    static let minimumAcres: Double = 0.05
+    public static let assumedAcres = QuickPlotAggregation.assumedAcres
 
     /// The acreage the per-area figures are divided by: the cruiser's, or the
     /// assumed tenth when they entered none, never below the floor.
@@ -654,45 +651,22 @@ public struct QuickPlotStats: Equatable {
     /// exactly the question, and it stops being answerable the moment two
     /// copies of this expression exist.
     public static func divisorAcres(_ acres: Double?) -> Double {
-        max(acres ?? assumedAcres, minimumAcres)
+        QuickPlotAggregation.divisorAcres(acres)
     }
 
     /// Acres per acre-basis figure, taking the plot's area from the best
     /// source the app actually has.
     ///
-    /// IT USUALLY HAS ONE. Placing the sampling ring writes a `.samplingPlot`
-    /// entry whose `secondaryValue` is that ring's area in square metres
-    /// (`SamplingPlotScreen`), so a cruiser who dropped an 8 m ring has
-    /// measured 201 m² — 0.0497 ac — and the app recorded it. Reading only
-    /// `plot.acres` ignored that, divided by an assumed tenth of an acre, and
-    /// then LABELLED the result as assumed: twice the true density, stated
-    /// with confidence. Being confidently wrong is worse than the quiet
-    /// guess it replaced.
-    ///
-    /// Order: what the cruiser typed, then what the ring measured, then the
-    /// assumption. The newest ring wins — resizing it is the cruiser saying
-    /// the earlier one was wrong.
     public static func resolvedArea(plot: QuickMeasurePlot,
                                     entries: [QuickMeasureEntry])
     -> (acres: Double, assumed: Bool) {
-        if let typed = plot.acres, typed > 0 {
-            return (max(typed, minimumAcres), false)
-        }
-        let rings = entries
-            .filter { $0.kind == .samplingPlot && ($0.secondaryValue ?? 0) > 0 }
-            .sorted { $0.createdAt < $1.createdAt }
-        if let m2 = rings.last?.secondaryValue, m2 > 0 {
-            return (max(m2 / squareMetresPerAcre, minimumAcres), false)
-        }
-        return (divisorAcres(nil), true)
+        QuickPlotAggregation.resolvedArea(plot: plot, entries: entries)
     }
-
-    static let squareMetresPerAcre = 4046.8564224
 
     public let treeCount: Int
     public let tpa: Double
     public let baPerAcre: Double
-    public let qmdCm: Double
+    public let qmdCm: Double?
     public let meanHeightM: Double?
     public let boardFeetPerAcre: Double?
     public let speciesMix: [FieldLogSummary.Species]
@@ -701,20 +675,10 @@ public struct QuickPlotStats: Equatable {
                                entries: [QuickMeasureEntry],
                                areaUnit: AreaUnit,
                                logRule: LogRule) -> QuickPlotStats? {
-        guard !entries.isEmpty else { return nil }
-
-        // Group by tree number; each tree contributes the first DBH it has
-        // and the first height it has.
-        let byTree = Dictionary(grouping: entries) { $0.treeNumber ?? -1 }
-        let trees = byTree.map { (_, group) -> (dbhCm: Double?, hM: Double?, species: String) in
-            let dbh = group.first(where: { $0.kind == .dbh })?.value
-            let h = group.first(where: { $0.kind == .height })?.value
-            let sp = group.first(where: { ($0.speciesCode ?? "").isEmpty == false })?.speciesCode ?? ""
-            return (dbh, h, sp)
-        }
-
-        let dbhTrees = trees.compactMap { $0.dbhCm }
-        guard !dbhTrees.isEmpty else { return nil }
+        let trees = QuickPlotAggregation.numberedTrees(entries)
+        let dbhTrees = trees.compactMap(\.dbhCm)
+        let meanHeight = QuickPlotAggregation.meanHeight(trees)
+        guard !dbhTrees.isEmpty || meanHeight != nil else { return nil }
 
         // Basal area per tree in the unit that matches the displayed basis:
         // ft² for the per-acre card, m² for the per-hectare one. Computing ft²
@@ -730,13 +694,13 @@ public struct QuickPlotStats: Equatable {
             }
         }
         let acres = resolvedArea(plot: plot, entries: entries).acres
-        let qmdSqCm = dbhTrees.map { $0 * $0 }.reduce(0, +) / Double(dbhTrees.count)
+        let qmd = dbhTrees.isEmpty ? nil : (dbhTrees.map { $0 * $0 }.reduce(0, +)
+                                             / Double(dbhTrees.count)).squareRoot()
 
-        let heights = trees.compactMap { $0.hM }
         var totalBF: Double = 0
         var bfCount = 0
         for t in trees {
-            guard let dbh = t.dbhCm, let h = t.hM,
+            guard let dbh = t.dbhCm, let h = t.heightM,
                   let bf = VolumeConversion.boardFeet(dbhCm: dbh, totalHeightM: h,
                                                       rule: logRule) else { continue }
             totalBF += bf
@@ -744,15 +708,14 @@ public struct QuickPlotStats: Equatable {
         }
 
         var counts: [String: Int] = [:]
-        for t in trees { counts[t.species, default: 0] += 1 }
+        for t in trees { counts[t.speciesCode, default: 0] += 1 }
 
         return QuickPlotStats(
             treeCount: dbhTrees.count,
             tpa: Double(dbhTrees.count) / acres,
             baPerAcre: baPerTree.reduce(0, +) / acres,
-            qmdCm: qmdSqCm.squareRoot(),
-            meanHeightM: heights.isEmpty ? nil
-                : heights.reduce(0, +) / Double(heights.count),
+            qmdCm: qmd,
+            meanHeightM: meanHeight,
             boardFeetPerAcre: bfCount > 0 ? totalBF / acres : nil,
             speciesMix: counts
                 .map { FieldLogSummary.Species(code: $0.key,

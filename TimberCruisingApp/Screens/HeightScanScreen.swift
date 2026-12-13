@@ -55,6 +55,9 @@ public struct HeightScanScreen: View {
     /// reading had been dropped. A `false` keeps the result on screen and
     /// names the failure; Accept can be tapped again.
     public var onAccept: @MainActor (HeightResult, ScanMetadata) async -> Bool = { _, _ in true }
+    /// Owns the route transition, after this screen has transferred the
+    /// saved photo and scheduled raw adoption. `onAccept` only persists.
+    private let onAccepted: (@MainActor () -> Void)?
     /// Fires when the cruiser measures the crown inside this Height
     /// session and accepts. `widthM` / `heightM` are at real scale because
     /// the canopy points are forward-projected to the tree's walk-off
@@ -245,6 +248,7 @@ public struct HeightScanScreen: View {
     public init(viewModel: @autoclosure @escaping () -> HeightScanViewModel,
                 onResult: @escaping (HeightResult) -> Void = { _ in },
                 onAccept: @escaping @MainActor (HeightResult, ScanMetadata) async -> Bool = { _, _ in true },
+                onAccepted: (@MainActor () -> Void)? = nil,
                 onCrown: @escaping (Double, Double) -> Void = { _, _ in },
                 onSkip: (() -> Void)? = nil,
                 cruisePlotInfo: PlotMiniMapInfo? = nil,
@@ -259,6 +263,8 @@ public struct HeightScanScreen: View {
                 onSelectFieldTarget: ((String) async throws -> Void)? = nil,
                 treeName: String? = nil,
                 initialSpeciesCode: String? = nil,
+                initialDamageCodes: [String] = [],
+                initialNote: String = "",
                 distanceValidation: Bool = false,
                 stationPanel: ((ARCenterRaycaster) -> AnyView)? = nil,
                 onEditPlot: (() -> Void)? = nil) {
@@ -267,8 +273,11 @@ public struct HeightScanScreen: View {
         // so the details chip already reads the species the cruiser picked at
         // the tree instead of asking for it a second time.
         _metaSpecies = State(initialValue: initialSpeciesCode)
+        _metaDamage = State(initialValue: initialDamageCodes)
+        _metaNote = State(initialValue: initialNote)
         self.onResult = onResult
         self.onAccept = onAccept
+        self.onAccepted = onAccepted
         self.onCrown = onCrown
         self.onSkip = onSkip
         self.cruisePlotInfo = cruisePlotInfo
@@ -409,7 +418,7 @@ public struct HeightScanScreen: View {
 
                 // Floating back button — full-bleed chrome exit (the system
                 // nav bar is hidden on the AR screens).
-                MeasureBackButtonRow()
+                MeasureBackButtonRow().disabled(viewModel.state == .accepted)
 
                 // Top-centre instruction banner (U1) — the stage strings
                 // moved out of the bottom panel (the crown aim prompts
@@ -607,71 +616,14 @@ public struct HeightScanScreen: View {
             Task { @MainActor in await captureHeldPhoto() }
         }
         .onChange(of: viewModel.state) { _, newState in
-            if newState == .accepted, let r = viewModel.result {
-                // Auto-capture (map home): the snapshot of the AR feed + the
-                // measurement overlays was already taken, at the moment the
-                // top sighting produced the height (see `heldPhoto`) — Accept
-                // only attaches it. A TYPED height has no such moment and
-                // carries no photo: the frame at Save is the keyboard panel
-                // and whatever the phone happened to be pointing at, which is
-                // evidence of nothing.
-                Task { @MainActor in
-                    let photo = heldPhoto
-                    // The first trunk tap is near the tree; Accept happens
-                    // at the walk-off point and must not replace that fix.
-                    let fix = r.method == .manualEntry ? Self.currentGPS() : nearTreeFix
-                    let meta = ScanMetadata(
-                        speciesCode: metaSpecies,
-                        damageCodes: metaDamage,
-                        note: metaNote,
-                        photoPath: photo,
-                        latitude: fix?.lat,
-                        longitude: fix?.lon,
-                        // The pole value rides WITH the reading. Read before
-                        // `applyTypedTruth` runs, because that call clears the
-                        // field once the value is durable on the bundle.
-                        truth: typedTruthForThisMeasurement,measurementId: viewModel.measurementId,
-                        fieldReceipt: viewModel.measurementId.map { fieldCapture.receipt(id: $0) },
-                        fieldTarget: fieldCapture.displayRecord?.targetSnapshot,fieldScope: fieldCapture.displayRecord?.measurementScope)
-                    // The host reports whether the reading actually reached
-                    // storage. A dropped height used to be indistinguishable
-                    // from a saved one (the cover closed either way), which is
-                    // how a measured height ended up missing from the tree
-                    // peek with nothing on screen to say so.
-                    if await onAccept(r, meta) {
-                        heightSaveFailure = nil
-                        // The reading owns the file now — release it WITHOUT
-                        // deleting, so the screen's own exit can't take the
-                        // photo off a saved tree. A failed store keeps it
-                        // held: Accept can be tapped again and the same
-                        // crown-moment frame goes with it.
-                        heldPhoto = nil
-                    } else {
-                        if let id = viewModel.measurementId { fieldCapture.resultSaveFailed(id: id,reason: "application_result_write_failed") }
-                        heightSaveFailure = treeTitle.map {
-                            "Height NOT saved to \($0) — the tree row couldn't be updated. Tap Accept again."
-                        } ?? "Height NOT saved — the tree row couldn't be updated. Tap Accept again."
-                        // Back to the result panel so the value is still on
-                        // screen and Accept is tappable again.
-                        viewModel.acceptFailed()
-                        return
-                    }
-                    if let id = meta.measurementId { viewModel.confirmResultStored(id: id) }
-                    // Raw-capture (developer mode): attach the clinometer /
-                    // Vertex truth to the just-recorded bundle. The id is
-                    // minted synchronously at compute, so this works even when
-                    // Accept beats the detached writer — and the field is not
-                    // cleared until the value is durable.
-                    if !distanceValidation { recordResearchRow(r) }
-                    applyTypedTruth()
-                    // Match the measurement screen's Back action only AFTER
-                    // its durable save and raw adoption have been confirmed.
-                    // This also finishes a Full measurement without leaving
-                    // its saved Height result waiting for a manual Back tap.
-                    if !distanceValidation { dismiss() }
-                }
-            }
+            guard newState == .accepted, let result = viewModel.result else { return }
+            // Hand the current photo to this save before suspending. The
+            // disappearing screen may only delete a photo it still holds.
+            let photo = heldPhoto
+            heldPhoto = nil
+            Task { @MainActor in await saveAcceptedHeight(result, photo: photo) }
         }
+        .interactiveDismissDisabled(viewModel.state == .accepted)
         .sheet(isPresented: $presentingMetadata) {
             ScanMetadataSheet(
                 speciesCode: $metaSpecies,
@@ -689,6 +641,50 @@ public struct HeightScanScreen: View {
             @unknown default: break
             }
         }
+    }
+
+    @MainActor
+    private func saveAcceptedHeight(_ result: HeightResult, photo: String?) async {
+        // The first trunk tap is near the tree; Accept happens at the
+        // walk-off point and must not replace that fix.
+        let fix = result.method == .manualEntry ? Self.currentGPS() : nearTreeFix
+        let meta = ScanMetadata(
+            speciesCode: metaSpecies,
+            damageCodes: metaDamage,
+            note: metaNote,
+            photoPath: photo,
+            latitude: fix?.lat,
+            longitude: fix?.lon,
+            truth: typedTruthForThisMeasurement, measurementId: viewModel.measurementId,
+            fieldReceipt: viewModel.measurementId.map { fieldCapture.receipt(id: $0) },
+            fieldTarget: fieldCapture.displayRecord?.targetSnapshot,
+            fieldScope: fieldCapture.displayRecord?.measurementScope)
+        guard await onAccept(result, meta) else {
+            if let id = meta.measurementId {
+                fieldCapture.resultSaveFailed(id: id, reason: "application_result_write_failed")
+            }
+            if hasLeftScreen {
+                if let photo { MeasurePhotoStore.delete(photo) }
+                return
+            }
+            // Still here: allow retry with the original crown-moment photo.
+            heldPhoto = photo
+            heightSaveFailure = treeTitle.map {
+                "Height NOT saved to \($0) — the tree row couldn't be updated. Tap Accept again."
+            } ?? "Height NOT saved — the tree row couldn't be updated. Tap Accept again."
+            viewModel.acceptFailed()
+            return
+        }
+
+        // The durable result owns the photo now. Raw capture commits
+        // separately and may still be running when we queue its adoption.
+        heightSaveFailure = nil
+        if let id = meta.measurementId { viewModel.confirmResultStored(id: id) }
+        if !distanceValidation { recordResearchRow(result) }
+        applyTypedTruth()
+        guard !hasLeftScreen else { return }
+        if let onAccepted { onAccepted() }
+        else if !distanceValidation { dismiss() }
     }
 
     // MARK: - Measurement photo
@@ -1937,24 +1933,13 @@ public struct HeightScanScreen: View {
         DBHScanScreen.currentGPS()
     }
 
-    /// Aim Top — crosshair on treetop. The sky has no plane, so the
-    /// raycast will almost always miss. Instead, project the camera's
-    /// forward ray out to the known horizontal distance `d_h` so the
-    /// yellow marker lands roughly at the treetop the cruiser aimed at.
+    /// No surface hit is needed for either sighting. The shutter frame's
+    /// screen-centre ray drives both the angle and marker.
     private func aimTopTap() {
-        raycaster.preferLiDARMesh = settings.measurementSource == .lidar
-        let hit = raycaster.screenCenterHit()
-            ?? raycaster.forwardPointAtHorizontalDistance(viewModel.dhMeters)
-        viewModel.captureTopNow(screenCenterHit: hit)
+        viewModel.captureTopNow()
     }
 
-    /// Aim Base — crosshair near the ground at the tree base. Ground
-    /// raycast should nearly always hit. Fall back to the same forward-
-    /// projection as Aim Top on the rare miss.
     private func aimBaseTap() {
-        raycaster.preferLiDARMesh = settings.measurementSource == .lidar
-        let hit = raycaster.screenCenterHit()
-            ?? raycaster.forwardPointAtHorizontalDistance(viewModel.dhMeters)
-        viewModel.captureBaseNow(screenCenterHit: hit)
+        viewModel.captureBaseNow()
     }
 }

@@ -8,6 +8,47 @@ import Models
 #endif
 
 final class QuickHistoryRetentionTests: XCTestCase {
+    func testMapSelectionKeepsExactPlotEvenWhenAnotherPlotIsActive() {
+        let plotA = UUID(), plotB = UUID()
+        let selected = QuickTreeKey(plotID: plotA, number: 7)
+        let other = QuickTreeKey(plotID: plotB, number: 7)
+        XCTAssertNotEqual(selected.rowID, other.rowID)
+        XCTAssertEqual(QuickTreeKey.captureTarget(scopedTo: selected, nextNumber: 10, activePlotID: plotB), selected)
+        XCTAssertEqual(QuickTreeKey.captureTarget(scopedTo: nil, nextNumber: 10, activePlotID: plotB),
+                       QuickTreeKey(plotID: plotB, number: 10))
+        let legacySelection = QuickTreeKey(plotID: nil, number: 7)
+        XCTAssertEqual(QuickTreeKey.captureTarget(scopedTo: legacySelection, nextNumber: 10, activePlotID: plotB), legacySelection)
+    }
+
+    func testMapAndLogPreferDbhPositionOverNewerHeightWithoutChangingEitherReading() {
+        let plot = UUID(), time = Date(timeIntervalSince1970: 1_760_000_000)
+        let height = QuickMeasureEntry(kind: .height, value: 20, sigma: nil, confidenceRaw: "green", method: "test",
+            createdAt: time.addingTimeInterval(10), treeNumber: 7, plotID: plot, latitude: 44, longitude: -122)
+        let dbh = QuickMeasureEntry(kind: .dbh, value: 30, sigma: nil, confidenceRaw: "green", method: "test",
+            createdAt: time, treeNumber: 7, plotID: plot, latitude: 45, longitude: -123)
+        XCTAssertEqual(QuickMeasureEntry.preferredTreePosition(in: [height, dbh]), dbh)
+        let noFix = dbh.settingPosition(latitude: nil, longitude: nil)
+        XCTAssertEqual(QuickMeasureEntry.preferredTreePosition(in: [height, noFix]), height)
+        XCTAssertNil(QuickMeasureEntry.preferredTreePosition(in: [noFix]))
+    }
+
+    func testRemeasurePrefillsOnlyTheReadingBeingReplaced() {
+        let dbh = QuickMeasureEntry(kind: .dbh, value: 28, sigma: nil, confidenceRaw: "green", method: "test",
+            damageCodes: ["legacy-code", "scar"], note: "DBH note")
+        let height = QuickMeasureEntry(kind: .height, value: 20, sigma: nil, confidenceRaw: "green", method: "test",
+            damageCodes: ["broken top"], note: "Height note")
+        let dbhDraft = QuickRemeasureDetails(reading: dbh, kind: .dbh)
+        XCTAssertEqual(dbhDraft.note, "DBH note")
+        XCTAssertEqual(dbhDraft.damageCodes, ["legacy-code", "scar"])
+        let heightDraft = QuickRemeasureDetails(reading: height, kind: .height)
+        XCTAssertEqual(heightDraft.note, "Height note")
+        XCTAssertEqual(heightDraft.damageCodes, ["broken top"])
+        for draft in [QuickRemeasureDetails(reading: dbh, kind: .height), QuickRemeasureDetails(reading: nil, kind: .dbh)] {
+            XCTAssertNil(draft.note)
+            XCTAssertEqual(draft.damageCodes, [])
+        }
+    }
+
     private func fixture() throws -> (URL,UserDefaults,URL) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("forestix-retain-"+UUID().uuidString)
         try FileManager.default.createDirectory(at: root,withIntermediateDirectories: true)
@@ -18,6 +59,43 @@ final class QuickHistoryRetentionTests: XCTestCase {
     private func reading(_ number: Int,id: UUID = UUID()) throws -> QuickMeasureEntry {
         try QuickMeasureEntry(id: id,kind: .dbh,value: 25+Double(number)/1000,sigma: 1,confidenceRaw: "green",method: "manualVisual",
             treeNumber: number,treeName: "00\(number)",plotID: UUID(uuidString: "00000000-0000-4000-8000-000000000007"),note: "synthetic,\n🌲",truth: 26.5).identifyingMeasurement()
+    }
+    @MainActor func testMapSpeciesEditPersistsAcrossReadingsButNotAcrossPlots() throws {
+        let (_, ud, url) = try fixture()
+        let history = QuickMeasureHistory(defaults: ud, capacity: 2, sidecarURL: url)
+        let plotID = UUID(), otherPlot = UUID()
+        let time = Date(timeIntervalSince1970: 1_760_000_000)
+        let dbh = try QuickMeasureEntry(kind: .dbh, value: 38.125, sigma: 1.25, confidenceRaw: "yellow", method: "lidarChordSilhouette",
+            createdAt: time, treeNumber: 7, treeName: "Synthetic 7", plotID: plotID,
+            speciesCode: "DF", note: "DBH note", latitude: 44, longitude: -123, photoPath: "synthetic.jpg", truth: 38).identifyingMeasurement()
+        let height = try QuickMeasureEntry(kind: .height, value: 23.45, sigma: 0.8, confidenceRaw: "yellow", method: "vioWalkoffTangent",
+            createdAt: time.addingTimeInterval(10), treeNumber: 7, plotID: plotID,
+            speciesCode: "DF", note: "Height note", truth: 24).identifyingMeasurement()
+        let neighbour = try QuickMeasureEntry(kind: .height, value: 22, sigma: 0.9, confidenceRaw: "yellow", method: "vioWalkoffTangent",
+            createdAt: time.addingTimeInterval(20), treeNumber: 7, plotID: otherPlot, speciesCode: "WH").identifyingMeasurement()
+        for reading in [dbh, height, neighbour] { try history.saveCapturedReading(reading) }
+        XCTAssertEqual(history.speciesCode(forTreeOf: dbh), "DF")
+
+        try history.saveTreeReadingEdit(dbh, typedValue: nil, note: dbh.note, changeSpecies: true, speciesCode: "GF")
+
+        let reopened = QuickMeasureHistory(defaults: ud, capacity: 2, sidecarURL: url)
+        XCTAssertEqual(reopened.entries, [neighbour, height.settingDetails(speciesCode: "GF", note: height.note),
+                                          dbh.settingDetails(speciesCode: "GF", note: dbh.note)])
+        XCTAssertEqual(reopened.speciesCode(forTreeOf: dbh), "GF")
+        XCTAssertEqual(reopened.speciesCode(forTreeOf: neighbour), "WH")
+    }
+
+    @MainActor func testMapNoteOnlyEditDoesNotPropagateExistingSpeciesConflict() throws {
+        let (_, ud, url) = try fixture()
+        let history = QuickMeasureHistory(defaults: ud, sidecarURL: url)
+        let dbh = try reading(7).settingDetails(speciesCode: "GF", note: "old")
+        let height = try QuickMeasureEntry.typed(kind: .height, value: 16, treeNumber: 7, plotID: dbh.plotID,
+            speciesCode: "DF").identifyingMeasurement()
+        for entry in [dbh, height] { try history.saveCapturedReading(entry) }
+        try history.saveTreeReadingEdit(dbh, typedValue: nil, note: "new", changeSpecies: false, speciesCode: "DF")
+        let reopened = QuickMeasureHistory(defaults: ud, sidecarURL: url)
+        XCTAssertEqual(reopened.entries.first { $0.id == dbh.id }, dbh.settingDetails(speciesCode: "GF", note: "new"))
+        XCTAssertEqual(reopened.entries.first { $0.id == height.id }, height)
     }
     @MainActor func test1001CapturedRowsSurviveSmallCacheThresholdReopenAndReplacementRewrite() throws {
         let (_,ud,url) = try fixture(); let h = QuickMeasureHistory(defaults: ud,capacity: 3,sidecarURL: url)

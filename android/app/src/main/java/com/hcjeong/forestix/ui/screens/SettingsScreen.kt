@@ -6,15 +6,13 @@
 //   4. Data & backup    — .tcproj export + restore; pointer to per-project exports
 //   5. Advanced         — Basemap tiles behind a disclosure (ordinary field
 //                          setup, so it sits ABOVE the developer group)
-//   6. Developer & research — GATED behind the developer-mode toggle: DBH
-//                          algorithm, research CSV / diagnostic log EXPORTS,
-//                          raw captures
+//   6. Developer & research — gated by developer mode: raw recording, measurement
+//                          validation, exports and reference recovery
 //   7. Clear developer data — GATED; the destructive Clears, kept in their own
 //                          card away from the Export rows, each confirmed
 //   8. Danger zone      — erase-all, always last
 //
-// This is a re-grouping + reorder + gating change only; every control keeps
-// its exact binding/action and its committed copy. When developer mode is on,
+// Every control keeps its binding and action. When developer mode is on,
 // the AR measurement screens also overlay a live internals HUD (depth source,
 // intrinsics, point counts, raw chord, pitch, distance, σ) for the validation
 // study and unlock the experiment tooling.
@@ -24,6 +22,7 @@ package com.hcjeong.forestix.ui.screens
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -33,19 +32,24 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.filled.Dangerous
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Assignment
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -66,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -93,7 +98,9 @@ import com.hcjeong.forestix.ui.screens.project.MenuPickerRow
 import com.hcjeong.forestix.ui.shareFile
 import com.hcjeong.forestix.ui.theme.Forestix
 import com.hcjeong.forestix.ui.theme.ForestixBorderedButton
+import com.hcjeong.forestix.ui.theme.ForestixFormActionRow
 import com.hcjeong.forestix.ui.theme.ForestixSpace
+import com.hcjeong.forestix.ui.theme.forestixSegmentedButtonColors
 import com.hcjeong.forestix.updates.ApkUpdates
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -271,6 +278,7 @@ fun SettingsScreen(nav: NavController) {
                             SegmentedButton(
                                 selected = settings.unitSystem == value,
                                 onClick = { env.settings.setUnitSystem(value) },
+                                colors = forestixSegmentedButtonColors(),
                                 shape = SegmentedButtonDefaults.itemShape(
                                     index = index, count = unitOptions.size),
                             ) { Text(label, style = type.caption, maxLines = 1) }
@@ -310,6 +318,7 @@ fun SettingsScreen(nav: NavController) {
                             SegmentedButton(
                                 selected = settings.breastHeightGuideHeight == height,
                                 onClick = { env.settings.setBreastHeightGuideHeight(height) },
+                                colors = forestixSegmentedButtonColors(),
                                 shape = SegmentedButtonDefaults.itemShape(
                                     index = index, count = BreastHeightGuideHeight.entries.size),
                             ) { Text(height.label(settings.unitSystem), style = type.caption, maxLines = 1) }
@@ -325,6 +334,7 @@ fun SettingsScreen(nav: NavController) {
                             SegmentedButton(
                                 selected = settings.appearance == value,
                                 onClick = { env.settings.setAppearance(value) },
+                                colors = forestixSegmentedButtonColors(),
                                 shape = SegmentedButtonDefaults.itemShape(
                                     index = index, count = appearanceOptions.size),
                             ) { Text(label, style = type.caption, maxLines = 1) }
@@ -378,10 +388,11 @@ fun SettingsScreen(nav: NavController) {
             // still folded by default because the built-in satellite base
             // works with nothing set.
             FormSection(header = "Tools") {
-                TextButton(onClick = { fieldStudySettingsOpen = true }) {
-                    Text("Field study")
+                SettingsActionRow("Field study", Icons.Outlined.Assignment) { fieldStudySettingsOpen = true }
+                FormDivider()
+                SettingsActionRow("Reference & formulas", Icons.AutoMirrored.Outlined.MenuBook) {
+                    nav.navigate(Routes.REFERENCE_LIBRARY)
                 }
-                TextButton(onClick = { nav.navigate(Routes.REFERENCE_LIBRARY) }) { Text("Reference & formulas") }
             }
             FormSection(header = "Advanced") {
                 var basemapExpanded by remember { mutableStateOf(false) }
@@ -459,11 +470,7 @@ fun SettingsScreen(nav: NavController) {
 
             AppUpdatesSection()
 
-            // MARK: - 6. Developer & research (hidden until the map's seven-tap
-            // gesture enables it; when on it holds ALL dev /
-            // study tooling: DBH algorithm, research CSV, diagnostic log, and
-            // the raw-capture recorder). The destructive Clears live in their
-            // own card AFTER this one.
+            // Developer controls remain hidden until enabled from the map.
             val hasData = remember(storeRefresh, settings.developerMode) {
                 settings.developerMode && ResearchLog.hasData(context)
             }
@@ -473,122 +480,93 @@ fun SettingsScreen(nav: NavController) {
             val hasEvents = remember(storeRefresh, settings.developerMode) {
                 settings.developerMode && ForestixLogger.hasEvents()
             }
-            if (settings.developerMode) FormSection(header = "Developer & research") {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("Developer / research mode", style = type.body, color = colors.textPrimary)
-                        Text(
-                            "Overlay live measurement internals on the AR screens for the validation study.",
-                            style = type.caption, color = colors.textSecondary,
-                        )
+            if (settings.developerMode) {
+                val storage = remember(storeRefresh) {
+                    val inventory = RawCaptureStore.inventory(context)
+                    val bytes = RawCaptureStore.totalSizeBytes(context)
+                    val free = RawCaptureStore.freeSpaceBytes(context)
+                    val lowSpace = free < RawCaptureStore.MIN_FREE_BYTES
+                    val details = buildList {
+                        add(if (inventory.parsed == 1) "1 capture" else "${inventory.parsed} captures")
+                        if (inventory.unparseable > 0) add("${inventory.unparseable} unreadable")
+                        add(Formatter.formatShortFileSize(context, bytes))
+                        val freeLabel = "${Formatter.formatShortFileSize(context, free)} free"
+                        add(if (lowSpace) "Low storage: $freeLabel" else freeLabel)
                     }
-                    Switch(
-                        checked = settings.developerMode,
-                        onCheckedChange = { if (!it) env.settings.setDeveloperMode(false) },
-                    )
+                    details.joinToString(" · ") to (inventory.unparseable > 0 || lowSpace)
                 }
-                if (settings.developerMode) {
-                    FormDivider()
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("Multi-frame DBH capture (5 frames)", style = type.body, color = colors.textPrimary)
-                            Text("Experimental. Off uses one depth frame per measurement; live preview is unchanged.",
-                                style = type.caption, color = colors.textSecondary)
-                        }
-                        Switch(
-                            checked = settings.dbhCaptureMode == com.hcjeong.forestix.common.DBHCaptureMode.MULTI_5,
-                            onCheckedChange = { env.settings.setDbhCaptureMode(
-                                if (it) com.hcjeong.forestix.common.DBHCaptureMode.MULTI_5
-                                else com.hcjeong.forestix.common.DBHCaptureMode.SINGLE) },
-                        )
+                FormSection(header = "Developer & research", rowSpacing = ForestixSpace.xxs) {
+                    DeveloperToggleRow("Developer mode", settings.developerMode) {
+                        if (!it) env.settings.setDeveloperMode(false)
                     }
-                    // AUTOMATIC STEM EDGES — an on-device segmentation model
-                    // placing the measuring bracket.
-                    //
-                    // Developer-only: it decides the two pixels a diameter
-                    // is measured between. Against 60 real captures
-                    // it found a trunk in 40 % of frames, and where it did the
-                    // edges spanned about 0.21 of the screen against the
-                    // cruiser's own 0.36. An experiment does not belong on a
-                    // cruiser's settings screen. The scan gate reads BOTH keys.
-                    // DBH algorithm — depth-method diameter fit. Moved in from
-                    // its own former section; developer-only, since normal
-                    // users get the single blessed path (iOS gates it the same).
                     FormDivider()
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("DBH algorithm", style = type.body, color = colors.textPrimary)
-                        val algoOptions = listOf(
+                    DeveloperToggleRow("Record raw captures", settings.rawCaptureEnabled) {
+                        env.settings.setRawCaptureEnabled(it)
+                    }
+                    FormDivider()
+                    ForestixFormActionRow("Raw captures", Icons.Filled.Inventory2, detail = storage.first,
+                        detailAttention = storage.second, showChevron = true) {
+                        nav.navigate(Routes.RAW_CAPTURES)
+                    }
+                }
+
+                val distancePrefs = remember {
+                    context.getSharedPreferences("dbh-distance-validation", android.content.Context.MODE_PRIVATE)
+                }
+                val modeKey = com.hcjeong.forestix.sensors.DbhDistanceSeries.MODE_PREF
+                var distanceMode by remember { mutableStateOf(distancePrefs.getBoolean(modeKey, false)) }
+                var walkHeight by remember { mutableStateOf(distancePrefs.getBoolean("includeHeight", false)) }
+                FormSection(
+                    header = "Measurement validation",
+                    footer = if (distanceMode) "Distance validation opens from Measure and saves its own inputs." else null,
+                    rowSpacing = ForestixSpace.xxs,
+                ) {
+                    DeveloperToggleRow("1–5 m DBH validation", distanceMode) {
+                        distanceMode = it
+                        distancePrefs.edit().putBoolean(modeKey, it).apply()
+                    }
+                    if (distanceMode) {
+                        FormDivider()
+                        DeveloperToggleRow("Include height in validation", walkHeight) {
+                            walkHeight = it
+                            distancePrefs.edit().putBoolean("includeHeight", it).apply()
+                        }
+                    }
+                    FormDivider()
+                    DeveloperToggleRow("Use 5 depth frames for DBH",
+                        settings.dbhCaptureMode == com.hcjeong.forestix.common.DBHCaptureMode.MULTI_5) {
+                        env.settings.setDbhCaptureMode(if (it) com.hcjeong.forestix.common.DBHCaptureMode.MULTI_5
+                            else com.hcjeong.forestix.common.DBHCaptureMode.SINGLE)
+                    }
+                    FormDivider()
+                    Column(Modifier.padding(vertical = ForestixSpace.xs)) {
+                        val algorithms = listOf(
                             ChordAlgorithm.SILHOUETTE to "Silhouette",
                             ChordAlgorithm.DEPTH_BAND to "Depth-band",
                         )
                         val current = ChordAlgorithm.fromRaw(settings.dbhChordAlgorithm)
-                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                            algoOptions.forEachIndexed { index, (value, label) ->
-                                SegmentedButton(
-                                    selected = current == value,
-                                    onClick = { env.settings.setDbhChordAlgorithm(value.raw) },
-                                    shape = SegmentedButtonDefaults.itemShape(
-                                        index = index, count = algoOptions.size),
-                                ) { Text(label, style = type.caption, maxLines = 1) }
-                            }
+                        MenuPickerRow("DBH algorithm", algorithms.first { it.first == current }.second,
+                            algorithms.map { it.second }) { index ->
+                            env.settings.setDbhChordAlgorithm(algorithms[index].first.raw)
                         }
-                        Text(
-                            "Depth-method diameter fit. Silhouette matches iOS " +
-                                "(pixel-width); Depth-band is the point-cloud diagonal.",
-                            style = type.caption, color = colors.textSecondary,
-                        )
                     }
+                }
 
-                    // Research CSV — per-measurement diagnostic rows (value,
-                    // true value, error, distance, pitch/α, n, σ, tier)
-                    // appended by the scan/distance screens while developer
-                    // mode is on. Identical schema to the iOS ResearchLog so
-                    // the exports concatenate.
-                    //
-                    // Field fix: Clear used to sit DIRECTLY under Export for
-                    // both logs, so one mis-tap destroyed the research corpus.
-                    // Only the non-destructive Exports live here now; both
-                    // Clears moved to their own "Clear developer data" card
-                    // below, behind a confirmation.
-                    FormDivider()
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs),
-                    ) {
-                        Text("Research CSV", style = type.body, color = colors.textPrimary,
-                            modifier = Modifier.weight(1f))
-                        Text("$rowCount rows", style = type.body, color = colors.textSecondary)
-                    }
-                    // THE EXPORT IS CLASSIFIED, NOT COPIED. The log is
-                    // append-only, so it still holds the row a retake replaced
-                    // and the ground truth a correction moved on from.
-                    // [ResearchExport] splits it into what the FIELD LOG shows
-                    // and what it no longer does, ships BOTH files in one
-                    // archive, and returns the counts — which go on screen
-                    // below, because a quiet filter is how someone later
-                    // concludes data went missing. Nothing on disk is touched.
-                    FormDivider()
-                    SettingsActionRow(
-                        title = if (researchExportRunning) "Exporting…"
-                                else "Export research CSV",
+                FormSection(header = "Exports & recovery", rowSpacing = ForestixSpace.xxs) {
+                    ForestixFormActionRow(
+                        title = if (researchExportRunning) "Exporting…" else "Export research CSV",
                         icon = Icons.Filled.IosShare,
                         enabled = hasData && !researchExportRunning,
+                        detail = if (rowCount == 1) "1 row" else "$rowCount rows",
                     ) {
                         researchExportRunning = true
                         researchExportResult = null
                         scope.launch {
-                            // Off the main thread: the pass parses the whole
-                            // research CSV, which is a field season of rows.
                             val outcome = withContext(Dispatchers.IO) {
                                 ResearchExport.run(context, env.history.entries.value)
                             }
                             researchExportResult = outcome.message
                             researchExportRunning = false
-                            // Shared only when a file was actually written — an
-                            // empty log and a failed write both leave the
-                            // sentence on screen and no share sheet, rather
-                            // than sharing a file that is not there.
                             outcome.uri?.let { shareFile(context, it, "application/zip") }
                         }
                     }
@@ -596,139 +574,25 @@ fun SettingsScreen(nav: NavController) {
                         Text(it, style = type.caption, color = colors.textSecondary)
                     }
 
-                    // Event log — local-only structured analytics (plot open,
-                    // backup create/restore, crash-recovery prompt). JSONL,
-                    // never uploaded; share mirrors the iOS Settings row.
                     FormDivider()
-                    SettingsActionRow(
-                        title = "Export diagnostic log",
-                        icon = Icons.Filled.IosShare,
-                        enabled = hasEvents,
-                    ) {
-                        ForestixLogger.exportUri(context)?.let {
-                            shareFile(context, it, "application/json")
-                        }
+                    SettingsActionRow("Export diagnostic log", Icons.Filled.IosShare, enabled = hasEvents) {
+                        ForestixLogger.exportUri(context)?.let { shareFile(context, it, "application/json") }
                     }
 
-                    // Raw-capture replay recorder — serialize the raw inputs
-                    // of every DBH burst / Height compute for offline
-                    // estimator iteration against field ground truth.
                     FormDivider()
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("Record raw captures", style = type.body, color = colors.textPrimary)
-                            Text(
-                                "Store raw depth, intrinsics, poses and calibration for each " +
-                                    "measurement so the estimator can be re-run offline. Off by default.",
-                                style = type.caption, color = colors.textSecondary,
-                            )
-                        }
-                        Switch(
-                            checked = settings.rawCaptureEnabled,
-                            onCheckedChange = { env.settings.setRawCaptureEnabled(it) },
-                        )
-                    }
-                    // Developer mode on, recorder off: the AR screens show
-                    // internals but keep NOTHING for the validation corpus.
-                    if (!settings.rawCaptureEnabled) {
-                        Text(
-                            "Regular measurements are not being recorded. Distance validation saves its own inputs.",
-                            style = type.caption, color = colors.confidenceWarn,
-                        )
-                    }
-                    // Readable bundles + the ones that exist on disk but whose
-                    // manifest won't parse: the latter are in NO list and no
-                    // total, so the count alone used to under-report the
-                    // corpus without a word.
-                    val rawInv = remember(storeRefresh) { RawCaptureStore.inventory(context) }
-                    val rawCount = rawInv.parsed
-                    val rawUnreadable = rawInv.unparseable
-                    val rawBytes = remember(storeRefresh) { RawCaptureStore.totalSizeBytes(context) }
-                    val rawFree = remember(storeRefresh) { RawCaptureStore.freeSpaceBytes(context) }
-                    val distancePrefs=remember{context.getSharedPreferences("dbh-distance-validation",android.content.Context.MODE_PRIVATE)}
-                    var walkHeight by remember{mutableStateOf(distancePrefs.getBoolean("includeHeight",false))}
-                    val modeKey=com.hcjeong.forestix.sensors.DbhDistanceSeries.MODE_PREF
-                    var distanceMode by remember{mutableStateOf(distancePrefs.getBoolean(modeKey,false))}
-                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                        Text("1–5 m DBH validation in Measure",Modifier.weight(1f),style=type.body)
-                        Switch(checked=distanceMode,onCheckedChange={distanceMode=it;distancePrefs.edit().putBoolean(modeKey,it).apply()})
-                    }
-                    if(distanceMode)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                        Text("Include height in DBH distance validation",Modifier.weight(1f),style=type.body)
-                        Switch(checked=walkHeight,onCheckedChange={walkHeight=it;distancePrefs.edit().putBoolean("includeHeight",it).apply()})
-                    }
-                    FormDivider()
-                    Row(
-                        Modifier.fillMaxWidth().clickableNoRipple { nav.navigate(Routes.RAW_CAPTURES) },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs),
-                    ) {
-                        Icon(
-                            Icons.Filled.Inventory2, contentDescription = null,
-                            tint = colors.primary, modifier = Modifier.size(18.dp))
-                        Text(
-                            "Raw captures — $rawCount" +
-                                (if (rawUnreadable > 0) " (+$rawUnreadable unreadable)" else "") +
-                                " · ${rawBytesLabel(rawBytes)} · " +
-                                "${rawBytesLabel(rawFree)} free",
-                            style = type.body,
-                            color = if (rawFree < RawCaptureStore.MIN_FREE_BYTES ||
-                                rawUnreadable > 0
-                            ) {
-                                colors.confidenceWarn
-                            } else {
-                                colors.textPrimary
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
-                            tint = colors.textTertiary, modifier = Modifier.size(14.dp))
-                    }
-
-                    // GROUND-TRUTH RECOVERY. A truth typed for a CAPTURE (on a
-                    // scan screen before the truth moved onto the reading, or
-                    // in the raw-captures console at any time since) lives only
-                    // in that capture's manifest, so the field log shows a
-                    // blank True field for a tree the cruiser taped. This
-                    // attaches those to the readings they belong to.
-                    //
-                    // DELIBERATELY NOT A LAUNCH MIGRATION. It reads every
-                    // manifest on disk — a few hundred after two field days,
-                    // each a whole JSON document with pose trails in it — and a
-                    // blocking pass on a cold morning is its own bug. It also
-                    // has no end date: the console can strand a new truth
-                    // today, so a run-once-at-version-N flag would be wrong by
-                    // design. It is idempotent, so running it again is free and
-                    // changes nothing.
-                    FormDivider()
-                    ForestixBorderedButton(
-                        label = "Recover ground truths",
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !truthBackfillRunning,
-                    ) {
+                    ForestixFormActionRow("Recover ground truths", Icons.AutoMirrored.Filled.Undo,
+                        enabled = !truthBackfillRunning, detail = "Fills missing references from raw captures.") {
                         truthBackfillRunning = true
                         truthBackfillResult = null
                         scope.launch {
-                            val text = withContext(Dispatchers.IO) {
-                                TruthBackfill.run(context, env.history)
-                            }
-                            truthBackfillResult = text
+                            val result = withContext(Dispatchers.IO) { TruthBackfill.run(context, env.history) }
+                            truthBackfillResult = result
                             truthBackfillRunning = false
                         }
                     }
-                    Text(
-                        "Attach truths typed for a raw capture to the reading they belong to. Never overwrites a truth already on a reading.",
-                        style = type.caption, color = colors.textSecondary,
-                    )
                     truthBackfillResult?.let {
-                        // The corpus was just rewritten — say by how much, so
-                        // the cruiser can check it against their own backup. A
-                        // silent repair of research data is the wrong shape
-                        // even when the arithmetic is right.
                         Text(it, style = type.caption, color = colors.textSecondary)
                     }
-
                 }
             }
 
@@ -739,8 +603,8 @@ fun SettingsScreen(nav: NavController) {
             if (settings.developerMode) {
                 FormSection(
                     header = "Clear developer data",
-                    footer = "Clearing is permanent. Export first — the exported file is the " +
-                        "only copy once these are cleared.",
+                    footer = "Deletion is permanent. Export a copy first.",
+                    rowSpacing = ForestixSpace.xxs,
                 ) {
                     SettingsActionRow(
                         title = "Clear research CSV",
@@ -940,15 +804,20 @@ private fun AppUpdatesSection() {
     }
 }
 
-/// Compact byte-size label for the "Raw captures — N · X" row.
-private fun rawBytesLabel(bytes: Long): String = when {
-    bytes >= 1_048_576 -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1_048_576.0)
-    bytes >= 1024 -> String.format(java.util.Locale.US, "%.0f KB", bytes / 1024.0)
-    else -> "$bytes B"
+@Composable
+private fun DeveloperToggleRow(title: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs),
+    ) {
+        Text(title, style = Forestix.type.body, color = Forestix.colors.textPrimary,
+            modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = null)
+    }
 }
 
-/// Grouped-form action row — iOS Form `Button` with a `Label`: icon + text
-/// in the accent colour (or destructive red), dimmed when disabled.
 @Composable
 private fun SettingsActionRow(
     title: String,
@@ -956,20 +825,4 @@ private fun SettingsActionRow(
     enabled: Boolean = true,
     destructive: Boolean = false,
     onClick: () -> Unit,
-) {
-    val colors = Forestix.colors
-    val type = Forestix.type
-    val tint = when {
-        !enabled -> colors.textTertiary
-        destructive -> colors.confidenceBad
-        else -> colors.primary
-    }
-    Row(
-        Modifier.fillMaxWidth().clickableNoRipple { if (enabled) onClick() },
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs),
-    ) {
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
-        Text(title, style = type.body, color = tint)
-    }
-}
+) = ForestixFormActionRow(title, icon, enabled = enabled, destructive = destructive, onClick = onClick)

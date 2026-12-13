@@ -158,7 +158,11 @@ public struct ScanMetadataSheet: View {
     }
 
     private var damageOptions: [String] {
-        ["sweep", "fork", "broken-top", "rot", "scar", "lean"]
+        let presets = ["sweep", "fork", "broken-top", "rot", "scar", "lean"]
+        var seen = Set(presets)
+        // A re-measure can inherit an imported tag the current presets do
+        // not offer. Show it until deselected, without offering it on new trees.
+        return presets + damageCodes.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     // MARK: - Note
@@ -298,7 +302,7 @@ public struct SpeciesPickerField: View {
     private static func pickerLabel(name: String, code: String) -> AttributedString {
         if code.hasPrefix("USR-") { return AttributedString(name) }
         var label = AttributedString(name)
-        var suffix = AttributedString(" · \(code)")
+        var suffix = AttributedString(" · \(RegionalSpecies.pickerCode(for: code))")
         suffix.foregroundColor = ForestixPalette.textSecondary
         suffix.font = .caption
         label.append(suffix)

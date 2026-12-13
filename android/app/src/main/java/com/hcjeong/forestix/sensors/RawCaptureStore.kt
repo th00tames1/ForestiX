@@ -16,13 +16,16 @@
 package com.hcjeong.forestix.sensors
 
 import android.content.Context
-import android.net.Uri
 import android.os.Build
-import androidx.core.content.FileProvider
+import com.hcjeong.forestix.ar.HeightReticleGeometry
 import com.hcjeong.forestix.ar.Vec3
 import com.hcjeong.forestix.common.TruthInput
+import com.hcjeong.forestix.common.HeightTrackingTrace
 import com.hcjeong.forestix.positioning.CLLocationSnapshot
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import org.json.JSONArray
@@ -159,6 +162,57 @@ object RawCaptureStore {
         File(context.filesDir, "raw-captures").apply { mkdirs() }
 
     private fun bundleDir(context: Context, id: String): File = File(root(context), id)
+
+    // A tracking trace is not a height result or a replay bundle. Store it
+    // beside (not inside) the measurement directory, linked by the same ID.
+    private val heightTrackingName = Regex("height-tracking-[0-9a-f-]{36}\\.json")
+    fun heightTrackingCount(context: Context): Int =
+        root(context).listFiles()?.count { it.isFile && heightTrackingName.matches(it.name) } ?: 0
+
+    internal suspend fun recordHeightTracking(
+        context: Context, trace: HeightTrackingTrace.Attempt, retake: Boolean, reason: String?,
+    ): String? = withContext(Dispatchers.IO) {
+        if (!retake && trace.windows.isEmpty()) return@withContext null
+        try {
+            require(UUID.fromString(trace.id).toString() == trace.id)
+            val free = freeSpaceBytes(context)
+            if (free < MIN_FREE_BYTES) return@withContext lowStorageReason(free)
+            fun vec(v: Vec3?): Any = if (v != null && v.x.isFinite() && v.y.isFinite() && v.z.isFinite())
+                JSONArray().put(v.x.toDouble()).put(v.y.toDouble()).put(v.z.toDouble()) else JSONObject.NULL
+            fun scalar(v: Float?): Any = v?.takeIf(Float::isFinite)?.toDouble() ?: JSONObject.NULL
+            val windows = JSONArray()
+            for (window in trace.windows) {
+                val frames = JSONArray()
+                for (s in window.samples) frames.put(JSONObject()
+                    .put("ar_timestamp_ns", s.arNs.toString()).put("host_timestamp_ns", s.hostNs.toString())
+                    .put("camera_xyz_m", vec(s.camera)).put("anchor_xyz_m", vec(s.anchor))
+                    .put("pitch_rad", scalar(s.pitchRad)).put("tracking", s.tracking)
+                    .put("tracking_failure", s.trackingFailure ?: JSONObject.NULL)
+                    .put("observed_horizontal_m", scalar(s.observedRangeM))
+                    .put("trusted_horizontal_m", scalar(s.trustedRangeM)).put("verdict", s.verdict.name))
+                windows.put(JSONObject().put("trigger_host_timestamp_ns", window.triggeredNs.toString())
+                    .put("post_window_complete", window.complete).put("frames", frames))
+            }
+            val json = JSONObject().put("schema", 1).put("kind", "height_tracking")
+                .put("platform", "android").put("device", Build.MODEL).put("created_at", iso8601())
+                .put("app_commit", appCommit(context)).put("measurement_id", trace.id)
+                .put("outcome", if (retake) "retake" else "computed")
+                .put("reason", reason ?: JSONObject.NULL)
+                .put("startup_range_m", scalar(trace.initialRangeM))
+                .put("window_each_side_ns", HeightTrackingTrace.WINDOW_NS)
+                .put("suppressed_windows", trace.suppressed).put("windows", windows)
+            val file = File(root(context), "height-tracking-${trace.id}.json")
+            // The compute and Retake writes can reach IO in either order.
+            // An older computed trace must never relabel a discarded scan.
+            synchronized(heightTrackingName) {
+                if (retake || !file.isFile || JSONObject(file.readText()).optString("outcome") != "retake")
+                    writeAtomic(file, json.toString())
+            }
+            null
+        } catch (e: Exception) {
+            writeFailureReason(context, e)
+        }
+    }
 
     // MARK: - DBH recording
 
@@ -487,6 +541,7 @@ object RawCaptureStore {
                 units = unitSystem,
                 captureMode = "auto",
                 cal = cal,
+                heightAngleSource = HeightReticleGeometry.SIGHTING_SOURCE,
             ))
             manifest.put("result_live", resultLiveJson(
                 value = live.heightM.toDouble(),
@@ -508,13 +563,13 @@ object RawCaptureStore {
             manifest.put("dbh", JSONObject.NULL)
 
             val heightBlock = JSONObject()
+            if(inertialRecording!=null) heightBlock.put("imu",JSONObject.NULL)
             val anchorJson = JSONObject()
             anchorJson.put("world", JSONArray().put(anchorWorld.x.toDouble())
                 .put(anchorWorld.y.toDouble()).put(anchorWorld.z.toDouble()))
             anchorJson.put("hit_type", anchorHitType)
             anchorJson.put("distance_m", anchorDistanceM.toDouble())
             anchorJson.put("camera_pose", floatArr(anchorPose))
-            inertialRecording?.let { heightBlock.put("imu",JSONObject(it.write(id,dir).toString())) }
             val anchorEvidenceFrame=anchorAim?.frame?.let { RawCaptureEvidenceIO.writeFrame(it,"anchor",dir) }
             val anchorEvidenceImage=RawCaptureEvidenceIO.attachImage(anchorAim?.imageMetadata,anchorAim?.rgb,null,"anchor",dir)
             anchorEvidenceFrame?.let { anchorJson.put("frame",JSONObject(RawCaptureEvidence.frameJson(it).toString())) }
@@ -569,6 +624,10 @@ object RawCaptureStore {
                 manifest.put("capture_evidence",JSONObject(evidence.json().toString()))
             }
 
+            // Persist the aim evidence first. If a long sensor sidecar fails,
+            // preserving the partial bundle still preserves its RGB/depth.
+            inertialRecording?.let { heightBlock.put("imu",JSONObject(it.write(id,dir).toString())) }
+
             // Self-check + the pose-reposed re-derivation (rerun_value_reposed,
             // iOS parity): both re-run HeightEstimator.estimate from disk.
             val replay = try { RawCaptureReplay.rerunHeight(manifest) } catch (_: Throwable) { null }
@@ -583,9 +642,12 @@ object RawCaptureStore {
             val foldedTruth = writeManifest(id, dir, manifest)
             RecordOutcome(id, aimFrames, null, queuedTruthSaved = foldedTruth,replayValue=evidence?.replayValue,replayStatus=evidence?.replayStatus)
         } catch (t: Throwable) {
-            val reason=writeFailureReason(context,t)
+            // Even if the app cannot allocate the optional failure-note JSON,
+            // preserve files already written and still report raw-save failure.
+            val reason=if(t is OutOfMemoryError) "Out of memory while saving height evidence" else writeFailureReason(context,t)
+            val queuedTruthLost=try { preserveFailedBundle(context,id,reason) } catch (_:OutOfMemoryError) { null }
             RecordOutcome(
-                null, 0, reason+" · partial raw files retained", queuedTruthLost = preserveFailedBundle(context,id,reason))
+                null, 0, reason+" · partial raw files retained", queuedTruthLost = queuedTruthLost)
         }
     }
 
@@ -789,36 +851,50 @@ object RawCaptureStore {
     /// copies of a truth is float round-trip.
     const val TRUTH_VALUE_EPSILON = 0.001
 
-    /// Zip result — a Uri, or the reason the export could not be produced.
-    data class ExportResult(val uri: Uri?, val error: String?)
+    /// A completed cache file, or the reason the archive could not be produced.
+    data class ExportResult(val file: File?, val error: String?)
 
-    /// Zip the whole raw-captures directory into the shared export cache and
-    /// return a shareable Uri (same FileProvider flow as the research CSV).
-    /// Streams entry by entry — nothing is held in memory — and reports the
-    /// failure instead of returning a silent null.
+    /// Stream the whole raw-captures directory into a staged cache ZIP. Keep
+    /// the last prepared ZIP available if a new preparation fails or is canceled.
     suspend fun exportZip(context: Context): ExportResult = withContext(Dispatchers.IO) {
+        val operation=currentCoroutineContext()
         val src = root(context)
         val bundles = src.listFiles()?.filter { it.isDirectory } ?: emptyList()
-        if (bundles.isEmpty()) return@withContext ExportResult(null, "No captures to export.")
+        if (bundles.isEmpty() && heightTrackingCount(context) == 0)
+            return@withContext ExportResult(null, "No captures to export.")
         val dir = File(context.cacheDir, "Exports").apply { mkdirs() }
         val zip = File(dir, "forestix_raw_captures.zip")
+        var staging:File?=null
         try {
-            if (zip.exists()) zip.delete()
-            ZipOutputStream(zip.outputStream().buffered()).use { zos ->
+            val temporary=File.createTempFile("raw-zip-",".pending",dir).also{staging=it}
+            val buffer=ByteArray(64*1024)
+            ZipOutputStream(temporary.outputStream().buffered()).use { zos ->
                 src.walkTopDown().filter { it.isFile }.forEach { file ->
+                    operation.ensureActive()
                     val rel = file.relativeTo(src).path
                     zos.putNextEntry(ZipEntry(rel))
-                    file.inputStream().use { it.copyTo(zos) }
+                    file.inputStream().use { input ->
+                        while(true){
+                            operation.ensureActive()
+                            val count=input.read(buffer)
+                            if(count<0)break
+                            zos.write(buffer,0,count)
+                        }
+                    }
                     zos.closeEntry()
                 }
             }
-            ExportResult(
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", zip),
-                null,
-            )
-        } catch (t: Throwable) {
-            runCatching { zip.delete() }
+            operation.ensureActive()
+            try { java.nio.file.Files.move(temporary.toPath(),zip.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+            catch(_:java.nio.file.AtomicMoveNotSupportedException) { java.nio.file.Files.move(temporary.toPath(),zip.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+            ExportResult(zip,null)
+        } catch(e:CancellationException){throw e}
+        catch (t: Exception) {
             ExportResult(null, "Export failed — ${writeFailureReason(context, t)}.")
+        } finally {
+            staging?.delete()
         }
     }
 
@@ -925,13 +1001,13 @@ object RawCaptureStore {
 
     private fun settingsJson(
         algorithm: String, units: String, captureMode: String, cal: ProjectCalibration,
+        heightAngleSource: String = "camera_pose",
     ): JSONObject = JSONObject().apply {
         put("algorithm", algorithm)
         put("units", units)
         put("capture_mode", captureMode)
-        // Where the height sighting angle comes from: the elevation of the
-        // AR camera's forward axis, on both platforms (iOS writes the same).
-        put("height_angle_source", "camera_pose")
+        // New height captures explicitly identify the on-screen aiming ray.
+        put("height_angle_source", heightAngleSource)
         put("calibration", JSONObject().apply {
             put("alpha", cal.dbhCorrectionAlpha.toDouble())
             put("beta", cal.dbhCorrectionBeta.toDouble())

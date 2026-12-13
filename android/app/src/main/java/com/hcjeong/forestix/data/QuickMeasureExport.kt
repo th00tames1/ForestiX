@@ -16,6 +16,41 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.math.sqrt
 
+/** Quick plot identity and statistics shared by Field Log and the ZIP. */
+internal object QuickPlotAggregation {
+    data class NumberedTree(val number: Int, val readings: List<QuickMeasureEntry>) {
+        val dbhCm get() = readings.firstOrNull { it.kind == MeasureKind.DBH }?.value
+        val heightM get() = readings.firstOrNull { it.kind == MeasureKind.HEIGHT }?.value
+        val speciesCode get() = readings.firstNotNullOfOrNull { it.speciesCode?.trim()?.takeIf(String::isNotEmpty) } ?: ""
+    }
+
+    fun numberedTrees(entries: List<QuickMeasureEntry>): List<NumberedTree> = entries.asSequence()
+        .filter { it.kind == MeasureKind.DBH || it.kind == MeasureKind.HEIGHT || it.kind == MeasureKind.CROWN }
+        .mapNotNull { reading -> reading.treeAddress()?.let { it to reading } }
+        .groupBy({ it.first }, { it.second }).entries
+        .sortedWith(compareBy({ it.key.plotID?.toString().orEmpty() }, { it.key.number }))
+        .map { NumberedTree(it.key.number, it.value) }
+
+    fun meanHeight(trees: List<NumberedTree>): Double? =
+        trees.mapNotNull { it.heightM }.takeIf { it.isNotEmpty() }?.average()
+
+    const val ASSUMED_ACRES = 0.1
+    const val MINIMUM_ACRES = 0.05
+    const val SQUARE_METRES_PER_ACRE = 4046.8564224
+
+    fun divisorAcres(acres: Double?) = maxOf(acres ?: ASSUMED_ACRES, MINIMUM_ACRES)
+
+    fun resolvedArea(plot: QuickMeasurePlot, entries: List<QuickMeasureEntry>): Pair<Double, Boolean> {
+        val typed = plot.acres
+        if (typed != null && typed.isFinite() && typed > 0) return divisorAcres(typed) to false
+        val squareMetres = entries.asSequence().filter {
+            it.kind == MeasureKind.SAMPLING_PLOT && it.secondaryValue?.let { area -> area.isFinite() && area > 0 } == true
+        }.maxByOrNull { it.createdAt }?.secondaryValue
+        return if (squareMetres != null) divisorAcres(squareMetres / SQUARE_METRES_PER_ACRE) to false
+        else ASSUMED_ACRES to true
+    }
+}
+
 object QuickMeasureExport {
 
     private val BOM = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
@@ -119,6 +154,10 @@ object QuickMeasureExport {
         logRule: LogRule,
         includeBoardFeet: Boolean = true,
     ): ByteArray {
+        // Same default-plot fallback as Field Log for legacy readings.
+        val defaultPlotId = plots.firstOrNull { it.isDefault }?.id
+        val byPlot = entries.groupBy { it.plotID ?: defaultPlotId }
+
         // -- Samples.csv --
         val samples = StringBuilder("id,name,unit,acres,type,baf_ft2_ac,radius_ft,created\r\n")
         for (p in plots) {
@@ -134,15 +173,15 @@ object QuickMeasureExport {
             ).append("\r\n")
         }
 
-        // -- Trees.csv (plot x treeNumber) --
+        // -- Trees.csv (one numbered tree per plot) --
         val trees = StringBuilder("plot_id,plot,tree_number,tree_name,species,damage,note,species_common_name,species_scientific_name\r\n")
-        val byPlotTree = entries.groupBy { "${it.plotID ?: ""}|${it.treeNumber ?: -1}" }
-        for ((_, group) in byPlotTree.toSortedMap()) {
+        for (tree in QuickPlotAggregation.numberedTrees(entries)) {
+            val group = tree.readings
             val any = group.first()
             val plotName = any.plotID?.let { id -> plots.firstOrNull { it.id == id }?.name } ?: ""
-            val species = group.mapNotNull { it.speciesCode }.firstOrNull() ?: ""
-            val dmg = group.flatMap { it.damageCodes }.toSet().joinToString("|")
-            val note = group.mapNotNull { it.note }.firstOrNull() ?: ""
+            val species = tree.speciesCode
+            val dmg = group.flatMap { it.damageCodes }.distinct().sorted().joinToString("|")
+            val note = group.mapNotNull { it.note?.trim()?.takeIf(String::isNotEmpty) }.joinToString("\n")
             // Any one reading on the tree carries the name; take the first
             // that has one rather than `any`'s, which may be a later
             // re-measurement recorded before the name existed.
@@ -150,7 +189,7 @@ object QuickMeasureExport {
             trees.append(
                 listOf(
                     any.plotID?.toString() ?: "", plotName,
-                    any.treeNumber?.toString() ?: "", name, species, dmg, note,
+                    tree.number.toString(), name, species, dmg, note,
                     SpeciesNameLookup.record(species)?.commonName ?: "",
                     SpeciesNameLookup.record(species)?.scientificName ?: "",
                 ).joinToString(",") { csv(it) }
@@ -158,13 +197,13 @@ object QuickMeasureExport {
         }
 
         // -- Stems.csv (per DBH) --
-        // "truth_source" then "time_source" appended LAST. truth_source
-        // qualifies truth_cm — "typed" here, "capture" when the value was
+        // `note` trails the existing columns and preserves measurement-level
+        // text. truth_source qualifies truth_cm — "typed" here, "capture" when the value was
         // recovered from a raw-capture manifest and matched to this stem;
         // blank when there is no truth. time_source qualifies "timestamp" and
         // is never blank — "device" for the clock, "typed" for a time set by
         // hand.
-        val stems = StringBuilder("id,plot_id,tree_number,timestamp,dbh_cm,truth_cm,sigma_mm,position,confidence,method,capture_mode,truth_source,time_source,measurement_id\r\n")
+        val stems = StringBuilder("id,plot_id,tree_number,timestamp,dbh_cm,truth_cm,sigma_mm,position,confidence,method,capture_mode,truth_source,time_source,measurement_id,note\r\n")
         for (e in entries.filter { it.kind == MeasureKind.DBH }) {
             stems.append(
                 listOf(
@@ -175,14 +214,14 @@ object QuickMeasureExport {
                     e.position?.raw ?: "", e.confidenceRaw, e.method,
                     e.captureMode ?: "",
                     e.truthRecordedSource ?: "",
-                    e.timeRecordedSource,e.measurementId ?: "",
+                    e.timeRecordedSource,e.measurementId ?: "", e.note ?: "",
                 ).joinToString(",") { csv(it) }
             ).append("\r\n")
         }
 
         // -- Heights.csv (per Height) --
-        // "truth_source" then "time_source" appended LAST — see Stems.csv.
-        val heights = StringBuilder("id,plot_id,tree_number,timestamp,height_m,truth_m,sigma_m,confidence,method,truth_source,time_source,measurement_id\r\n")
+        // `note` trails the existing columns — see Stems.csv.
+        val heights = StringBuilder("id,plot_id,tree_number,timestamp,height_m,truth_m,sigma_m,confidence,method,truth_source,time_source,measurement_id,note\r\n")
         for (e in entries.filter { it.kind == MeasureKind.HEIGHT }) {
             heights.append(
                 listOf(
@@ -192,7 +231,7 @@ object QuickMeasureExport {
                     e.sigma?.let { fmt(it) } ?: "",
                     e.confidenceRaw, e.method,
                     e.truthRecordedSource ?: "",
-                    e.timeRecordedSource,e.measurementId ?: "",
+                    e.timeRecordedSource,e.measurementId ?: "", e.note ?: "",
                 ).joinToString(",") { csv(it) }
             ).append("\r\n")
         }
@@ -200,28 +239,23 @@ object QuickMeasureExport {
         // -- Calculations.csv (per-plot summary) --
         val calcs = StringBuilder("plot_id,plot,trees,ba_per_acre_ft2,tpa,qmd_cm,mean_h_m,total_bf,bf_per_acre,log_rule\r\n")
         for (p in plots) {
-            val plotEntries = entries.filter { it.plotID == p.id }
-            if (plotEntries.isEmpty()) continue
-            val byTree = plotEntries.groupBy { it.treeNumber ?: -1 }
-            val dbhTrees = byTree.mapNotNull { (_, group) ->
-                val dbh = group.firstOrNull { it.kind == MeasureKind.DBH }?.value ?: return@mapNotNull null
-                val h = group.firstOrNull { it.kind == MeasureKind.HEIGHT }?.value
-                dbh to h
-            }
-            if (dbhTrees.isEmpty()) continue
-            val acres = maxOf(p.acres ?: 0.1, 0.05)
-            val baFt2 = dbhTrees.sumOf { (dbh, _) ->
+            val plotEntries = byPlot[p.id] ?: continue
+            val plotTrees = QuickPlotAggregation.numberedTrees(plotEntries)
+            val dbhTrees = plotTrees.mapNotNull { it.dbhCm }
+            val meanHeight = QuickPlotAggregation.meanHeight(plotTrees)
+            if (dbhTrees.isEmpty() && meanHeight == null) continue
+            val acres = QuickPlotAggregation.resolvedArea(p, plotEntries).first
+            val baFt2 = dbhTrees.sumOf { dbh ->
                 val inches = dbh / 2.54
                 0.005454 * inches * inches
             }
             val baPerAcre = baFt2 / acres
             val tpa = dbhTrees.size / acres
-            val qmd = sqrt(dbhTrees.sumOf { it.first * it.first } / dbhTrees.size)
-            val heightsM = dbhTrees.mapNotNull { it.second }
-            val meanH = if (heightsM.isEmpty()) "" else String.format(Locale.US, "%.2f", heightsM.sum() / heightsM.size)
+            val qmd = if (dbhTrees.isEmpty()) null else sqrt(dbhTrees.sumOf { it * it } / dbhTrees.size)
             var bfTotal = 0.0
-            if (includeBoardFeet) for ((dbh, hOpt) in dbhTrees) {
-                val h = hOpt ?: continue
+            if (includeBoardFeet) for (tree in plotTrees) {
+                val dbh = tree.dbhCm ?: continue
+                val h = tree.heightM ?: continue
                 val bf = VolumeConversion.boardFeet(dbh, h, logRule) ?: continue
                 bfTotal += bf
             }
@@ -231,8 +265,8 @@ object QuickMeasureExport {
                     p.id.toString(), p.name, dbhTrees.size.toString(),
                     String.format(Locale.US, "%.1f", baPerAcre),
                     String.format(Locale.US, "%.1f", tpa),
-                    String.format(Locale.US, "%.2f", qmd),
-                    meanH,
+                    qmd?.let { String.format(Locale.US, "%.2f", it) } ?: "",
+                    meanHeight?.let { String.format(Locale.US, "%.2f", it) } ?: "",
                     if (bfTotal > 0) String.format(Locale.US, "%.0f", bfTotal) else "",
                     bfPerAcre, if (includeBoardFeet) logRule.name.lowercase() else "",
                 ).joinToString(",") { csv(it) }

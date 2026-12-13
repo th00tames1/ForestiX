@@ -16,6 +16,27 @@ public enum DurableJSONLAppend {
             let handle = try FileHandle(forWritingTo: url); defer { try? handle.close() }
             try handle.synchronize(); return
         }
+        var record = line; record.append(10)
+        do { try DurableFileAppend.appendRecord(record, toExisting: url) }
+        catch DurableFileAppend.WriteError.incompleteExistingTail { throw WriteError.incompleteExistingTail }
+    }
+}
+
+/// A newline-terminated record appended without replacing previous bytes.
+/// The caller serializes its writes to the destination. Unlike JSON Lines,
+/// CSV may have embedded newlines in quoted fields.
+public enum DurableFileAppend {
+    public enum WriteError: Error { case incompleteExistingTail, invalidRecord }
+
+    public static func appendRecord(_ record: Data, toExisting url: URL) throws {
+        try appendRecord(record, toExisting: url) { handle, bytes in
+            try handle.write(contentsOf: bytes)
+        }
+    }
+
+    static func appendRecord(_ record: Data, toExisting url: URL,
+                             write: (FileHandle, Data) throws -> Void) throws {
+        guard record.count > 1, record.last == 10 else { throw WriteError.invalidRecord }
         let handle = try FileHandle(forUpdating: url); defer { try? handle.close() }
         let offset = try handle.seekToEnd()
         if offset > 0 {
@@ -23,8 +44,7 @@ public enum DurableJSONLAppend {
             guard try handle.read(upToCount: 1) == Data([10]) else { throw WriteError.incompleteExistingTail }
         }
         try handle.seek(toOffset: offset)
-        var data = line; data.append(10)
-        do { try handle.write(contentsOf: data); try handle.synchronize() }
+        do { try write(handle, record); try handle.synchronize() }
         catch {
             try? handle.truncate(atOffset: offset); try? handle.synchronize()
             throw error

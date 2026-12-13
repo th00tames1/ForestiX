@@ -60,6 +60,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -234,14 +235,7 @@ private const val GUIDE_LINE_LEVEL_BAND_DEG = 1.5f
 /// detector in the preview loop.
 private const val PREVIEW_MISS_RESET = 7
 
-/// FIELD REPORT 15 — how long the screen aims without producing a single
-/// fit before it stops repeating "align and hold steady" and says what to
-/// do instead. ARCore's depth wants parallax, and whether it gets any is
-/// dominated by how far the cruiser is standing from the stem; the cruiser
-/// found that a gentle sway or a step in/out clears it, but nothing on
-/// screen said so. Two seconds is long enough that a normal acquisition
-/// never trips it and short enough to answer someone who is already
-/// wondering why the number won't come up.
+/// Allow normal depth acquisition before offering the one-time motion icon.
 private const val ACQUISITION_STALL_MS = 2_000L
 
 /// The tap-depth window `DBHEstimator.livePreview` will produce a lock in.
@@ -368,8 +362,8 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
     // Seeded from the chooser's species control when it was used, so the
     // details chip already reads the species the cruiser picked at the tree.
     var metaSpecies by remember { mutableStateOf(pendingLock?.speciesCode) }
-    var metaDamage by remember { mutableStateOf<List<String>>(emptyList()) }
-    var metaNote by remember { mutableStateOf("") }
+    var metaDamage by remember { mutableStateOf(pendingLock?.initialDamageCodes.orEmpty()) }
+    var metaNote by remember { mutableStateOf(pendingLock?.initialNote.orEmpty()) }
     var showMetadata by remember { mutableStateOf(false) }
     // Developer-mode research capture: the tape-measured true diameter, AS
     // TYPED. The unit is `truthUnit` below, never assumed — the field used to
@@ -713,7 +707,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                 liveStemMask = liveMaskPreview.update(null, started)
                 liveStemGuideExtent = liveMaskPreview.guideExtent
                 if (liveStemMask == null) { liveMaskFrame = null; liveAIRecordSource = null; liveMaskInferenceId = null }
-                autoAlignmentMessage = liveMaskPreview.guidance(false)
+                autoAlignmentMessage = liveMaskPreview.guidance()
                 delay(LiveAutoCadence.IDLE_MILLIS); continue
             }
             autoAlignmentBusy = true
@@ -777,8 +771,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                         boundaryInferenceId = inferenceId; boundaryAIRecordSource = latestAIRecordSource
                     }
                 }
-                // The ordinary depth loop below reports readiness, not AI confidence.
-                if (!liveAutoHasBracket(now)) autoAlignmentMessage = liveMaskPreview.guidance(false)
+                autoAlignmentMessage = liveMaskPreview.guidance()
             } else {
                 liveStemMask = liveMaskPreview.update(null, now)
                 liveStemGuideExtent = liveMaskPreview.guideExtent
@@ -1416,7 +1409,9 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
     // ADJUST live estimate: the handle span (view px → depth px via the
     // frame's own view↔depth affine) + the median depth inside the bracket
     // at the guide row, refreshed on the same cadence as the auto preview.
-    LaunchedEffect(stage, adjustMode, segmentationDroveTheBracket, depthBlocked, resumed) {
+    val bracketNeedsDepthHistory = DbhDepthReadiness.requiresTemporalGate(
+        segmentationDroveTheBracket && stationShutter == null, settings.dbhCaptureMode.frameCount(settings.developerMode))
+    LaunchedEffect(stage, adjustMode, segmentationDroveTheBracket, depthBlocked, resumed, bracketNeedsDepthHistory) {
         if (adjustMode || segmentationDroveTheBracket) {
             acquisitionStalled = false
             depthSilent = false
@@ -1455,7 +1450,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                 // The exact un-smoothed distance selected by the existing
                 // Auto/Adjust estimate, before UI settling/readiness copies.
                 measuredRangeGuidance.observe(f,spatialPreview,SystemClock.elapsedRealtime()/1000.0,bracketed=true)
-                adjustPreview = if(spatialPreview?.locked==true) {
+                adjustPreview = if(bracketNeedsDepthHistory && spatialPreview?.locked==true) {
                     val geometry=DBHEstimator.bracketDepthGeometry(f,adjustLeftFrac*w,adjustRightFrac*w,cy)
                     val readiness=geometry?.let{depthReadiness.observe(f,it.axis,it.leftFraction,it.rightFraction)}
                     if(readiness?.ready==true)spatialPreview else spatialPreview.copy(locked=false,depthRejection=DbhDepthReadiness.WAIT_MESSAGE)
@@ -1516,10 +1511,6 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                 adjustPreview = null; adjustShown = null; adjustHeld = null
                 adjustHeldAt = 0L; bracketTwoSurfaces = false
             }
-            if (segmentationDroveTheBracket && liveStemMask != null) {
-                autoAlignmentMessage = liveMaskPreview.guidance(
-                    liveAutoHasBracket() && !depthSilent && adjustPreview?.locked == true)
-            }
             if (!depthSilent && adjustPreview?.locked == true) lastLockAt = nowMs
             // Same rule as the auto loop — a refusal outlives its own truth
             // the moment the bracket resolves.
@@ -1532,27 +1523,41 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
     val useBracketForDepth = adjustMode || segmentationDroveTheBracket
     val groundPlacementActive = bhGuide.stage == BreastHeightGuide.Stage.AIMING &&
         stage == Stage.AIMING && !manualOpen && !depthBlocked && !hidingChromeForCapture
-    val depthGuidanceActive = stage == Stage.AIMING && !manualOpen && !groundPlacementActive &&
+    val depthGuidanceActive = resumed && stage == Stage.AIMING && !manualOpen && !groundPlacementActive &&
         !depthBlocked && controller.supportsDepth && !hidingChromeForCapture
-    // Initial acquisition help only. Latch for the screen lifetime, not for a
-    // particular tree, Auto/Adjust selection or retake. Hide on the ready tick
-    // itself, before the effect commits the latch. Never accept a stale fit.
-    var initialDepthAcquired by remember { mutableStateOf(false) }
-    val depthLockedNow = if (useBracketForDepth) adjustPreview?.locked == true else preview?.locked == true
-    val acquiredNow = hasAcquiredInitialDepth(initialDepthAcquired, depthGuidanceActive, depthLockedNow, depthSilent)
-    LaunchedEffect(acquiredNow) {
-        if (acquiredNow) initialDepthAcquired = true
+    val locked = stage == Stage.AIMING && preview?.locked == true
+    // The same inputs as the readout, including the held Adjust value.
+    val liveValuePreview = if (useBracketForDepth) adjustShown else preview
+    val liveValueLocked = if (useBracketForDepth) adjustPreview?.locked == true else locked
+    val liveReadoutActive = if (stationShutter != null) {
+        !depthBlocked && !adjustMode && segmentationOn
+    } else {
+        stage == Stage.AIMING && !manualOpen && !depthBlocked && !hidingChromeForCapture
     }
-    val showDepthMotionHint = shouldShowDepthMotionHint(
+    val diameterVisible = liveReadoutActive && liveValueLocked && liveValuePreview != null
+    var depthHintPhase by remember { mutableStateOf(DepthMotionHintPhase.PENDING) }
+    val nextDepthHintPhase = depthHintPhase.update(
         active = depthGuidanceActive,
         stalled = acquisitionStalled,
         depthSilent = depthSilent,
-        locked = depthLockedNow,
+        locked = liveValueLocked,
+        diameterVisible = diameterVisible,
         specificError = if (useBracketForDepth) bracketTwoSurfaces && adjustShown == null
             else preview?.edgesClipped == true,
         failure = failure != null || captureRefusal != null,
-        initialDepthAcquired = acquiredNow,
     )
+    SideEffect {
+        if (depthHintPhase != DepthMotionHintPhase.DISMISSED) depthHintPhase = nextDepthHintPhase
+    }
+    val showDepthMotionHint = nextDepthHintPhase == DepthMotionHintPhase.SHOWING
+    LaunchedEffect(showDepthMotionHint) {
+        if (showDepthMotionHint) {
+            delay(DEPTH_MOTION_HINT_DURATION_MS.toLong())
+            depthHintPhase = DepthMotionHintPhase.DISMISSED
+        }
+    }
+    // Passive depth warm-up is quiet. Refusing a capture still explains why.
+    val liveBracketWarning = adjustPreview?.depthRejection?.takeUnless { it == DbhDepthReadiness.WAIT_MESSAGE }
     val scanHintKey = if (stage == Stage.AIMING && !manualOpen && !showDepthMotionHint &&
         bhGuide.stage != BreastHeightGuide.Stage.AIMING) {
         if (segmentationOn && !adjustMode) "dbh.auto" else "dbh.adjust"
@@ -1598,13 +1603,8 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
 
     // Live history is metadata only. Every committed result still consumes
     // exactly the requested frames, with no temporal median/substitution.
-    fun qualifyCapturedFrames(frames:ArrayList<ArDepthFrame>,axis:GuideAxis,left:Double,right:Double):Boolean {
-        var admitted=true
-        for(i in frames.indices){
-            val decision=depthReadiness.observe(frames[i],axis,left,right)
-            frames[i]=frames[i].withDepthReadiness(decision)
-            if(!decision.ready)admitted=false
-        }
+    fun qualifyCapturedFrames(frames:ArrayList<ArDepthFrame>,axis:GuideAxis,left:Double,right:Double,isAuto:Boolean=false):Boolean {
+        val admitted=depthReadiness.admitCaptureWindow(frames,axis,left,right,isAuto)
         if(!admitted)lastCaptureFailure=DbhDepthReadiness.WAIT_MESSAGE
         return admitted
     }
@@ -1909,7 +1909,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                 ai=ai.copy(boundaryApplied=true)
                 val frames=captureDepthFrames(input.depth)
                 if(frames.size!=captureFrameTotal)error("Not enough fresh depth frames. Retry capture.")
-                val depthReady=qualifyCapturedFrames(frames,geometry.axis,geometry.leftFraction,geometry.rightFraction)
+                val depthReady=qualifyCapturedFrames(frames,geometry.axis,geometry.leftFraction,geometry.rightFraction,isAuto=true)
                 readinessSnapshot=frames.first()
                 if(!depthReady)error(DbhDepthReadiness.WAIT_MESSAGE)
                 if(!fieldCapture.continueCapture())error("Survey settings changed. Retry capture.")
@@ -2498,7 +2498,6 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
         }
     }
 
-    val locked = stage == Stage.AIMING && preview?.locked == true
 
     // Shared by the right-hand button and the heat-reduction timeout.
     fun enterAdjustMode() {
@@ -3214,8 +3213,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
         if(stationShutter!=null && !depthBlocked){
             stationShutter {
                 if(!adjustMode && segmentationOn)DbhLiveValueSlot {
-                    if(segmentationDroveTheBracket)LivePreviewBadge(adjustShown,adjustPreview?.locked==true,settings.unitSystem)
-                    else LivePreviewBadge(preview,locked,settings.unitSystem)
+                    LivePreviewBadge(liveValuePreview, liveValueLocked, settings.unitSystem)
                 }
             }
         } else if (stage == Stage.AIMING && !depthBlocked && !hidingChromeForCapture && !manualOpen) {
@@ -3267,13 +3265,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                         // WHAT THE SHUTTER WILL STORE, not what the other loop
                         // happens to be computing. A segmentation-driven bracket
                         // uses the same preview as captureAdjust().
-                        if (adjustMode || segmentationDroveTheBracket) {
-                            // Hold only the displayed value, never the fit lock.
-                            LivePreviewBadge(
-                                adjustShown, adjustPreview?.locked == true, settings.unitSystem)
-                        } else {
-                            LivePreviewBadge(preview, locked, settings.unitSystem)
-                        }
+                        LivePreviewBadge(liveValuePreview, liveValueLocked, settings.unitSystem)
                     }
                 },
                 above = aboveBottomBlock,
@@ -3296,16 +3288,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                     // The animated icon replaces the no-depth-lock text.
                     showDepthMotionHint -> null
                     segmentationOn && !adjustMode -> if (showScanHint) "Keep the trunk in view, then tap +." else null
-                    // FIELD REPORT 15, the stuck case: depth delivery has
-                    // stopped outright and has been down long enough to
-                    // stall. Every line below reads `preview` /
-                    // `adjustPreview`, which the loops froze at whatever the
-                    // last frame said — a stale "hold steady, then tap +"
-                    // over a dead screen, or bracket advice for a bracket
-                    // that is no longer being evaluated. The hint is the only
-                    // sentence that is still true, so it goes first. (iOS
-                    // reaches the same place by clearing the stale strip line
-                    // from its stall ticker.)
+                    // Don't quote a stale preview during a depth outage.
                     depthSilent && acquisitionStalled -> null
                     // ADJUST keeps the standard aligning/armed copy
                     // (iOS statusText parity): armed as soon as a
@@ -3320,13 +3303,10 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                         // and this stays quiet: a sentence for every one-tick
                         // excursion would flicker exactly as badly as the
                         // number used to.
-                        if(adjustPreview?.depthRejection!=null)adjustPreview?.depthRejection
+                        if (liveBracketWarning != null) liveBracketWarning
                         else if (bracketTwoSurfaces && adjustShown == null) BRACKET_TWO_SURFACES
                         else if (adjustPreview?.locked == true) if (showScanHint) "Hold steady, then tap + to capture." else null
-                        // Field report 15 — the bracket has been up for
-                        // seconds with no depth behind it. Say what clears
-                        // it instead of repeating "hold steady", which is
-                        // the one thing that does not.
+                        // No persistent prompt if the bracket is still waiting for depth.
                         else if (acquisitionStalled) null
                         else if (showScanHint) "Align the guide to the trunk's uphill side; hold steady." else null
                     locked -> if (showScanHint) "Hold steady, then tap + to capture." else null

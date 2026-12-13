@@ -12,7 +12,7 @@ class DbhDepthReadinessTest {
     }
     private fun input(t:Long=0,info:Long=t,z:Double=1.2,tx:Double=0.0,ty:Double=0.0,tz:Double=0.0,
                       yaw:Double=0.0,scale:Double=1.0,score:Int=255,radius:Double=.075,
-                      support:(Int)->Boolean={true}):Input {
+                      depthAge:Long=0,support:(Int)->Boolean={true}):Input {
         val w=160;val h=41;val f=180.0;val cx=80.0;val cy=20.0
         // World cylinder centre (0,0,z); camera rotates around +Y.
         val dx=-tx;val dz=z-tz;val px=cos(yaw)*dx-sin(yaw)*dz;val pz=sin(yaw)*dx+cos(yaw)*dz
@@ -25,10 +25,33 @@ class DbhDepthReadinessTest {
             if(d<0)0 else (((b-sqrt(d))/a)*scale*1000).roundToInt().toShort()
         }
         return Input(ArDepthFrame(w,h,FloatArray(w*h){2f},ByteArray(w*h){2},f,f,cx,cy,pose,
-            frameTimestampNanos=start+t,rawDepthEvidence=DbhRawDepthEvidence(w,h,raw,ByteArray(w*h){if(support(it%w))score.toByte()else 0},
+            frameTimestampNanos=start+t,depthAgeNanos=depthAge,rawDepthEvidence=DbhRawDepthEvidence(w,h,raw,ByteArray(w*h){if(support(it%w))score.toByte()else 0},
                 start+info,start+t,start+t),depthInputPolicy=DbhMeasurementDepth.RAW_RAY),left/w,right/w)
     }
     private fun settle(r:DbhDepthReadiness){assertFalse(input().read(r).ready);assertTrue(input(t=150_000_000).read(r).ready)}
+    @Test fun singleFrameAutoMeasuresImmediatelyWithoutWaitingForAnotherDepthUpdate(){
+        val raw=input();val axis=GuideAxis.Row(20)
+        val adjust=arrayListOf(raw.frame)
+        assertFalse(DbhDepthReadiness().admitCaptureWindow(adjust,axis,raw.left,raw.right,isAuto=false))
+        val auto=arrayListOf(raw.frame)
+        assertTrue(DbhDepthReadiness().admitCaptureWindow(auto,axis,raw.left,raw.right,isAuto=true))
+        assertSame(raw.frame.rawDepthEvidence,auto.single().rawDepthEvidence)
+        assertEquals(raw.frame.frameTimestampNanos,auto.single().frameTimestampNanos)
+        assertEquals(DbhDepthReadiness.SINGLE_AUTO_POLICY, auto.single().depthDiagnostics["readiness_policy"])
+        val result=DBHEstimator.bracketChordEstimate(auto,axis,raw.left,raw.right,ProjectCalibration.identity)!!
+        assertEquals(15.0f,result.diameterCm,.15f)
+        assertEquals(ConfidenceTier.YELLOW,result.confidence)
+        assertTrue(DbhDepthReadiness.requiresTemporalGate(isAuto=true,frameCount=5))
+    }
+    @Test fun singleFrameAutoStillRejectsMissingStaleOutOfRangeAndImplausibleDepth(){
+        val axis=GuideAxis.Row(20)
+        for(raw in listOf(input(score=0),input(depthAge=501_000_000),input(z=.42),input(z=5.7),input(z=4.65,radius=1.65))){
+            val auto=arrayListOf(raw.frame)
+            assertTrue(DbhDepthReadiness().admitCaptureWindow(auto,axis,raw.left,raw.right,isAuto=true))
+            val result=DBHEstimator.bracketChordEstimate(auto,axis,raw.left,raw.right,ProjectCalibration.identity)
+            assertTrue("Invalid evidence must not become a result: $result",result==null||result.confidence==ConfidenceTier.RED)
+        }
+    }
     @Test fun actualNewInformationAndShortStableSpanUnlock(){
         val r=DbhDepthReadiness();assertEquals("waiting_new_information",input().read(r).status)
         val p=input(t=150_000_000).read(r);assertTrue(p.ready);assertTrue(p.newInformation);assertEquals(2,p.independentSamples)

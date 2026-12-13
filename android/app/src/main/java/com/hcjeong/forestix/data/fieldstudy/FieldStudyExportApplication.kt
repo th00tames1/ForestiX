@@ -1,11 +1,11 @@
 package com.hcjeong.forestix.data.fieldstudy
 
 import android.content.Context
-import androidx.core.content.FileProvider
 import com.hcjeong.forestix.AppEnvironment
 import com.hcjeong.forestix.data.EntryRow
 import com.hcjeong.forestix.data.PlotRow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import java.io.File
@@ -27,12 +27,13 @@ object FieldStudyExportApplication {
                 "inventory-trees-android.json" to JsonArray(inventory.map(FieldInventoryTreeJSON::encode)).toString().toByteArray(Charsets.UTF_8),
                 "species-catalog.json" to JsonArray(env.speciesCatalog.state.value.records.map { it.json() }).toString().toByteArray(Charsets.UTF_8))
             val log=File(context.filesDir,"forestix_research_log.csv");val files=if(log.exists())listOf("research-log-original.csv" to log)else emptyList()
-            FieldStudyExport.build(env.fieldStudy.archive,File(context.filesDir,"raw-captures"),results,payloads,File(context.cacheDir,"Exports/FieldStudy"),applicationFiles=files,
-                applicationDirectories=listOf("measure-photos" to File(context.filesDir,"measure-photos"),
-                    com.hcjeong.forestix.sensors.DbhDistanceSeries.DIRECTORY.let{it to File(context.filesDir,it)}))
+            runInterruptible {
+                FieldStudyExport.build(env.fieldStudy.archive,File(context.filesDir,"raw-captures"),results,payloads,File(context.cacheDir,"Exports/FieldStudy"),applicationFiles=files,
+                    applicationDirectories=listOf("measure-photos" to File(context.filesDir,"measure-photos"),
+                        com.hcjeong.forestix.sensors.DbhDistanceSeries.DIRECTORY.let{it to File(context.filesDir,it)}))
+            }
         }
     }
-    fun uri(context:Context,artifact:FieldStudyExportArtifact)=FileProvider.getUriForFile(context,"${context.packageName}.fileprovider",artifact.file)
     private fun json(fields:Map<String,Any?>)=JsonObject(fields.mapValues{(_,v)->when(v){null->JsonNull;is Boolean->JsonPrimitive(v);is Number->JsonPrimitive(v);else->JsonPrimitive(v.toString())}})
     internal fun entryJson(e:EntryRow)=json(linkedMapOf(
         "id" to e.id,"kind" to e.kind,"value" to e.value,"secondaryValue" to e.secondaryValue,"sigma" to e.sigma,"confidenceRaw" to e.confidenceRaw,"method" to e.method,"createdAt" to e.createdAt,

@@ -1,16 +1,8 @@
 // Spec §4.4 HeightScan state machine + §5.3 screen contract. Records the
 // anchor pose (tree base), walks the cruiser out while streaming d_h
-// live, captures α_top and α_base as the ±200 ms median elevation of the
-// tracked camera pose (REQ-HGT-004), then hands the tuple to
-// HeightEstimator.
-//
-// Cross-platform: on iOS the view model drives a real ARKit session and
-// samples the sighting angle from its camera pose, the same quantity
-// Android reads from the ARCore pose; on macOS (for swift test /
-// previews) the session is a no-op stub and the state machine is
-// exercised via `preview(state:result:)` + direct injection through
-// `captureTop/captureBase(pitchRad:at:)` overloads that bypass the
-// sample buffer.
+// live, captures α_top and α_base from one screen-centre ray per tap,
+// then hands the tuple to HeightEstimator. Tests inject shutter snapshots
+// directly rather than depending on ARKit.
 
 import Foundation
 import Combine
@@ -175,11 +167,6 @@ public final class HeightScanViewModel: ObservableObject {
     // MARK: - Dependencies
 
     public let session: ARKitSessionManager
-    public let pitchBuffer: IMUPitchBuffer
-    /// Retained for construction-site compatibility only: the sighting
-    /// angle is read from the camera pose (`samplePoseElevation`), so this
-    /// service is never started.
-    public let motion: IMUMotionService
     public let calibration: ProjectCalibration
 
     // MARK: - Captured state
@@ -294,8 +281,7 @@ public final class HeightScanViewModel: ObservableObject {
     private var topAimedOffset: SIMD3<Float>?
     private var baseAimedOffset: SIMD3<Float>?
 
-    /// Last sample count folded into α_top / α_base for diagnostics
-    /// (REQ-HGT-004: "sample count logged").
+    /// Live diagnostics: one shutter frame per successful sighting.
     @Published public private(set) var alphaTopSampleCount: Int = 0
     @Published public private(set) var alphaBaseSampleCount: Int = 0
 
@@ -390,18 +376,13 @@ public final class HeightScanViewModel: ObservableObject {
 
     public init(
         calibration: ProjectCalibration,
-        session: ARKitSessionManager? = nil,
-        pitchBuffer: IMUPitchBuffer? = nil,
-        motion: IMUMotionService? = nil
+        session: ARKitSessionManager? = nil
     ) {
         self.calibration = calibration
         // Default to the APP-SHARED session (field round 8): one ARKit
         // world frame across all measure screens, so the sampling-plot
         // anchor placed elsewhere renders here too.
         self.session = session ?? .shared
-        let buffer = pitchBuffer ?? IMUPitchBuffer()
-        self.pitchBuffer = buffer
-        self.motion = motion ?? IMUMotionService(buffer: buffer)
     }
 
     // MARK: - Lifecycle
@@ -457,7 +438,6 @@ public final class HeightScanViewModel: ObservableObject {
                 let usable = self.observeWalkIntegrity(frame: frame)
                 self.collectPoseSampleIfNeeded(frame)
                 guard usable else { return }
-                self.samplePoseElevation(frame)
                 guard self.state == .walking else { return }
                 // No usable camera pose (ARKit reports `.notAvailable`): HOLD
                 // the walk readouts rather than recomputing them from a
@@ -677,45 +657,6 @@ public final class HeightScanViewModel: ObservableObject {
         recordPoseSamples.append((tMs: tMs, pose: frame.cameraPoseWorld))
     }
 
-    /// The sighting angle (REQ-HGT-004): the elevation of the camera's
-    /// forward axis above the gravity-aligned horizon, read from the tracked
-    /// ARKit pose on every depth frame and pushed into `pitchBuffer`, so the
-    /// base and top taps take a ±200 ms median of it. Android's
-    /// `cameraForwardElevationRad()` is the same quantity from the ARCore
-    /// pose: both platforms aim the ray through the on-screen reticle and
-    /// measure that ray. Sampled only while the pose is tracked, for the
-    /// same reason the walk readout is — an untracked transform is not a
-    /// direction ARKit stands behind.
-    private func samplePoseElevation(_ frame: ARDepthFrame) {
-        guard trackingLive,
-              HeightSampleFreshness.isRecent(ageSeconds: nowForPitchBuffer() - frame.timestamp) else { return }
-        let c2 = frame.cameraPoseWorld.columns.2
-        let fwd = SIMD3<Float>(-c2.x, -c2.y, -c2.z)
-        let horiz = (fwd.x * fwd.x + fwd.z * fwd.z).squareRoot()
-        let elevation = Double(atan2(fwd.y, horiz))
-        guard elevation.isFinite else { return }
-        pitchBuffer.append(timestamp: frame.timestamp,
-                           pitchRad: elevation)
-    }
-
-    /// Retain the base-aim depth frame + reference RGB for the raw-capture
-    /// bundle (developer mode only). Grabbed at the base tap so the stored
-    /// aim frame matches the pitch the tangent method used.
-    private func retainBaseAimFrame() {
-        guard rawCaptureEnabled else { return }
-        recordBaseFrame = session.latestDepthFrame
-        let image = session.currentCameraImageJPEGSnapshot()
-        recordBaseJPEG = image?.data; recordBaseImageMetadata = image?.metadata
-    }
-
-    /// Retain the top-aim depth frame + reference RGB (developer mode only).
-    private func retainTopAimFrame() {
-        guard rawCaptureEnabled else { return }
-        recordTopFrame = session.latestDepthFrame
-        let image = session.currentCameraImageJPEGSnapshot()
-        recordTopJPEG = image?.data; recordTopImageMetadata = image?.metadata
-    }
-
     /// Read the current ARKit camera translation in world space. Falls
     /// back through two sources in order:
     ///   1. `session.currentCameraWorldPosition` — published on every
@@ -730,30 +671,21 @@ public final class HeightScanViewModel: ObservableObject {
     /// frame that is being re-fitted and will jump. `.limited` for the other
     /// two reasons still returns a position: it is degraded, not absent, and
     /// it covers most of a real walk-off under canopy.
-    private func currentCameraTranslation(matchTrunkAnchor: Bool = false) -> SIMD3<Float>? {
+    private func currentCameraTranslation() -> SIMD3<Float>? {
         guard session.trackingStatus != .notAvailable,
               !session.isRelocalizing else { return nil }
-        func matchAnchor(at timestamp: TimeInterval) -> Bool {
-            guard matchTrunkAnchor else { return true }
-            guard let id = trunkAnchorID else { return anchorPointWorld != nil }
-            guard let anchor = session.heightReference(id: id, timestamp: timestamp),
-                  anchor.x.isFinite, anchor.y.isFinite, anchor.z.isFinite else { return false }
-            if anchorPointWorld != anchor { anchorPointWorld = anchor }
-            return true
-        }
-        let now = nowForPitchBuffer()
+        let now = ProcessInfo.processInfo.systemUptime
         if let p = session.currentCameraWorldPosition,
            let timestamp = session.cameraPositionTimestamp,
            HeightSampleFreshness.isRecent(ageSeconds: now - timestamp),
-           p.x.isFinite, p.y.isFinite, p.z.isFinite, matchAnchor(at: timestamp) {
+           p.x.isFinite, p.y.isFinite, p.z.isFinite {
             return p
         }
         if let frame = session.latestDepthFrame,
            HeightSampleFreshness.isRecent(ageSeconds: now - frame.timestamp) {
             let c = frame.cameraPoseWorld.columns.3
             guard c.x.isFinite, c.y.isFinite, c.z.isFinite else { return nil }
-            let p = SIMD3<Float>(c.x, c.y, c.z)
-            return matchAnchor(at: frame.timestamp) ? p : nil
+            return SIMD3<Float>(c.x, c.y, c.z)
         }
         return nil
     }
@@ -791,6 +723,8 @@ public final class HeightScanViewModel: ObservableObject {
         aimDriftM = nil
         topAimedOffset = nil
         baseAimedOffset = nil
+        alphaBaseSampleCount = 0
+        alphaTopSampleCount = 0
         anchorFailureReason = nil
         // A fresh trunk starts a fresh integrity record — the previous tree's
         // dropout says nothing about this one.
@@ -867,72 +801,6 @@ public final class HeightScanViewModel: ObservableObject {
             updateLiveHint(standingPointWorld: standing)
         }
         state = .aimBaseArmed
-    }
-
-    /// Step (c) — Aim BASE tap (FIRST). α_base = median pitch over ±200 ms.
-    /// Locks the standing pose here (both angles must be measured from the
-    /// same spot — see §7.2). `aimedAtWorld` seeds the base marker.
-    public func captureBase(at tapTime: TimeInterval,
-                            standingPointWorld: SIMD3<Float>,
-                            aimedAtWorld: SIMD3<Float>? = nil) {
-        guard mayContinueFieldCapture() else { return }
-        guard state == .walking || state == .aimBaseArmed, anchorPointWorld != nil else { return }
-        guard let median = resilientMedianPitch(tapTime: tapTime) else {
-            anchorFailureReason = "A recent camera angle is required. Aim again, then tap +."
-            return
-        }
-        // A successful retry supersedes the earlier sighting refusal. Clear
-        // only after all guards pass; missing input must keep its warning.
-        anchorFailureReason = nil
-        alphaBaseRad = Float(median)
-        // The first tap after walking is the BASE sighting itself. No
-        // intermediate Continue tap and no automatic capture while moving.
-        updateLiveHint(standingPointWorld: standingPointWorld)
-        alphaBaseSampleCount = pitchBuffer.sampleCount(centeredOn: tapTime)
-        standingOffsetFromAnchor = anchorPointWorld.map { standingPointWorld - $0 }
-        baseAimedOffset = anchorPointWorld.map { a in
-            (aimedAtWorld ?? a) - a
-        }
-        recordBasePose = session.latestDepthFrame?.cameraPoseWorld ?? matrix_identity_float4x4
-        rawIMU?.mark("base",arTimestamp: tapTime,cameraPose: RawCaptureMatrix.flat(recordBasePose))
-        retainBaseAimFrame()
-        state = .aimTopArmed
-        rebuildSceneMarkers()
-    }
-
-    /// Step (d) — Aim TOP tap (SECOND). α_top = median pitch over ±200 ms.
-    /// Triggers estimation. `aimedAtWorld` seeds the top marker.
-    public func captureTop(at tapTime: TimeInterval,
-                           aimedAtWorld: SIMD3<Float>? = nil) {
-        guard mayContinueFieldCapture() else { return }
-        guard state == .aimTopArmed, anchorPointWorld != nil,
-              alphaBaseRad != nil, standingPointWorldAtAimTop != nil
-        else { return }
-        guard let median = resilientMedianPitch(tapTime: tapTime) else {
-            anchorFailureReason = "A recent camera angle is required. Aim again, then tap +."
-            return
-        }
-        anchorFailureReason = nil
-        alphaTopRad = Float(median)
-        alphaTopSampleCount = pitchBuffer.sampleCount(centeredOn: tapTime)
-        topAimedOffset = anchorPointWorld.map { a in
-            (aimedAtWorld ?? a) - a
-        }
-        recordTopPose = session.latestDepthFrame?.cameraPoseWorld ?? matrix_identity_float4x4
-        rawIMU?.mark("top",arTimestamp: tapTime,cameraPose: RawCaptureMatrix.flat(recordTopPose))
-        retainTopAimFrame()
-        compute()
-        rebuildSceneMarkers()
-    }
-
-    /// Tries the strict 400 ms window first (matches the spec), then
-    /// falls back to a wider 1200 ms window, then refuses. Never reuse an
-    /// old angle for a new sighting after tracking has stopped.
-    private func resilientMedianPitch(tapTime: TimeInterval) -> Double? {
-        if let m = pitchBuffer.medianPitch(centeredOn: tapTime) { return m }
-        if let m = pitchBuffer.medianPitch(centeredOn: tapTime,
-                                           windowMs: 1200) { return m }
-        return nil
     }
 
     /// Button-handler entry for the Anchor Here tap. The cruiser stands
@@ -1020,119 +888,86 @@ public final class HeightScanViewModel: ObservableObject {
         anchorFailureReason = nil
     }
 
-    /// Button-handler entry for Aim Top. Uses the current camera pose +
-    /// the current timestamp to drive the IMU median. `screenCenterHit`,
-    /// when non-nil, seeds the top-marker position.
-    ///
-    /// Timestamp MUST match the CMDeviceMotion clock — those samples are
-    /// stamped with `ProcessInfo.systemUptime` (seconds since boot), NOT
-    /// `Date().timeIntervalSinceReferenceDate` (seconds since 2001).
-    ///
-    /// Bails with a banner if the ARKit camera pose isn't available.
-    /// The previous `?? .zero` fallback would silently set the standing
-    /// point to the world origin — anchor.xz could be tens of metres
-    /// from the origin in any non-fresh session, which inflated d_h by
-    /// 10–100× and produced absurd heights (e.g. a desk at 2 m showing
-    /// up as 100 m+) instead of an honest "tracking not ready" message.
-    public func captureTopNow(screenCenterHit: SIMD3<Float>? = nil) {
-        guard mayContinueFieldCapture() else { return }
+    public func captureTopNow() {
+        captureTop(sighting: session.captureHeightReticleSighting(anchorID: trunkAnchorID, recordEvidence: rawCaptureEnabled))
+    }
+
+    func captureTop(sighting: @autoclosure () -> HeightReticleSighting?) {
+        guard mayContinueFieldCapture(), state == .aimTopArmed,
+              alphaBaseRad != nil, standingOffsetFromAnchor != nil else { return }
         let previousGeneration = resultGeneration
         defer {
             if previousGeneration == resultGeneration, let measurementId {
                 onFieldCaptureEvent?(.stageRefused(id: measurementId,stage: "top",reason: anchorFailureReason ?? "top_sighting_unavailable"))
             }
         }
-        // No trunk anchor left = no d_h, and d_h is the whole scale of H.
-        // Refusing here is the only honest branch; the stale anchor point
-        // would still produce a confident-looking number.
-        guard !anchorLost else {
-            anchorFailureReason = Self.anchorLostText
-            return
-        }
-        // HOW FAR THE INSTRUMENT MOVED between the two sightings.
-        //
-        // The §7.2 tangent formula assumes both angles were taken from ONE
-        // point: H = d_h(tan α_top − tan α_base). The standing pose is
-        // locked at the BASE aim and α_top is read from wherever the camera
-        // is now, so a cruiser who raises the phone or shifts a foot while
-        // finding the treetop measures a tree that does not exist. The error
-        // is roughly the vertical movement one-for-one, plus the horizontal
-        // movement scaled by (tree height / d_h) — at 10 m from a 20 m tree
-        // a 20 cm step is a 40 cm error, which is inside nothing this app
-        // claims. Measured here and RECORDED — on the reading, in the
-        // research CSV (`aim_drift_m`) and in the raw-capture manifest. It
-        // is no longer shown in the field: the cruiser asked for the panel
-        // warning to go, and the reading was never refused on it anyway.
-        // The number still has to exist, because the accuracy study carries
-        // it in the height error budget (median 0.31 m on iOS, ≈2.8 % of H).
-        //
-        // THE LIVE POSE IS REQUIRED, not merely nice to have — it used to be
-        // optional here, and only here, which is what let a relocalization
-        // between the two sightings through. α_top is the elevation of the
-        // tracked camera pose (the same quantity Android's
-        // `cameraForwardElevationRad()` reads) and is sampled only while
-        // tracking is live, but the tap itself must still refuse when the
-        // pose is gone — the base tap next door already does. And d_h lives
-        // in that frame: the standing
-        // point was locked at the base tap and is never re-fitted, so a re-fit
-        // in between rescales H by whatever it moved. Same sentence as the base
-        // tap and the anchor tap, and the same one Android shows.
-        guard let now = currentCameraTranslation(matchTrunkAnchor: true) else {
-            anchorFailureReason = Self.cameraNotReadyText
-            return
-        }
-        if [screenCenterHit,anchorPointWorld].compactMap({ $0 }).contains(where: {
-            MeasurementTargetRange.rejection(distanceMeters: simd_distance(now,$0)) != nil
-        }) {
-            anchorFailureReason = MeasurementTargetRange.tooCloseMessage(imperial: unitSystem == .imperial)
-            return
-        }
-        if let locked = standingPointWorldAtAimTop {
-            aimDriftM = simd_distance(locked, now)
-        } else {
-            aimDriftM = nil
-        }
-        captureTop(at: nowForPitchBuffer(),
-                   aimedAtWorld: screenCenterHit)
+        guard let (aim, anchor) = validatedReticleSighting(sighting) else { return }
+        if anchorPointWorld != anchor { anchorPointWorld = anchor }
+        guard let locked = standingPointWorldAtAimTop else { return }
+        anchorFailureReason = nil
+        alphaTopRad = aim.elevationRad
+        alphaTopSampleCount = 1
+        // Keep the distance locked at the base. Draw the marker from the top
+        // camera and log movement between aims without blocking the result.
+        aimDriftM = simd_distance(locked, aim.position)
+        let dh = horizontalDistance(from: locked, to: anchor)
+        topAimedOffset = aim.markerAtHorizontalDistance(dh).map { $0 - anchor }
+        recordTopPose = aim.cameraPoseWorld
+        rawIMU?.mark("top", arTimestamp: aim.timestamp, cameraPose: RawCaptureMatrix.flat(recordTopPose), note: "view_center")
+        recordTopFrame = aim.depth
+        recordTopJPEG = aim.jpeg?.data; recordTopImageMetadata = aim.jpeg?.metadata
+        compute()
+        rebuildSceneMarkers()
     }
 
-    /// Button-handler entry for Aim Base (the FIRST aim). Captures the
-    /// standing pose used for both angles. Same clock convention as
-    /// `captureTopNow()`.
-    public func captureBaseNow(screenCenterHit: SIMD3<Float>? = nil) {
-        guard mayContinueFieldCapture() else { return }
+    /// The first sighting after the walk locks the standing pose for both angles.
+    public func captureBaseNow() {
+        captureBase(sighting: session.captureHeightReticleSighting(anchorID: trunkAnchorID, recordEvidence: rawCaptureEnabled))
+    }
+
+    func captureBase(sighting: @autoclosure () -> HeightReticleSighting?) {
+        guard mayContinueFieldCapture(), state == .walking || state == .aimBaseArmed else { return }
         defer {
             if state == .walking || state == .aimBaseArmed, let measurementId {
                 onFieldCaptureEvent?(.stageRefused(id: measurementId,stage: "base",reason: anchorFailureReason ?? "base_sighting_unavailable"))
             }
         }
-        // Same live anchor and pose requirements as the top aim.
+        guard let (aim, anchor) = validatedReticleSighting(sighting) else { return }
+        if anchorPointWorld != anchor { anchorPointWorld = anchor }
+        anchorFailureReason = nil
+        alphaBaseRad = aim.elevationRad
+        alphaBaseSampleCount = 1
+        updateLiveHint(standingPointWorld: aim.position)
+        standingOffsetFromAnchor = aim.position - anchor
+        baseAimedOffset = aim.markerAtHorizontalDistance(dhMeters).map { $0 - anchor }
+        recordBasePose = aim.cameraPoseWorld
+        rawIMU?.mark("base", arTimestamp: aim.timestamp, cameraPose: RawCaptureMatrix.flat(recordBasePose), note: "view_center")
+        recordBaseFrame = aim.depth
+        recordBaseJPEG = aim.jpeg?.data; recordBaseImageMetadata = aim.jpeg?.metadata
+        state = .aimTopArmed
+        rebuildSceneMarkers()
+    }
+
+    private func validatedReticleSighting(_ getSighting: () -> HeightReticleSighting?) -> (HeightReticleSighting, SIMD3<Float>)? {
         guard !anchorLost else {
             anchorFailureReason = Self.anchorLostText
-            return
+            return nil
         }
-        guard let p = currentCameraTranslation(matchTrunkAnchor: true) else {
+        guard let sighting = getSighting(),
+              let anchor = sighting.trackedTrunk ?? (trunkAnchorID == nil ? anchorPointWorld : nil) else {
             anchorFailureReason = Self.cameraNotReadyText
-            return
+            return nil
         }
-        if [screenCenterHit,anchorPointWorld].compactMap({ $0 }).contains(where: {
-            MeasurementTargetRange.rejection(distanceMeters: simd_distance(p,$0)) != nil
-        }) {
+        // The canopy need not return a hit. Gate the same tracked trunk
+        // distance as Android, not the distance to a background surface.
+        if MeasurementTargetRange.rejection(distanceMeters: simd_distance(sighting.position, anchor)) != nil {
             anchorFailureReason = MeasurementTargetRange.tooCloseMessage(imperial: unitSystem == .imperial)
-            return
+            return nil
         }
-        captureBase(at: nowForPitchBuffer(),
-                    standingPointWorld: p,
-                    aimedAtWorld: screenCenterHit)
+        return (sighting, anchor)
     }
 
-    /// Monotonic clock matching `CMDeviceMotion.timestamp`. Keep one
-    /// source so every tap and every sample agree.
-    private func nowForPitchBuffer() -> TimeInterval {
-        ProcessInfo.processInfo.systemUptime
-    }
-
-    /// Test/preview hook: push α_base directly (FIRST), skipping the sample buffer.
+    /// Test/preview hook: inject α_base without an AR shutter frame.
     public func captureBaseDirect(alphaBaseRad: Float,
                                   standingPointWorld: SIMD3<Float>) {
         guard mayContinueFieldCapture() else { return }
@@ -1142,12 +977,11 @@ public final class HeightScanViewModel: ObservableObject {
         // absolute point would be testing a path the app no longer has.
         standingOffsetFromAnchor = anchorPointWorld.map { standingPointWorld - $0 }
         recordBasePose = session.latestDepthFrame?.cameraPoseWorld ?? matrix_identity_float4x4
-        retainBaseAimFrame()
         state = .aimTopArmed
         rebuildSceneMarkers()
     }
 
-    /// Test/preview hook: push α_top directly (SECOND), skipping the IMU.
+    /// Test/preview hook: inject α_top without an AR shutter frame.
     public func captureTopDirect(alphaTopRad: Float) {
         guard mayContinueFieldCapture() else { return }
         guard state == .aimTopArmed, anchorPointWorld != nil,
@@ -1155,7 +989,6 @@ public final class HeightScanViewModel: ObservableObject {
         else { return }
         self.alphaTopRad = alphaTopRad
         recordTopPose = session.latestDepthFrame?.cameraPoseWorld ?? matrix_identity_float4x4
-        retainTopAimFrame()
         compute()
         rebuildSceneMarkers()
     }
@@ -1371,10 +1204,17 @@ public final class HeightScanViewModel: ObservableObject {
         let topFrame = recordTopFrame
         let topJPEG = recordTopJPEG
         let baseImageMetadata = recordBaseImageMetadata; let topImageMetadata = recordTopImageMetadata
+        let angleSource = alphaBaseSampleCount == 1 && alphaTopSampleCount == 1 ? "view_center" : "camera_pose"
         let inertial = rawIMU?.finish()
         rawIMU = nil
         let anchorFrame = recordAnchorFrame, anchorJPEG = recordAnchorJPEG
         let anchorImageMetadata = recordAnchorImageMetadata
+        // Evidence is now owned by the immutable write payload, not the
+        // result screen. Do not retain large aim inputs while awaiting Accept.
+        recordAnchorFrame = nil; recordAnchorJPEG = nil; recordAnchorImageMetadata = nil
+        recordBaseFrame = nil; recordBaseJPEG = nil; recordBaseImageMetadata = nil
+        recordTopFrame = nil; recordTopJPEG = nil; recordTopImageMetadata = nil
+        recordPoseSamples.removeAll()
         rawObservationTask?.cancel(); rawObservationTask = nil
         session.setRawHeightEvidence(client: arClientID,enabled: false)
         guard let id = measurementId else { lastCaptureOutcome = .failed(reason: "measurement identity unavailable"); return }
@@ -1405,7 +1245,8 @@ public final class HeightScanViewModel: ObservableObject {
                 baseFrame: baseFrame, baseJPEG: baseJPEG,
                 topFrame: topFrame, topJPEG: topJPEG,baseImageMetadata: baseImageMetadata,
                 topImageMetadata: topImageMetadata,captureEvidence: captured,
-                inertial: inertial,anchorFrame: anchorFrame,anchorJPEG: anchorJPEG,anchorImageMetadata: anchorImageMetadata)
+                inertial: inertial,anchorFrame: anchorFrame,anchorJPEG: anchorJPEG,anchorImageMetadata: anchorImageMetadata,
+                heightAngleSource: angleSource)
             let proof = RawCaptureStore.loadManifest(id: id)?.captureEvidence
             await publish(outcome,proof?.replayValue,proof?.replayStatus)
         }
@@ -1461,24 +1302,22 @@ public final class HeightScanViewModel: ObservableObject {
         var markers = [sightingMarker(id: Self.anchorMarkerId, position: anchor,
                                       offset: .zero, color: SIMD4(1.00, 0.30, 0.30, 1.00))]
 
-        // Prefer the raycast hit if the host supplied one — that's the
-        // exact pixel the cruiser was pointing at. Otherwise compute a
-        // fallback position on the anchor's vertical axis at the
-        // α-derived height (still visible, just less pixel-accurate).
-        func sightingOffset(angle: Float?, hitOffset: SIMD3<Float>?) -> SIMD3<Float>? {
+        // A live sighting has a same-ray offset or no marker (e.g. a
+        // vertical ray). Only preview inputs lack a shutter ray by design.
+        func sightingOffset(angle: Float?, hitOffset: SIMD3<Float>?, isShutter: Bool) -> SIMD3<Float>? {
             guard let angle else { return nil }
-            if let hitOffset { return hitOffset }
+            if isShutter { return hitOffset }
             guard let standing = standingOffsetFromAnchor else { return nil }
             let dh = horizontalDistance(from: standing, to: .zero)
             return SIMD3<Float>(0, standing.y + dh * tan(angle), 0)
         }
 
-        if let offset = sightingOffset(angle: alphaTopRad, hitOffset: topAimedOffset) {
+        if let offset = sightingOffset(angle: alphaTopRad, hitOffset: topAimedOffset, isShutter: alphaTopSampleCount == 1) {
             markers.append(sightingMarker(id: Self.topMarkerId, position: anchor + offset,
                                           offset: offset, color: SIMD4(1.00, 0.85, 0.15, 1.00)))
         }
 
-        if let offset = sightingOffset(angle: alphaBaseRad, hitOffset: baseAimedOffset) {
+        if let offset = sightingOffset(angle: alphaBaseRad, hitOffset: baseAimedOffset, isShutter: alphaBaseSampleCount == 1) {
             markers.append(sightingMarker(id: Self.baseMarkerId, position: anchor + offset,
                                           offset: offset, color: SIMD4(0.25, 0.85, 0.35, 1.00)))
         }

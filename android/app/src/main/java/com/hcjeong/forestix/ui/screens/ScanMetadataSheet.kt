@@ -136,12 +136,14 @@ fun ScanMetadataSheet(
             ) {
                 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ScanDamageOptions.forEach { tag ->
+                    // Imported damage tags remain visible while selected so a
+                    // remeasurement can explicitly clear them. Presets stay first.
+                    (ScanDamageOptions + damageCodes.filter(String::isNotEmpty)).distinct().forEach { tag ->
                         FilterChip(
                             selected = damageCodes.contains(tag),
                             onClick = {
                                 onDamageCodes(
-                                    if (damageCodes.contains(tag)) damageCodes - tag
+                                    if (damageCodes.contains(tag)) damageCodes.filterNot { it == tag }
                                     else damageCodes + tag,
                                 )
                             },
@@ -375,6 +377,6 @@ internal fun speciesPickerLabel(name: String, code: String, dim: Color): Annotat
     buildAnnotatedString {
         append(name)
         if (!code.startsWith("USR-")) withStyle(SpanStyle(color = dim, fontSize = 12.sp)) {
-            append(" · $code")
+            append(" · ${RegionalSpecies.pickerCode(code)}")
         }
     }

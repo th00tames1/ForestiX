@@ -5,6 +5,7 @@ import kotlin.math.hypot
 
 /** Geometry for the pixel actually sighted, independent of depth or ARCore. */
 internal object HeightReticleGeometry {
+    const val SIGHTING_SOURCE = "view_center"
     private const val MIN_HORIZONTAL_FRACTION = 1e-4
 
     /** The caller maps the reticle to native image pixels using the same frame as [cameraPose]. */

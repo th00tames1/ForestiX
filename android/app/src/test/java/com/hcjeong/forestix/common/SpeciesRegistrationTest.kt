@@ -78,13 +78,52 @@ class SpeciesRegistrationTest {
     @Test fun allSpeciesAndRegisteredOptionsPersistAcrossCountries() = runBlocking {
         val repo = SpeciesTestRepository(); val store = SpeciesCatalogStore(repo); store.refresh()
         assertTrue(store.options(Country.UNITED_STATES, Region.ALL).size > 30)
-        assertEquals("Lodgepole pine", store.options(Country.UNITED_STATES, Region.PNW_EAST).first { it.code == "LP" }.commonName)
-        assertEquals("Loblolly pine", store.options(Country.UNITED_STATES, Region.COASTAL_PLAIN).first { it.code == "LP" }.commonName)
+        assertEquals("Lodgepole pine", store.options(Country.UNITED_STATES, Region.PNW_EAST).first { it.code == "US-LP-LODGEPOLE" }.commonName)
+        assertEquals("Loblolly pine", store.options(Country.UNITED_STATES, Region.COASTAL_PLAIN).first { it.code == "US-LP-LOBLOLLY" }.commonName)
         val s = store.add("Synthetic oak", "Testus oak")
         Country.entries.forEach { c -> assertTrue(store.options(c, Region.PNW_WEST).contains(s)) }
         assertEquals("Synthetic oak", RegionalSpecies.nameForCode(s.code))
         val reopened = SpeciesCatalogStore(repo); reopened.refresh()
         assertTrue(reopened.state.value.records.contains(s)); assertEquals("", repo.read(s.code)!!.volumeEquationId)
+    }
+    @Test fun conflictingShortAliasesNeverGuessHistoricSpecies() = runBlocking {
+        val repo = SpeciesTestRepository()
+        val oldConfig = repo.create(SpeciesRecord("LP", "Previously configured pine").unconfigured())
+        val store = SpeciesCatalogStore(repo).also { it.refresh() }
+        val candidates = store.options(Country.UNITED_STATES, Region.ALL)
+        val distinct = candidates.filter { it.code.startsWith("US-") }.groupBy { RegionalSpecies.pickerCode(it.code) }
+        assertEquals(mapOf(
+            "BG" to setOf("Baldcypress", "Blackgum"), "BO" to setOf("Bur oak", "California black oak"),
+            "LP" to setOf("Loblolly pine", "Lodgepole pine"), "SP" to setOf("Shortleaf pine", "Slash pine", "Sugar pine"),
+            "WO" to setOf("Water oak", "White oak"),
+        ), distinct.mapValues { (_, species) -> species.map { it.commonName }.toSet() })
+        for ((alias, species) in distinct) {
+            assertFalse(candidates.any { it.code == alias })
+            assertNull(SpeciesNameLookup.record(alias))
+            assertEquals("$alias (legacy code)", RegionalSpecies.nameForCode(alias.lowercase()))
+            for (candidate in species) {
+                assertEquals(candidate.commonName, RegionalSpecies.nameForCode(candidate.code))
+                assertNull(repo.read(candidate.code))
+            }
+        }
+        assertEquals(oldConfig, repo.read("LP"))
+
+        val old = QuickMeasureEntry(kind = MeasureKind.DBH, value = 25.0, confidenceRaw = "yellow", method = "synthetic", treeNumber = 1, speciesCode = "LP")
+        val loblolly = old.copy(id = UUID.randomUUID(), treeNumber = 2, speciesCode = "US-LP-LOBLOLLY")
+        val lodgepole = old.copy(id = UUID.randomUUID(), treeNumber = 3, speciesCode = "US-LP-LODGEPOLE")
+        val csv = QuickMeasureExport.buildCsv(listOf(old, loblolly, lodgepole), emptyList()).toString(Charsets.UTF_8)
+        assertTrue(csv.contains("\"Loblolly pine\"")); assertTrue(csv.contains("\"Lodgepole pine\""))
+        val legacyLine = csv.lineSequence().single { it.contains(old.id.toString(), ignoreCase = true) }
+        assertTrue(legacyLine.contains("\"LP\"")); assertFalse(legacyLine.contains("pine", ignoreCase = true))
+    }
+    @Test fun grandFirIsSelectableInBothPnwRegionsWithoutVolumeConfiguration() = runBlocking {
+        val repo = SpeciesTestRepository(); val store = SpeciesCatalogStore(repo); store.refresh()
+        for (region in listOf(Region.PNW_WEST, Region.PNW_EAST)) {
+            val grandFir = store.options(Country.UNITED_STATES, region).single { it.code == "GF" }
+            assertEquals("Grand fir", grandFir.commonName)
+        }
+        assertEquals("Grand fir", RegionalSpecies.nameForCode("GF"))
+        assertNull(repo.read("GF"))
     }
     @Test fun standaloneBackupRestoreNeedsNoProjectAndNeverOverwrites() = runBlocking {
         val source = SpeciesCatalogStore(SpeciesTestRepository()); val s = source.add("Synthetic birch", "")

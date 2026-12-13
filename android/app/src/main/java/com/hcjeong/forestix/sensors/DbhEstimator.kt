@@ -140,9 +140,11 @@ class ArDepthFrame(
 ) {
     /** Metadata-only wrapper. Original RGB/depth identity and buffers are
      * unchanged; modern raw evidence already persists depthDiagnostics. */
-    fun withDepthReadiness(assessment:DbhDepthReadiness.Assessment)=ArDepthFrame(
+    fun withDepthReadiness(assessment:DbhDepthReadiness.Assessment) = withDepthDiagnostics(assessment.diagnostics())
+
+    internal fun withDepthDiagnostics(diagnostics: Map<String, String>) = ArDepthFrame(
         width,height,depth,confidence,fx,fy,cx,cy,pose,fxImg,fyImg,depthFromViewAffine,rawDepthMm,
-        frameTimestampNanos,depthAgeNanos,rawDepthEvidence,depthDiagnostics+assessment.diagnostics(),depthInputPolicy
+        frameTimestampNanos,depthAgeNanos,rawDepthEvidence,depthDiagnostics+diagnostics,depthInputPolicy
     ).also{tagged->RawFrameClockRegistry.stamp(this)?.let{
         RawFrameClockRegistry.register(tagged,it.androidCameraNanos,it.depthSensorNanos)
     }}

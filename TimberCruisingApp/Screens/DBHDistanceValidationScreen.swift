@@ -30,9 +30,9 @@ struct DBHDistanceValidationScreen: View {
                     HeightScanScreen(viewModel:HeightScanViewModel(calibration:.identity),onAccept:{ result,meta in
                         guard let id=meta.measurementId else { return false }
                         let photo = meta.photoPath
-                        do { try await Task.detached(priority:.utility) { try series.saveHeight(result,measurementID:id,photo:photo) }.value; heightDone=true; return true }
+                        do { try await Task.detached(priority:.utility) { try series.saveHeight(result,measurementID:id,photo:photo) }.value; return true }
                         catch { return false }
-                    },fieldTargetLocked:true,allowsFieldTargetSelection:false,treeName:series.treeID,distanceValidation:true,
+                    },onAccepted:{ heightDone = true },fieldTargetLocked:true,allowsFieldTargetSelection:false,treeName:series.treeID,distanceValidation:true,
                     stationPanel:station.map { n in { raycaster in AnyView(panel(series,n,sharedRaycaster:raycaster)) } })
                     .id(series.id)
                     .overlay(alignment: .topTrailing) { sessionOptions }

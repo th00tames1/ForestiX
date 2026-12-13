@@ -88,6 +88,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -143,6 +145,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -152,6 +155,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
+import com.hcjeong.forestix.AppEnvironment
 import com.hcjeong.forestix.LocalAppEnvironment
 import com.hcjeong.forestix.common.CoordinateInput
 import com.hcjeong.forestix.common.areaUnit
@@ -164,6 +168,7 @@ import com.hcjeong.forestix.common.UnitSystem
 import com.hcjeong.forestix.data.MeasureKind
 import com.hcjeong.forestix.data.FieldLogDeleteConflict
 import com.hcjeong.forestix.data.QuickMeasureEntry
+import com.hcjeong.forestix.data.preferredQuickTreeFix
 import com.hcjeong.forestix.data.TruthBackfill
 import com.hcjeong.forestix.data.TruthBackfillReport
 import com.hcjeong.forestix.sensors.HeightEstimator
@@ -193,6 +198,7 @@ import com.hcjeong.forestix.ui.theme.ForestixProminentButton
 import com.hcjeong.forestix.ui.theme.ForestixRadius
 import com.hcjeong.forestix.ui.theme.ForestixSpace
 import com.hcjeong.forestix.ui.theme.ForestixTypography
+import com.hcjeong.forestix.ui.theme.forestixSegmentedButtonColors
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -613,7 +619,9 @@ fun FieldLogScreen(
                         logScope = next
                         selection = null
                     }
-                }, shape = SegmentedButtonDefaults.itemShape(index, 2)) { Text(label) }
+                }, shape = SegmentedButtonDefaults.itemShape(index, 2),
+                    colors = forestixSegmentedButtonColors(),
+                ) { Text(label, style = Forestix.type.body, maxLines = 1) }
             }
         }
         // The count of what is ticked, and the way out, PINNED above the
@@ -1137,23 +1145,17 @@ fun FieldLogScreen(
                         if(rescanScopeBusy)return@remeasure
                         rescanScopeBusy=true
                         inspectingId = null
-                        val sourceIds=live.entries.map{it.id.toString()}
                         val origin=nav.currentBackStackEntry
                         scope.launch{
+                            var staged:PendingTreeNumber.Lock?=null
                             try{
-                                env.fieldStudy.awaitPendingWrites();kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                val capture=prepareQuickLogRemeasure(env,live.entries,kind,tree,name,species,truth,truthSource,truthUnit)
+                                kotlinx.coroutines.currentCoroutineContext().ensureActive()
                                 if(nav.currentBackStackEntry!=origin)return@launch
-                                val study=env.fieldStudy.state.value
-                                val target=if(study.configuration.enabled){
-                                    if(!study.loaded||study.error!=null)throw FieldStudyException("missing","Field-study archive unavailable")
-                                    FieldResultTargetBinding.resolve(sourceIds,"quick_history",study.configuration.studyId,study.measurements,study.activeTargets)
-                                }else null
-                                PendingTreeNumber.set(number=tree,name=name,speciesCode=species,replaceExisting=true,truth=truth,
-                                    truthSource=truthSource,truthUnit=truthUnit,plotID=live.entries.firstOrNull()?.plotID,
-                                    fieldTarget=target,fieldTargetLocked=true)
+                                staged=PendingTreeNumber.stage(capture)
                                 nav.navigate(if(kind==MeasureKind.DBH)Routes.DBH else Routes.HEIGHT)
                             }catch(e:CancellationException){throw e}
-                            catch(e:Exception){rescanScopeFailure=e.message?:"Measurement target unavailable"}
+                            catch(e:Exception){staged?.let(PendingTreeNumber::clearStaged);rescanScopeFailure=e.message?:"Measurement target unavailable"}
                             finally{rescanScopeBusy=false}
                         }
                     },
@@ -1270,6 +1272,7 @@ private fun FieldLogScopeSheet(
             Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
+                .selectableGroup()
                 .padding(horizontal = ForestixSpace.md, vertical = ForestixSpace.sm),
         ) {
             Text(
@@ -1333,24 +1336,30 @@ private fun ScopeChoice(
     Row(
         Modifier
             .fillMaxWidth()
-            .clickableNoRipple(onClick)
+            .heightIn(min = 48.dp)
+            .clip(ForestixRadius.control)
+            .background(if (selected) colors.primaryMuted else Color.Transparent)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(
-                start = if (indented) ForestixSpace.md else 0.dp,
+                start = if (indented) ForestixSpace.lg else ForestixSpace.sm,
+                end = ForestixSpace.sm,
                 top = ForestixSpace.sm, bottom = ForestixSpace.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            title, style = Forestix.type.body, color = colors.textPrimary,
+            title, style = if (selected) Forestix.type.bodyBold else Forestix.type.body,
+            color = colors.textPrimary,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f))
         if (detail != null) {
             Spacer(Modifier.size(ForestixSpace.xs))
-            Text(detail, style = Forestix.type.caption, color = colors.textTertiary)
+            Text(detail, style = Forestix.type.caption, color = colors.textSecondary)
         }
         if (selected) {
+            Spacer(Modifier.size(ForestixSpace.xs))
             Icon(
                 Icons.Filled.Check, contentDescription = null,
-                tint = colors.primary, modifier = Modifier.size(18.dp))
+                tint = colors.textPrimary, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -1637,6 +1646,30 @@ internal fun fieldLogRows(entries: List<QuickMeasureEntry>): List<FieldLogRowMod
     }.sortedWith(
         compareByDescending<FieldLogRowModel> { it.measuredAt }.thenBy { it.id },
     )
+}
+
+/** The map's Details sheet and Field Log must start an identical scoped remeasurement. */
+internal suspend fun prepareQuickLogRemeasure(
+    env: AppEnvironment, source: List<QuickMeasureEntry>, kind: MeasureKind, tree: Int, name: String?, species: String?,
+    truth: Double?, truthSource: String?, truthUnit: String?,
+): PendingTreeNumber.Lock {
+    env.fieldStudy.awaitPendingWrites()
+    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+    val anchor = source.firstOrNull() ?: throw FieldStudyException("missing", "Original Measure log tree unavailable")
+    val plot = anchor.plotID
+    val currentById = env.history.entries.value.associateBy { it.id }
+    if (source.any { it.treeNumber != tree || it.plotID != plot || currentById[it.id]?.let { live ->
+                live.treeNumber == tree && live.plotID == plot } != true })
+        throw FieldStudyException("conflict", "The selected tree changed. Reopen its details and retry.")
+    val study = env.fieldStudy.state.value
+    val target = if (study.configuration.enabled) {
+        if (!study.loaded || study.error != null) throw FieldStudyException("missing", "Field-study archive unavailable")
+        FieldResultTargetBinding.resolve(source.map { it.id.toString() }, "quick_history", study.configuration.studyId,
+            study.measurements, study.activeTargets)
+    } else null
+    val lock = PendingTreeNumber.Lock(number=tree,name=name,speciesCode=species,replaceExisting=true,truth=truth,
+        truthSource=truthSource,truthUnit=truthUnit,plotID=plot,fieldTarget=target,fieldTargetLocked=true)
+    return PendingTreeNumber.withQuickRemeasureDraft(lock, kind, source.map { currentById.getValue(it.id) })
 }
 
 // MARK: - Summary / capacity / empty --------------------------------------
@@ -2282,7 +2315,7 @@ internal fun FieldLogDetailSheet(
         // what is left here is what only a quick reading has — the fix it was
         // taken at, how it was captured, and the frame it was shot from.
         TreeFormSection(header = TreeFormWords.RECORDED) {
-            val fix = row.entries.firstOrNull { it.latitude != null && it.longitude != null }
+            val fix = preferredQuickTreeFix(row.entries)
             // POSITION IS TAPPABLE. A fix that never arrived, or arrived on
             // the wrong stem, used to be permanent — the reading carried it
             // for the rest of the cruise and into every export. The row now
@@ -2912,6 +2945,7 @@ private fun FieldLogEditSection(
                             kind = kind, value = value, treeNumber = tree,
                             treeName = row.treeName,
                             plotID = row.entries.firstOrNull()?.plotID,
+                            speciesCode = row.entries.firstNotNullOfOrNull { it.speciesCode?.takeIf(String::isNotBlank) },
                             truth = truth))
                 }
             }

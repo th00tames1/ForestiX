@@ -1200,7 +1200,7 @@ struct TreeFormSpeciesRows: View {
     private static func pickerLabel(name: String, code: String) -> AttributedString {
         if code.hasPrefix("USR-") { return AttributedString(name) }
         var label = AttributedString(name)
-        var suffix = AttributedString(" · \(code)")
+        var suffix = AttributedString(" · \(RegionalSpecies.pickerCode(for: code))")
         suffix.foregroundColor = ForestixPalette.textSecondary
         suffix.font = .caption
         label.append(suffix)

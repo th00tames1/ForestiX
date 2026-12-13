@@ -5,7 +5,8 @@ import kotlinx.serialization.json.*
 
 /** Manifest parsing is not a prerequisite for recovering original bytes. */
 object RawCaptureExportAvailability {
-    fun canExportRaw(inventory:RawCaptureStore.Inventory,isExporting:Boolean)=!isExporting&&inventory.directories>0
+    fun canExportRaw(inventory:RawCaptureStore.Inventory,isExporting:Boolean,heightTrackingCount:Int=0)=
+        !isExporting && (inventory.directories > 0 || heightTrackingCount > 0)
 }
 
 /** Display only: actual result, canonical fit and missing measurement stay

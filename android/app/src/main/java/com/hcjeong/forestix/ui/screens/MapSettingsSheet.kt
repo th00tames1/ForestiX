@@ -33,8 +33,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Public
@@ -58,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -70,8 +74,8 @@ import com.hcjeong.forestix.geo.BoundaryImporter
 import com.hcjeong.forestix.geo.BoundaryOrigin
 import com.hcjeong.forestix.geo.ImportedBoundary
 import com.hcjeong.forestix.geo.SurveyBoundaryStore
-import com.hcjeong.forestix.ui.clickableNoRipple
 import com.hcjeong.forestix.ui.theme.Forestix
+import com.hcjeong.forestix.ui.theme.ForestixFormActionRow
 import com.hcjeong.forestix.ui.theme.ForestixRadius
 import com.hcjeong.forestix.ui.theme.ForestixSpace
 import java.text.SimpleDateFormat
@@ -113,7 +117,7 @@ fun MapSettingsSheet(
                     onClick = onDismiss,
                     modifier = Modifier.align(Alignment.CenterEnd),
                 ) {
-                    Text("Close", style = type.body, color = colors.primary)
+                    Text("Close", style = type.body, color = colors.textPrimary)
                 }
             }
             Column(
@@ -141,7 +145,7 @@ private fun MapTypeGroup() {
 
     MapSheetGroup(header = "Map type", footer = null, card = false) {
         Row(
-            Modifier.fillMaxWidth(),
+            Modifier.fillMaxWidth().selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(ForestixSpace.sm),
         ) {
             MapTypeCard(
@@ -179,17 +183,29 @@ private fun MapTypeCard(
                 color = if (selected) colors.primary else colors.divider,
                 shape = ForestixRadius.card,
             )
-            .clickableNoRipple(onClick)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(vertical = ForestixSpace.sm),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(ForestixSpace.xxs),
     ) {
-        Icon(
-            icon,
-            contentDescription = null,
-            tint = if (selected) colors.primary else colors.textSecondary,
-            modifier = Modifier.size(26.dp),
-        )
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = if (selected) colors.primary else colors.textSecondary,
+                modifier = Modifier.size(26.dp),
+            )
+            if (selected) {
+                Icon(
+                    Icons.Filled.Check,
+                    contentDescription = null,
+                    tint = colors.textPrimary,
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                        .padding(end = ForestixSpace.sm)
+                        .size(16.dp),
+                )
+            }
+        }
         Text(
             label,
             style = if (selected) type.bodyBold else type.body,
@@ -345,49 +361,28 @@ private fun SurveyBoundaryGroup(onDrawArea: () -> Unit) {
                 }
             }
             if (stored != null) {
-                Text(
-                    "Remove",
-                    style = type.body,
-                    color = colors.confidenceBad,
-                    modifier = Modifier
-                        .clickableNoRipple {
-                            failure = null
-                            scope.launch {
-                                withContext(Dispatchers.IO) {
-                                    SurveyBoundaryStore.clear(context)
-                                }
-                            }
+                TextButton(onClick = {
+                    failure = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            SurveyBoundaryStore.clear(context)
                         }
-                        .padding(horizontal = ForestixSpace.xxs),
-                )
+                    }
+                }) {
+                    Text("Remove", style = type.body, color = colors.confidenceBad)
+                }
             }
         }
 
         HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
 
         // Primary action.
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clickableNoRipple {
-                    if (!importing) picker.launch(BoundaryFilePicker.OPEN_DOCUMENT_TYPES)
-                }
-                .padding(ForestixSpace.sm),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs),
-        ) {
-            Icon(
-                Icons.Outlined.FileOpen,
-                contentDescription = null,
-                tint = colors.primary,
-                modifier = Modifier.size(20.dp),
-            )
-            Text(
-                if (importing) "Reading file…" else "Import shapefile",
-                style = type.body,
-                color = colors.primary,
-            )
-        }
+        ForestixFormActionRow(
+            title = if (importing) "Reading file…" else "Import shapefile",
+            icon = Icons.Outlined.FileOpen,
+            enabled = !importing,
+            horizontalPadding = ForestixSpace.sm,
+        ) { picker.launch(BoundaryFilePicker.OPEN_DOCUMENT_TYPES) }
 
         HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
 
@@ -400,24 +395,13 @@ private fun SurveyBoundaryGroup(onDrawArea: () -> Unit) {
         // are generated inside). Two controls with one label and two
         // meanings is the defect, so the one that means "the survey
         // boundary" says so.
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clickableNoRipple {
-                    failure = null
-                    onDrawArea()
-                }
-                .padding(ForestixSpace.sm),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs),
+        ForestixFormActionRow(
+            title = "Draw the boundary",
+            icon = Icons.Outlined.Edit,
+            horizontalPadding = ForestixSpace.sm,
         ) {
-            Icon(
-                Icons.Outlined.Edit,
-                contentDescription = null,
-                tint = colors.primary,
-                modifier = Modifier.size(20.dp),
-            )
-            Text("Draw the boundary", style = type.body, color = colors.primary)
+            failure = null
+            onDrawArea()
         }
 
         // A refusal is never swallowed — it stays until the next attempt.

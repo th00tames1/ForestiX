@@ -19,6 +19,7 @@
 
 import Foundation
 import Common
+import os
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -26,6 +27,7 @@ import UIKit
 public final class ResearchLog {
 
     public static let shared = ResearchLog()
+    private static let logger = Logger(subsystem: "ForestiX", category: "research-log")
     private let storageOverride: URL?
     init(fileURL: URL? = nil) { storageOverride = fileURL }
 
@@ -139,17 +141,19 @@ public final class ResearchLog {
             if state == .fresh { out += Self.columns.joined(separator: ",") + "\n" }
             out += row + "\n"
             guard let data = out.data(using: .utf8) else { return }
-            if state == .fresh {
-                // Fresh file — `out` already carries the header + first row.
-                try? data.write(to: url)
-            } else if let handle = try? FileHandle(forWritingTo: url) {
-                handle.seekToEndOfFile()
-                handle.write(data)
-                try? handle.close()
+            do {
+                if state == .fresh {
+                    // Publish a new header and its first row together.
+                    try data.write(to: url, options: .atomic)
+                    self.headerIsCurrent = true
+                } else {
+                    try DurableFileAppend.appendRecord(data, toExisting: url)
+                }
+            } catch {
+                // A developer CSV failure must never crash the app, nor
+                // fall back to overwriting an existing log with this row.
+                Self.logger.error("Developer CSV row could not be appended.")
             }
-            // File exists but couldn't be opened for append: skip this row
-            // rather than `write(to:)`, which would truncate the whole log to
-            // just this header-less row.
         }
     }
 

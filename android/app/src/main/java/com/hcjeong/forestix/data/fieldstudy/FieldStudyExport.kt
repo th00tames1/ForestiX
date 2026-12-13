@@ -85,6 +85,7 @@ object FieldStudyExport {
             val proofs=ArrayList<FieldExportFileProof>();val names=HashSet<String>()
             val report:FieldStudyExportReport
             ZipOutputStream(output.outputStream().buffered()).use{zip->
+                val chunk=ByteArray(1024*1024)
                 fun add(name:String,data:ByteArray){
                     check(names.add(name)){"Duplicate export path"};zip.putNextEntry(ZipEntry(name));zip.write(data);zip.closeEntry()
                     proofs+=FieldExportFileProof(name,data.size.toLong(),hash(data))
@@ -93,8 +94,11 @@ object FieldStudyExport {
                     if(Thread.currentThread().isInterrupted)throw InterruptedException("Export cancelled")
                     val name=prefix+f.path;check(names.add(name)){"Duplicate export path"};zip.putNextEntry(ZipEntry(name))
                     val sha=MessageDigest.getInstance("SHA-256");var bytes=0L
-                    f.file.inputStream().use{input->val chunk=ByteArray(1024*1024)
-                        while(true){val n=input.read(chunk);if(n<0)break;zip.write(chunk,0,n);sha.update(chunk,0,n);bytes+=n}}
+                    f.file.inputStream().use{input->
+                        while(true){
+                            if(Thread.currentThread().isInterrupted)throw InterruptedException("Export cancelled")
+                            val n=input.read(chunk);if(n<0)break;zip.write(chunk,0,n);sha.update(chunk,0,n);bytes+=n
+                        }}
                     zip.closeEntry();check(bytes==f.bytes){"Source changed during export"}
                     proofs+=FieldExportFileProof(name,bytes,hex(sha.digest()));progress?.invoke(name)
                 }

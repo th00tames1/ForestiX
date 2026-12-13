@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Optional evidence only. These samples never feed the live height estimator.
 public struct RawIMUStream: Codable, Sendable {
@@ -84,15 +85,27 @@ public struct RawInertialRecording: Codable, Sendable {
         public var nonIncreasingTimestamps: Int
     }
     public var streamStatistics: [String: StreamStatistics] {
-        Dictionary(uniqueKeysWithValues: streams.map { stream in
-            let rows = samples.filter { $0.stream == stream.name }
-            let times = rows.compactMap { Double($0.timestamp) }
-            let scale = sensorTimeUnit == "nanoseconds" ? 1e-9 : 1.0
-            let intervals = zip(times.dropFirst(),times).map { ($0 - $1) * scale }
-            let positive = intervals.filter { $0 > 0 }
-            return (stream.name, StreamStatistics(count: rows.count,firstTimestamp: rows.first?.timestamp,
-                lastTimestamp: rows.last?.timestamp,meanIntervalSeconds: positive.isEmpty ? nil : positive.reduce(0,+)/Double(positive.count),
-                maximumGapSeconds: positive.max(),nonIncreasingTimestamps: intervals.filter { $0 <= 0 }.count))
+        let scale = sensorTimeUnit == "nanoseconds" ? 1e-9 : 1.0
+        return Dictionary(uniqueKeysWithValues: streams.map { stream in
+            var count = 0, positive = 0, nonIncreasing = 0
+            var first: String?, last: String?, previous: Double?, maxGap: Double?
+            var sum = 0.0
+            for row in samples where row.stream == stream.name {
+                count += 1
+                if first == nil { first = row.timestamp }
+                last = row.timestamp
+                guard let time = Double(row.timestamp) else { continue }
+                if let previous {
+                    let interval = (time - previous) * scale
+                    if interval > 0 {
+                        positive += 1; sum += interval; maxGap = max(maxGap ?? interval, interval)
+                    } else if interval <= 0 { nonIncreasing += 1 }
+                }
+                previous = time
+            }
+            return (stream.name, StreamStatistics(count: count, firstTimestamp: first,
+                lastTimestamp: last, meanIntervalSeconds: positive == 0 ? nil : sum / Double(positive),
+                maximumGapSeconds: maxGap, nonIncreasingTimestamps: nonIncreasing))
         })
     }
 
@@ -111,22 +124,81 @@ public struct RawInertialRecording: Codable, Sendable {
     func write(id: String, directory: URL) throws -> RawInertialAttachment {
         guard measurementId == id else { throw RawCaptureError.writeFailed("IMU measurement identity mismatch") }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        // Flatten metadata directly into the encoder; do not expand a large
-        // sample file into a second Foundation object graph just to add keys.
+        // Encode the small header normally, then append the three arrays in
+        // batches. This keeps the exact v1 fields without holding the complete
+        // JSON document (or a second copy for checksum verification) in RAM.
         struct Document: Encodable {
             let recording: RawInertialRecording
+            let statistics: [String: StreamStatistics]
+            let status: String
             enum Keys: String, CodingKey { case streamStatistics, status }
             func encode(to encoder: Encoder) throws {
                 try recording.encode(to: encoder)
                 var c = encoder.container(keyedBy: Keys.self)
-                try c.encode(recording.streamStatistics,forKey: .streamStatistics)
-                try c.encode(recording.status,forKey: .status)
+                try c.encode(statistics,forKey: .streamStatistics)
+                try c.encode(status,forKey: .status)
             }
         }
-        let data = try encoder.encode(Document(recording: self))
-        let file = try RawCaptureEvidenceIO.write(data, name: "imu.json", directory: directory)
-        _ = try file.read(in: directory)
-        return .init(file: file, status: status, sampleCount: samples.count, observationCount: observations.count)
+        let recordingStatus = status
+        var header = self
+        header.samples = []; header.events = []; header.observations = []
+        let metadata = try encoder.encode(Document(recording: header, statistics: streamStatistics, status: recordingStatus))
+        guard var fields = try JSONSerialization.jsonObject(with: metadata) as? [String: Any] else {
+            throw RawCaptureError.writeFailed("Invalid IMU metadata")
+        }
+        for key in ["samples", "events", "observations"] { fields.removeValue(forKey: key) }
+        let prefix = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
+
+        let manager = FileManager.default
+        let staging = directory.appendingPathComponent(".imu-\(UUID().uuidString).tmp")
+        guard manager.createFile(atPath: staging.path, contents: nil) else {
+            throw RawCaptureError.writeFailed("Could not stage IMU recording")
+        }
+        defer { try? manager.removeItem(at: staging) }
+        let writer = try FileHandle(forWritingTo: staging)
+        defer { try? writer.close() }
+        var digest = SHA256(), count = 0
+        func emit<D: DataProtocol>(_ bytes: D) throws {
+            try writer.write(contentsOf: bytes)
+            digest.update(data: bytes)
+            count += bytes.count
+        }
+        func emitArray<Row: Encodable>(_ name: String, _ rows: [Row]) throws {
+            try emit(Data(",\"\(name)\":[".utf8))
+            for start in stride(from: 0, to: rows.count, by: 256) {
+                let range = start..<min(start + 256, rows.count)
+                let batch = try autoreleasepool { try encoder.encode(Array(rows[range])) }
+                if start != 0 { try emit(Data([0x2c])) }
+                try emit(batch.dropFirst().dropLast()) // The encoder's outer '[' and ']'.
+            }
+            try emit(Data([0x5d]))
+        }
+        try emit(prefix.dropLast()) // Final '}' comes after the streamed arrays.
+        try emitArray("samples", samples)
+        try emitArray("events", events)
+        try emitArray("observations", observations)
+        try emit(Data([0x7d]))
+        try writer.synchronize()
+        try writer.close()
+
+        let wantedHash = digest.finalize()
+        let file = RawCapturedFile(file: "imu.json", bytes: count,
+                                  sha256: wantedHash.map { String(format: "%02x", $0) }.joined())
+        let destination = try file.checkedURL(in: directory)
+        let reader = try FileHandle(forReadingFrom: staging)
+        defer { try? reader.close() }
+        var actualHash = SHA256(), actualCount = 0
+        while let chunk = try reader.read(upToCount: 64 * 1024), !chunk.isEmpty {
+            actualHash.update(data: chunk); actualCount += chunk.count
+        }
+        guard actualCount == count, actualHash.finalize() == wantedHash else {
+            throw RawCaptureError.writeFailed("IMU recording failed checksum validation")
+        }
+        try reader.close()
+        // A raw bundle is claimed for one writer. Never overwrite an existing
+        // sidecar, including a previous valid file in an interrupted bundle.
+        try manager.moveItem(at: staging, to: destination)
+        return .init(file: file, status: recordingStatus, sampleCount: samples.count, observationCount: observations.count)
     }
 }
 

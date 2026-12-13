@@ -105,12 +105,14 @@ struct MapSettingsSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                mapTypeSection
-                boundarySection
-                offlineSection
+                mapTypeSection.listRowBackground(ForestixPalette.surface)
+                boundarySection.listRowBackground(ForestixPalette.surface)
+                offlineSection.listRowBackground(ForestixPalette.surface)
             }
+            .forestixGroupedSurface()
             .navigationTitle("Map settings")
             #if os(iOS)
+            .listStyle(.insetGrouped)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
@@ -186,7 +188,7 @@ private extension MapSettingsSheet {
             .listRowInsets(EdgeInsets(top: ForestixSpace.xs, leading: ForestixSpace.md,
                                       bottom: ForestixSpace.xs, trailing: ForestixSpace.md))
         } header: {
-            Text("Map type")
+            ForestixSectionHeading(title: "Map type")
         }
     }
 
@@ -200,7 +202,7 @@ private extension MapSettingsSheet {
             VStack(spacing: ForestixSpace.xs) {
                 Image(systemName: symbol)
                     .font(.system(size: 26, weight: .regular))
-                    .foregroundStyle(selected ? ForestixPalette.primary
+                    .foregroundStyle(selected ? ForestixPalette.confidenceOk
                                               : ForestixPalette.textSecondary)
                 Text(title)
                     .font(ForestixType.bodyBold)
@@ -209,15 +211,17 @@ private extension MapSettingsSheet {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, ForestixSpace.md)
-            .background(
-                RoundedRectangle(cornerRadius: ForestixRadius.card, style: .continuous)
-                    .fill(selected ? ForestixPalette.primaryMuted : ForestixPalette.surface))
-            .overlay(
-                RoundedRectangle(cornerRadius: ForestixRadius.card, style: .continuous)
-                    .stroke(selected ? ForestixPalette.primary : ForestixPalette.divider,
-                            lineWidth: selected ? 2 : 1))
-            .contentShape(RoundedRectangle(cornerRadius: ForestixRadius.card,
-                                           style: .continuous))
+            .forestixChoiceSurface(selected: selected)
+            .overlay(alignment: .topTrailing) {
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(ForestixPalette.confidenceOk)
+                        .padding(ForestixSpace.xs)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
+            }
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
@@ -277,7 +281,7 @@ private extension MapSettingsSheet {
                 Label("Import shapefile", systemImage: "square.and.arrow.down")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(ForestixProminentButtonStyle())
+            .buttonStyle(ForestixPanelActionStyle())
             .listRowInsets(EdgeInsets(top: ForestixSpace.xs, leading: ForestixSpace.md,
                                       bottom: ForestixSpace.xs, trailing: ForestixSpace.md))
             .accessibilityIdentifier("mapSettings.boundary.import")
@@ -297,6 +301,9 @@ private extension MapSettingsSheet {
             } label: {
                 Label("Draw the boundary", systemImage: "pencil.and.outline")
             }
+            .buttonStyle(ForestixPanelActionStyle())
+            .listRowInsets(EdgeInsets(top: ForestixSpace.xs, leading: ForestixSpace.md,
+                                      bottom: ForestixSpace.xs, trailing: ForestixSpace.md))
             .accessibilityIdentifier("mapSettings.boundary.draw")
 
             if boundaryModel.boundary != nil {
@@ -308,7 +315,7 @@ private extension MapSettingsSheet {
             // the group is called. The format hint below stays exactly
             // where it was — the label must not over-promise or
             // under-promise what the importer actually accepts.
-            Text("Shapefile")
+            ForestixSectionHeading(title: "Shapefile")
         } footer: {
             Text(SurveyBoundaryImporter.formatHint)
                 .font(ForestixType.caption)
@@ -463,7 +470,7 @@ private extension MapSettingsSheet {
             .disabled(storedTileCount == 0)
             .accessibilityIdentifier("mapSettings.clearCache")
         } header: {
-            Text("Offline maps")
+            ForestixSectionHeading(title: "Offline maps")
         } footer: {
             // Describes the download control, so it goes when the
             // control does — otherwise the group promises a fetch it
@@ -499,6 +506,7 @@ private extension MapSettingsSheet {
         } label: {
             Label("Download visible area", systemImage: "arrow.down.circle")
         }
+        .buttonStyle(ForestixPanelActionStyle(primary: true))
         .disabled(downloadCaches.isEmpty || visibleRegion == nil)
         .accessibilityIdentifier("mapSettings.download")
     }

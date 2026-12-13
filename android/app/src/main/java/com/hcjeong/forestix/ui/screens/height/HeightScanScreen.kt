@@ -100,6 +100,7 @@ import com.hcjeong.forestix.sensors.HeightResult
 import com.hcjeong.forestix.sensors.RawCaptureStore
 import com.hcjeong.forestix.sensors.RawCaptureEvidence
 import com.hcjeong.forestix.sensors.RawCapturedResult
+import com.hcjeong.forestix.sensors.RawHeightSighting
 import com.hcjeong.forestix.sensors.RawCameraJPEG
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hcjeong.forestix.ui.PendingTreeNumber
@@ -511,6 +512,8 @@ fun HeightScanScreen(
     var topAimFrame by remember { mutableStateOf<ArDepthFrame?>(null) }
     var baseAimRgb by remember { mutableStateOf<RawCameraJPEG?>(null) }
     var topAimRgb by remember { mutableStateOf<RawCameraJPEG?>(null) }
+    var baseSighting by remember { mutableStateOf<RawHeightSighting?>(null) }
+    var topSighting by remember { mutableStateOf<RawHeightSighting?>(null) }
     // Keep the shared controller's raw-depth arm on for the whole height
     // session while recording, so acquireDepthFrame() at the base/top tap
     // carries the native u16 grid to serialize. Nothing else in the height
@@ -962,8 +965,8 @@ fun HeightScanScreen(
         val dropped = trackingDropped
         // Schema-2 aim captures (base/top depth + RGB). Snapshot the temp files
         // now and hand them off; recordHeight copies them into the bundle.
-        val baseAim = RawCaptureStore.HeightAim(baseAimFrame, baseAimRgb?.data,baseAimRgb?.metadata)
-        val topAim = RawCaptureStore.HeightAim(topAimFrame, topAimRgb?.data,topAimRgb?.metadata)
+        val baseAim = RawCaptureStore.HeightAim(baseAimFrame, baseAimRgb?.data, baseAimRgb?.metadata, baseSighting)
+        val topAim = RawCaptureStore.HeightAim(topAimFrame, topAimRgb?.data, topAimRgb?.metadata, topSighting)
         val anchorAim = RawCaptureStore.HeightAim(anchorAimFrame,anchorAimRgb?.data,anchorAimRgb?.metadata)
         val inertial = rawIMU?.finish()
         // Anchor, computed result and bundle keep the same attempt ID.
@@ -977,6 +980,7 @@ fun HeightScanScreen(
         // The Accept panel no longer holds the same full depth/JPEG payload.
         baseAimFrame = null; baseAimRgb = null
         topAimFrame = null; topAimRgb = null
+        baseSighting = null; topSighting = null
         anchorAimFrame = null; anchorAimRgb = null
         val evidence = RawCaptureEvidence(id,resultSeconds = SystemClock.elapsedRealtimeNanos()/1e9,
             displayedResult = RawCapturedResult(r.heightM.toDouble().takeIf { it.isFinite() },
@@ -1151,7 +1155,7 @@ fun HeightScanScreen(
             // The first tap after walking captures the base, not a Continue step.
             Stage.WALKING, Stage.AIM_BASE -> {
                 val id = fieldCapture.currentId ?: return
-                val aim = controller.heightAimSighting()
+                val aim = controller.heightAimSighting(recordEvidence = rawCaptureArmed)
                 val sighting = aim?.camera
                 val s = sighting?.position
                 // The anchor's CURRENT pose, not the one remembered from the
@@ -1183,6 +1187,7 @@ fun HeightScanScreen(
                 baseOffset = aim.markerAtHorizontalDistance(dh)?.minus(anchor)
                 if (rawCaptureArmed) {
                     basePose = aim.camera.poseMatrix
+                    baseSighting = aim.evidence
                     rawIMU?.mark("base",aim.camera.timestampNanos,basePose,aim.source)
                     val (fr, rgb) = captureAim()
                     baseAimFrame = fr; baseAimRgb = rgb
@@ -1191,7 +1196,7 @@ fun HeightScanScreen(
             }
             Stage.AIM_TOP -> {
                 val id = fieldCapture.currentId ?: return
-                val aim = controller.heightAimSighting()
+                val aim = controller.heightAimSighting(recordEvidence = rawCaptureArmed)
                 // Same rule as the base aim: the live anchor pose or nothing.
                 if (anchorLost || ArSessionHub.heightAnchorWorld() == null) {
                     anchorLost = true; failure = ANCHOR_LOST
@@ -1228,6 +1233,7 @@ fun HeightScanScreen(
                 topOffset = aim.markerAtHorizontalDistance(dh)?.minus(anchor)
                 if (rawCaptureArmed) {
                     topPose = aim.camera.poseMatrix
+                    topSighting = aim.evidence
                     rawIMU?.mark("top",aim.camera.timestampNanos,topPose,aim.source)
                     val (fr, rgb) = captureAim()
                     topAimFrame = fr; topAimRgb = rgb
@@ -1326,6 +1332,7 @@ fun HeightScanScreen(
         anchorPose = null; basePose = null; topPose = null
         anchorHitType = "unknown"; poseSamples.clear()
         baseAimFrame = null; topAimFrame = null; baseAimRgb = null; topAimRgb = null
+        baseSighting = null; topSighting = null
         anchorAimFrame = null; anchorAimRgb = null
         if (rawRecordingAllowed) rawIMU?.resume()
     }

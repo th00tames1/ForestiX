@@ -447,6 +447,7 @@ public struct RawCaptureManifest: Codable, Sendable {
         public struct Aim: Codable, Sendable {
             public var pitchDeg: Double
             public var cameraPose: [Double] // 16
+            public var sighting: RawHeightSighting?
             // Schema 2 (LOCKED, key-identical to Android): the depth frame +
             // reference RGB grabbed at THIS aim (base or top) tap, so a height
             // bundle can re-run depth-based height algorithms — not just the
@@ -470,18 +471,40 @@ public struct RawCaptureManifest: Codable, Sendable {
                 case depthFile = "depth_file"
                 case rgbFile = "rgb_file"
                 case confidenceFile = "confidence_file"
-                case width, height, format, fx, fy, cx, cy
+                case width, height, format, fx, fy, cx, cy, sighting
             }
             public init(pitchDeg: Double, cameraPose: [Double],
                         depthFile: String? = nil, rgbFile: String? = nil,
                         width: Int? = nil, height: Int? = nil, format: String? = nil,
                         fx: Double? = nil, fy: Double? = nil,
-                        cx: Double? = nil, cy: Double? = nil, confidenceFile: String? = nil) {
+                        cx: Double? = nil, cy: Double? = nil, confidenceFile: String? = nil,
+                        sighting: RawHeightSighting? = nil) {
                 self.pitchDeg = pitchDeg; self.cameraPose = cameraPose
                 self.depthFile = depthFile; self.rgbFile = rgbFile
                 self.width = width; self.height = height; self.format = format
                 self.fx = fx; self.fy = fy; self.cx = cx; self.cy = cy
                 self.confidenceFile = confidenceFile
+                self.sighting = sighting
+            }
+
+            public init(from decoder: Decoder) throws {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                pitchDeg = try values.decode(Double.self, forKey: .pitchDeg)
+                cameraPose = try values.decode([Double].self, forKey: .cameraPose)
+                depthFile = try values.decodeIfPresent(String.self, forKey: .depthFile)
+                rgbFile = try values.decodeIfPresent(String.self, forKey: .rgbFile)
+                confidenceFile = try values.decodeIfPresent(String.self, forKey: .confidenceFile)
+                width = try values.decodeIfPresent(Int.self, forKey: .width)
+                height = try values.decodeIfPresent(Int.self, forKey: .height)
+                format = try values.decodeIfPresent(String.self, forKey: .format)
+                fx = try values.decodeIfPresent(Double.self, forKey: .fx)
+                fy = try values.decodeIfPresent(Double.self, forKey: .fy)
+                cx = try values.decodeIfPresent(Double.self, forKey: .cx)
+                cy = try values.decodeIfPresent(Double.self, forKey: .cy)
+                // A future or malformed optional diagnostic must not prevent
+                // reading/replaying the measurement's original inputs.
+                let diagnostic = try? values.decode(RawHeightSighting.self, forKey: .sighting)
+                sighting = diagnostic.flatMap { $0.hasValidGeometry ? $0 : nil }
             }
         }
 

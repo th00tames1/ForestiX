@@ -23,6 +23,13 @@
 import Foundation
 import Common
 
+/// The point actually accepted for the first height anchor, with its provenance.
+public struct HeightAnchorRaycastHit: Sendable {
+    public enum Source: String, Sendable { case lidarMesh, estimatedPlane }
+    public let position: SIMD3<Float>
+    public let source: Source
+}
+
 // The aim-offset instrument that used to live here (an `OpticalAxisProbe`
 // reporting where the lens principal point lands against the view centre) is
 // gone: it was built to settle whether the height anchor sphere sits off the
@@ -144,6 +151,10 @@ public final class ARCenterRaycaster: ObservableObject {
     /// precisely what this refuses. Android keeps both functions for the same
     /// split.
     public func screenCenterAnchorHit(maxDistM: Float) -> SIMD3<Float>? {
+        screenCenterAnchorCandidate(maxDistM: maxDistM)?.position
+    }
+
+    public func screenCenterAnchorCandidate(maxDistM: Float) -> HeightAnchorRaycastHit? {
         lastPlacementRangeRejection = nil
         guard let view = arview else { return nil }
         let bounds = view.bounds
@@ -160,7 +171,7 @@ public final class ARCenterRaycaster: ObservableObject {
         // reconstruction, and a plane candidate can still be right.
         if preferLiDARMesh, let mesh = meshRaycastHit(at: center, in: view) {
             let reason = MeasurementTargetRange.rejection(distanceMeters: simd_distance(cam, mesh),maximumMeters: maxDistM)
-            if reason == nil { return mesh }
+            if reason == nil { return .init(position: mesh, source: .lidarMesh) }
             lastPlacementRangeRejection = reason
             // Never see through a too-close foreground surface to a farther
             // background plane and claim the requested point was accepted.
@@ -186,7 +197,10 @@ public final class ARCenterRaycaster: ObservableObject {
             let ray = p - cam
             let len = simd_length(ray)
             guard len > 1e-4 else { continue }
-            if simd_dot(n, ray / len) <= -0.866 { lastPlacementRangeRejection = nil; return p }
+            if simd_dot(n, ray / len) <= -0.866 {
+                lastPlacementRangeRejection = nil
+                return .init(position: p, source: .estimatedPlane)
+            }
         }
         return nil
     }
@@ -804,6 +818,7 @@ public final class ARCenterRaycaster: ObservableObject {
     public init() {}
     public func screenCenterHit() -> SIMD3<Float>? { nil }
     public func screenCenterAnchorHit(maxDistM: Float) -> SIMD3<Float>? { nil }
+    public func screenCenterAnchorCandidate(maxDistM: Float) -> HeightAnchorRaycastHit? { nil }
     public enum SurfaceIntent { case upright, ground }
     public func forwardPointAtHorizontalDistance(_ d: Float) -> SIMD3<Float>? { nil }
     public func hit(at screenPoint: CGPoint,

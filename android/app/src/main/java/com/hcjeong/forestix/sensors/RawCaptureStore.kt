@@ -149,12 +149,14 @@ object RawCaptureStore {
     /// ARCore camera pose (16, column-major).
     data class PoseSample(val tMs: Long, val pose: FloatArray)
 
-    /// Optional per-aim capture for a schema-2 height bundle: the AR depth
-    /// frame grabbed AT the base/top tap and its reference RGB JPEG bytes.
-    /// Either half may be null. A missing native u16 buffer uses the actual
-    /// float depth without quantization; RGB does not depend on depth existing.
-    /// Tangent replay remains independent of these optional attachments.
-    data class HeightAim(val frame: ArDepthFrame?, val rgb: ByteArray?,val imageMetadata:RawCapturedImage?=null)
+    /// Optional independent depth, reference JPEG and exact angle-frame
+    /// geometry. None of these attachments is required for tangent replay.
+    data class HeightAim(
+        val frame: ArDepthFrame?,
+        val rgb: ByteArray?,
+        val imageMetadata: RawCapturedImage? = null,
+        val sighting: RawHeightSighting? = null,
+    )
 
     // MARK: - Directory
 
@@ -623,6 +625,11 @@ object RawCaptureStore {
                 evidence=evidence.noteReplay(RawCaptureReplay.rerunCapturedHeight(manifest))
                 manifest.put("capture_evidence",JSONObject(evidence.json().toString()))
             }
+
+            // Determine JPEG relation using what reached disk, including the
+            // existing capture_evidence fallback when legacy rgb_file is absent.
+            attachHeightSighting(baseJson, baseAim, evidence?.images?.firstOrNull { it.role == "base" })
+            attachHeightSighting(topJson, topAim, evidence?.images?.firstOrNull { it.role == "top" })
 
             // Persist the aim evidence first. If a long sensor sidecar fails,
             // preserving the partial bundle still preserves its RGB/depth.
@@ -1156,6 +1163,17 @@ object RawCaptureStore {
         json.put("cx", frame.cx)
         json.put("cy", frame.cy)
         return true
+    }
+
+    private fun attachHeightSighting(json: JSONObject, aim: HeightAim?, archivedImage: RawCapturedImage?) {
+        val sighting = aim?.sighting ?: return
+        // Even a diagnostic serialization failure must not drop a height bundle.
+        runCatching {
+            val legacyRgbWritten = json.optString("rgb_file").let { it.isNotEmpty() && it != "null" }
+            val archivedRgbWritten = (archivedImage?.file?.bytes ?: 0) > 0
+            val frameId = if (archivedRgbWritten) archivedImage?.sourceFrameId else aim.imageMetadata?.sourceFrameId
+            json.put("sighting", JSONObject(sighting.json(legacyRgbWritten || archivedRgbWritten, frameId).toString()))
+        }
     }
 
     private val IDENTITY_AFFINE = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f)

@@ -227,12 +227,13 @@ public struct HeightReticleSighting: Sendable {
     public let elevationRad: Float
     public let depth: ARDepthFrame?
     public let jpeg: RawCameraJPEG?
+    public let rawSighting: RawHeightSighting?
     private let direction: SIMD3<Float>
 
     public init?(timestamp: TimeInterval, cameraPoseWorld: simd_float4x4,
                  imagePixel: SIMD2<Double>, intrinsics: simd_float3x3,
                  trackedTrunk: SIMD3<Float>? = nil, depth: ARDepthFrame? = nil,
-                 jpeg: RawCameraJPEG? = nil) {
+                 jpeg: RawCameraJPEG? = nil, rawImageSize: SIMD2<Int>? = nil) {
         let fx = Double(intrinsics.columns.0.x), fy = Double(intrinsics.columns.1.y)
         let cx = Double(intrinsics.columns.2.x), cy = Double(intrinsics.columns.2.y)
         guard timestamp.isFinite, fx.isFinite, fy.isFinite, fx > 0, fy > 0,
@@ -251,6 +252,10 @@ public struct HeightReticleSighting: Sendable {
         self.elevationRad = atan2(ray.y, horizontal)
         self.direction = SIMD3(ray.x, ray.y, ray.z)
         self.depth = depth; self.jpeg = jpeg
+        rawSighting = rawImageSize.flatMap { size in
+            RawHeightSighting(timestamp: timestamp, imagePixel: imagePixel, imageSize: size,
+                              intrinsics: intrinsics, cameraPose: cameraPoseWorld)
+        }
     }
 
     public func markerAtHorizontalDistance(_ metres: Float) -> SIMD3<Float>? {
@@ -828,7 +833,7 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
             width: CVPixelBufferGetWidth(buffer),height: CVPixelBufferGetHeight(buffer),cameraFrameSeconds: frame.timestamp,
             imageSensorSeconds: nil,timeSource: "ar_frame_image_association",intrinsics: (0..<3).flatMap { c in (0..<3).map { r in Double(k[c,r]) } },
             cameraPose: RawCaptureMatrix.flat(frame.camera.transform),viewToImage: nil,coordinateSpace: "camera_pixels_native",
-            sourceFrameId: "ar_frame_time_bits:"+String(frame.timestamp.bitPattern,radix: 16)))
+            sourceFrameId: RawCaptureFrameID.arkit(timestamp: frame.timestamp)))
     }
 
     /// Live Auto reads the same immutable input shape as the shutter, but
@@ -889,8 +894,9 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
         }
         let vp = viewport.withLock { $0 }
         let buffer = frame.capturedImage
+        let imageSize = SIMD2(CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))
         guard let mapping = Self.viewMapping(frame: frame, viewportSize: vp.size, orientation: vp.orientation,
-                  depthWidth: CVPixelBufferGetWidth(buffer), depthHeight: CVPixelBufferGetHeight(buffer))
+                  depthWidth: imageSize.x, depthHeight: imageSize.y)
         else { return nil }
         let pixel = mapping.viewToDepth(x: Double(vp.size.width / 2), y: Double(vp.size.height / 2))
         let depth: ARDepthFrame?
@@ -903,7 +909,8 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
         let jpeg = recordEvidence ? Self.jpegSnapshot(of: frame, quality: 0.8, viewToImage: mapping.flattened) : nil
         guard vp.revision == currentViewportRevision else { return nil }
         return HeightReticleSighting(timestamp: frame.timestamp, cameraPoseWorld: frame.camera.transform,
-            imagePixel: pixel, intrinsics: frame.camera.intrinsics, trackedTrunk: trackedTrunk, depth: depth, jpeg: jpeg)
+            imagePixel: pixel, intrinsics: frame.camera.intrinsics, trackedTrunk: trackedTrunk,
+            depth: depth, jpeg: jpeg, rawImageSize: recordEvidence ? imageSize : nil)
     }
 
     private static func pairedDBHSnapshot(frame: ARFrame, depth: ARDepthFrame) -> DBHCameraSnapshot? {
@@ -915,7 +922,7 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
             intrinsics: (0..<3).flatMap { c in (0..<3).map { r in Double(k[c,r]) } },
             cameraPose: RawCaptureMatrix.flat(frame.camera.transform),
             viewToImage: affine,
-            coordinateSpace: "camera_pixels_native", sourceFrameId: "ar_frame_time_bits:"+String(frame.timestamp.bitPattern,radix: 16))
+            coordinateSpace: "camera_pixels_native", sourceFrameId: RawCaptureFrameID.arkit(timestamp: frame.timestamp))
         return DBHCameraSnapshot(frame: depth, buffer: buffer, image: image)
     }
 
@@ -947,7 +954,7 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
             cameraFrameSeconds: frame.timestamp,imageSensorSeconds: nil,timeSource: "ar_frame_image_association",
             intrinsics: (0..<3).flatMap { c in (0..<3).map { r in Double(k[c,r]) } },
             cameraPose: RawCaptureMatrix.flat(frame.camera.transform),viewToImage: viewToImage,coordinateSpace: "camera_pixels_native",
-            sourceFrameId: "ar_frame_time_bits:"+String(frame.timestamp.bitPattern,radix: 16)))
+            sourceFrameId: RawCaptureFrameID.arkit(timestamp: frame.timestamp)))
     }
 
     /// True if every frame observed since the last `run()` reported

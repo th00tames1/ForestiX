@@ -948,7 +948,9 @@ public enum RawCaptureRecorder {
         anchorFrame: ARDepthFrame? = nil,
         anchorJPEG: Data? = nil,
         anchorImageMetadata: RawCapturedImage? = nil,
-        heightAngleSource: String = "camera_pose"
+        heightAngleSource: String = "camera_pose",
+        baseSighting: RawHeightSighting? = nil,
+        topSighting: RawHeightSighting? = nil
     ) -> RawCaptureOutcome {
         let dir = RawCaptureStore.bundleDirectory(id: id)
         do {
@@ -1067,6 +1069,16 @@ public enum RawCaptureRecorder {
                 manifest.captureEvidence = evidence
             } catch { return .failed(reason: message(error)+RawCaptureStore.preserveFailedBundle(id: id)) }
         }
+        // Only claim a matching frame once the existing writer has attached
+        // an actual archived image. Evidence can use its fallback file if
+        // the legacy RGB path did not write, or be unavailable entirely.
+        let writtenImages = manifest.captureEvidence?.images
+        manifest.height?.base.sighting = baseSighting?.comparingRecordedRGB(
+            file: baseAimExtra?.rgbFile,
+            evidence: baseJPEG == nil ? nil : writtenImages?.first { $0.role == "base" })
+        manifest.height?.top.sighting = topSighting?.comparingRecordedRGB(
+            file: topAimExtra?.rgbFile,
+            evidence: topJPEG == nil ? nil : writtenImages?.first { $0.role == "top" })
         manifest.replaySelfcheck = .init(status: "fail", rerunValue: nil, delta: nil)
         do {
             try RawCaptureStore.writeManifest(manifest, id: id)

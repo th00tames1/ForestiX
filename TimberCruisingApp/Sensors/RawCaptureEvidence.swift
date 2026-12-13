@@ -136,6 +136,82 @@ public struct RawCameraJPEG: Sendable {
     public var metadata: RawCapturedImage
 }
 
+enum RawCaptureFrameID {
+    static func arkit(timestamp: TimeInterval) -> String {
+        "ar_frame_time_bits:" + String(timestamp.bitPattern, radix: 16)
+    }
+}
+
+/// The geometry used for one height angle, whether or not its JPEG or
+/// depth could be captured. The exact shutter pose is not the replay pose:
+/// the legacy base pose's translation may be rebased to the standing point.
+public struct RawHeightSighting: Codable, Sendable, Equatable {
+    public enum RGBFrameRelation: String, Codable, Sendable, Equatable {
+        case same, different, unverified, unavailable
+    }
+
+    public let sourceFrameId: String
+    public let cameraFrameSeconds: Double
+    public let coordinateSpace: String
+    public let imagePixel: [Double]
+    public let imageWidth: Int
+    public let imageHeight: Int
+    public let intrinsics: [Double]
+    public let cameraPose: [Double]
+    public private(set) var rgbFrameRelation: RGBFrameRelation
+
+    enum CodingKeys: String, CodingKey {
+        case sourceFrameId = "source_frame_id", cameraFrameSeconds = "camera_frame_seconds"
+        case coordinateSpace = "coordinate_space", imagePixel = "image_pixel"
+        case imageWidth = "image_width", imageHeight = "image_height", intrinsics
+        case cameraPose = "camera_pose", rgbFrameRelation = "rgb_frame_relation"
+    }
+
+    var hasValidGeometry: Bool {
+        !sourceFrameId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && cameraFrameSeconds.isFinite && coordinateSpace == "camera_pixels_native"
+            && imageWidth > 0 && imageHeight > 0 && imagePixel.count == 2
+            && intrinsics.count == 9 && cameraPose.count == 16
+            && imagePixel.allSatisfy(\.isFinite) && intrinsics.allSatisfy(\.isFinite)
+            && cameraPose.allSatisfy(\.isFinite)
+    }
+
+    init?(timestamp: TimeInterval, imagePixel: SIMD2<Double>, imageSize: SIMD2<Int>,
+          intrinsics: simd_float3x3, cameraPose: simd_float4x4) {
+        let matrix = (0..<3).flatMap { c in (0..<3).map { r in Double(intrinsics[c, r]) } }
+        let pose = RawCaptureMatrix.flat(cameraPose)
+        guard timestamp.isFinite, imagePixel.x.isFinite, imagePixel.y.isFinite,
+              imageSize.x > 0, imageSize.y > 0, matrix.allSatisfy(\.isFinite),
+              pose.allSatisfy(\.isFinite) else { return nil }
+        sourceFrameId = RawCaptureFrameID.arkit(timestamp: timestamp)
+        cameraFrameSeconds = timestamp
+        coordinateSpace = "camera_pixels_native"
+        self.imagePixel = [imagePixel.x, imagePixel.y]
+        imageWidth = imageSize.x
+        imageHeight = imageSize.y
+        self.intrinsics = matrix
+        self.cameraPose = pose
+        rgbFrameRelation = .unavailable
+    }
+
+    /// Compare against the writer's output, not merely the in-memory JPEG.
+    /// Legacy RGB may be saved without usable provenance; that is unverified.
+    func comparingRecordedRGB(file: String?, evidence: RawCapturedImage?) -> Self {
+        var copy = self
+        let evidenceFile = evidence?.file?.file
+        if file == nil, evidenceFile == nil {
+            copy.rgbFrameRelation = .unavailable
+        } else if let evidenceFile, file == nil || file == evidenceFile,
+                  let imageID = evidence?.sourceFrameId,
+                  !imageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            copy.rgbFrameRelation = sourceFrameId == imageID ? .same : .different
+        } else {
+            copy.rgbFrameRelation = .unverified
+        }
+        return copy
+    }
+}
+
 public enum RawCaptureEvidenceIO {
     static func attachImage(_ metadata: RawCapturedImage?,data: Data?,file: String?,role: String,directory: URL) throws -> RawCapturedImage? {
         guard var metadata else { return nil }
@@ -171,7 +247,7 @@ public enum RawCaptureEvidenceIO {
             cameraPose: RawCaptureMatrix.flat(f.cameraPoseWorld),
             intrinsics: (0..<3).flatMap { c in (0..<3).map { r in Double(f.intrinsics[c,r]) } },
             viewToDepth: f.viewMapping?.flattened,viewportRevision: f.viewportRevision.map(String.init),
-            sourceFrameId: "ar_frame_time_bits:"+String(f.timestamp.bitPattern,radix: 16),
+            sourceFrameId: RawCaptureFrameID.arkit(timestamp: f.timestamp),
             depthInputPolicy: f.dbhDepthInputPolicy == DBHMeasurementDepth.legacy ? nil : f.dbhDepthInputPolicy)
     }
     public static func readFrame(_ meta: RawCapturedFrame,directory: URL) throws -> ARDepthFrame {

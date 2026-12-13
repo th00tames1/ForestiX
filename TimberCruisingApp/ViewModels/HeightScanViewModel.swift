@@ -363,9 +363,11 @@ public final class HeightScanViewModel: ObservableObject {
     private var recordBaseFrame: ARDepthFrame?
     private var recordBaseJPEG: Data?
     private var recordBaseImageMetadata: RawCapturedImage?
+    private var recordBaseSighting: RawHeightSighting?
     private var recordTopFrame: ARDepthFrame?
     private var recordTopJPEG: Data?
     private var recordTopImageMetadata: RawCapturedImage?
+    private var recordTopSighting: RawHeightSighting?
 
     // MARK: - Construction
 
@@ -748,6 +750,7 @@ public final class HeightScanViewModel: ObservableObject {
         lastPoseSampleTime = 0
         recordBaseFrame = nil; recordBaseJPEG = nil; recordBaseImageMetadata = nil
         recordTopFrame = nil; recordTopJPEG = nil; recordTopImageMetadata = nil
+        recordBaseSighting = nil; recordTopSighting = nil
         recordAnchorPose = session.latestDepthFrame?.cameraPoseWorld ?? matrix_identity_float4x4
         recordAnchorTime = session.latestDepthFrame?.timestamp ?? 0
         if rawCaptureEnabled {
@@ -916,6 +919,7 @@ public final class HeightScanViewModel: ObservableObject {
         rawIMU?.mark("top", arTimestamp: aim.timestamp, cameraPose: RawCaptureMatrix.flat(recordTopPose), note: "view_center")
         recordTopFrame = aim.depth
         recordTopJPEG = aim.jpeg?.data; recordTopImageMetadata = aim.jpeg?.metadata
+        recordTopSighting = rawCaptureEnabled ? aim.rawSighting : nil
         compute()
         rebuildSceneMarkers()
     }
@@ -944,6 +948,7 @@ public final class HeightScanViewModel: ObservableObject {
         rawIMU?.mark("base", arTimestamp: aim.timestamp, cameraPose: RawCaptureMatrix.flat(recordBasePose), note: "view_center")
         recordBaseFrame = aim.depth
         recordBaseJPEG = aim.jpeg?.data; recordBaseImageMetadata = aim.jpeg?.metadata
+        recordBaseSighting = rawCaptureEnabled ? aim.rawSighting : nil
         state = .aimTopArmed
         rebuildSceneMarkers()
     }
@@ -977,6 +982,7 @@ public final class HeightScanViewModel: ObservableObject {
         // absolute point would be testing a path the app no longer has.
         standingOffsetFromAnchor = anchorPointWorld.map { standingPointWorld - $0 }
         recordBasePose = session.latestDepthFrame?.cameraPoseWorld ?? matrix_identity_float4x4
+        recordBaseSighting = nil
         state = .aimTopArmed
         rebuildSceneMarkers()
     }
@@ -989,6 +995,7 @@ public final class HeightScanViewModel: ObservableObject {
         else { return }
         self.alphaTopRad = alphaTopRad
         recordTopPose = session.latestDepthFrame?.cameraPoseWorld ?? matrix_identity_float4x4
+        recordTopSighting = nil
         compute()
         rebuildSceneMarkers()
     }
@@ -1028,6 +1035,7 @@ public final class HeightScanViewModel: ObservableObject {
         lastPoseSampleTime = 0
         recordBaseFrame = nil; recordBaseJPEG = nil; recordBaseImageMetadata = nil
         recordTopFrame = nil; recordTopJPEG = nil; recordTopImageMetadata = nil
+        recordBaseSighting = nil; recordTopSighting = nil
         lastCaptureOutcome = nil
         // The previous bundle is no longer "the capture on screen" — a truth
         // typed after a retake must not land on the abandoned measurement.
@@ -1204,6 +1212,7 @@ public final class HeightScanViewModel: ObservableObject {
         let topFrame = recordTopFrame
         let topJPEG = recordTopJPEG
         let baseImageMetadata = recordBaseImageMetadata; let topImageMetadata = recordTopImageMetadata
+        let baseSighting = recordBaseSighting; let topSighting = recordTopSighting
         let angleSource = alphaBaseSampleCount == 1 && alphaTopSampleCount == 1 ? "view_center" : "camera_pose"
         let inertial = rawIMU?.finish()
         rawIMU = nil
@@ -1214,6 +1223,7 @@ public final class HeightScanViewModel: ObservableObject {
         recordAnchorFrame = nil; recordAnchorJPEG = nil; recordAnchorImageMetadata = nil
         recordBaseFrame = nil; recordBaseJPEG = nil; recordBaseImageMetadata = nil
         recordTopFrame = nil; recordTopJPEG = nil; recordTopImageMetadata = nil
+        recordBaseSighting = nil; recordTopSighting = nil
         recordPoseSamples.removeAll()
         rawObservationTask?.cancel(); rawObservationTask = nil
         session.setRawHeightEvidence(client: arClientID,enabled: false)
@@ -1246,7 +1256,7 @@ public final class HeightScanViewModel: ObservableObject {
                 topFrame: topFrame, topJPEG: topJPEG,baseImageMetadata: baseImageMetadata,
                 topImageMetadata: topImageMetadata,captureEvidence: captured,
                 inertial: inertial,anchorFrame: anchorFrame,anchorJPEG: anchorJPEG,anchorImageMetadata: anchorImageMetadata,
-                heightAngleSource: angleSource)
+                heightAngleSource: angleSource, baseSighting: baseSighting, topSighting: topSighting)
             let proof = RawCaptureStore.loadManifest(id: id)?.captureEvidence
             await publish(outcome,proof?.replayValue,proof?.replayStatus)
         }

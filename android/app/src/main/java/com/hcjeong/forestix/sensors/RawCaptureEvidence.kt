@@ -52,6 +52,64 @@ data class RawCapturedImage(val role:String,val file:RawCapturedFile?,val width:
     val sourceFrameId:String?=null,val imageSensorId:String?=null)
 data class RawCameraJPEG(val data:ByteArray,val metadata:RawCapturedImage)
 
+/** Optional geometry for the exact frame that supplied a measured height angle. */
+class RawHeightSighting private constructor(
+    val sourceFrameId: String,
+    val cameraFrameSeconds: Double,
+    val imagePixel: List<Double>,
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val intrinsics: List<Double>,
+    val cameraPose: List<Double>,
+) {
+    internal fun json(rgbWritten: Boolean, rgbSourceFrameId: String?): JsonObject = buildJsonObject {
+        put("source_frame_id", sourceFrameId)
+        put("camera_frame_seconds", cameraFrameSeconds)
+        put("coordinate_space", "camera_pixels_native")
+        put("image_pixel", JsonArray(imagePixel.map(::JsonPrimitive)))
+        put("image_width", imageWidth)
+        put("image_height", imageHeight)
+        put("intrinsics", JsonArray(intrinsics.map(::JsonPrimitive)))
+        put("camera_pose", JsonArray(cameraPose.map(::JsonPrimitive)))
+        put("rgb_frame_relation", when {
+            !rgbWritten -> "unavailable"
+            rgbSourceFrameId.isNullOrBlank() -> "unverified"
+            rgbSourceFrameId == sourceFrameId -> "same"
+            else -> "different"
+        })
+    }
+
+    companion object {
+        internal fun fromArCore(
+            timestampNanos: Long,
+            u: Float, v: Float,
+            width: Int, height: Int,
+            fx: Float, fy: Float, cx: Float, cy: Float,
+            cameraPose: FloatArray,
+        ): RawHeightSighting? {
+            if (timestampNanos <= 0 || width <= 0 || height <= 0 ||
+                !u.isFinite() || !v.isFinite() ||
+                !fx.isFinite() || !fy.isFinite() || fx <= 0f || fy <= 0f ||
+                !cx.isFinite() || !cy.isFinite() ||
+                cameraPose.size != 16 || cameraPose.any { !it.isFinite() }
+            ) return null
+            return RawHeightSighting(
+                sourceFrameId = "arcore_frame_ns:$timestampNanos",
+                cameraFrameSeconds = timestampNanos / 1e9,
+                imagePixel = listOf(u.toDouble(), v.toDouble()),
+                imageWidth = width,
+                imageHeight = height,
+                intrinsics = listOf(
+                    fx.toDouble(), 0.0, 0.0,
+                    0.0, fy.toDouble(), 0.0,
+                    cx.toDouble(), cy.toDouble(), 1.0,
+                ),
+                cameraPose = cameraPose.map(Float::toDouble),
+            )
+        }
+    }
+}
+
 /** Separate actual reading from legacy canonical replay. Nil is unrecorded, never zero. */
 data class RawCaptureEvidence(val measurementId:String,val clock:String="elapsed_realtime_seconds",val resultSeconds:Double,
     val displayedResult:RawCapturedResult,val ai:FieldAIProvenance=FieldAIProvenance(),val frames:List<RawCapturedFrame> = emptyList(),

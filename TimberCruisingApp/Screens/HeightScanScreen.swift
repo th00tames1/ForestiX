@@ -1903,17 +1903,16 @@ public struct HeightScanScreen: View {
         // Rebuild the recording context (tree number, plot, project)
         // from LIVE values as the measurement opens — see DBHScanScreen.
         configureRawCapture()
-        let hitType = settings.measurementSource == .lidar ? "lidarMesh" : "estimatedPlane"
         // The ANCHOR-specific raycast, not the general one: it applies the
         // ≤ 5 m gate and the plane facing test inside the selection, so a
         // grazed ground plane can no longer consume the tap and leave the "+"
         // looking broken. See `ARCenterRaycaster.screenCenterAnchorHit`. The
         // view model's own range gate below is unchanged and still authoritative.
-        let hit = raycaster.screenCenterAnchorHit(maxDistM: HeightScanViewModel.anchorMaxRangeM)
+        let hit = raycaster.screenCenterAnchorCandidate(maxDistM: HeightScanViewModel.anchorMaxRangeM)
         anchorTooClose = raycaster.lastPlacementRangeRejection == .tooClose
         let fix = Self.currentGPS()
         viewModel.rawCaptureGPS = fix
-        viewModel.anchorHereNow(screenCenterHit: hit,hitType: hitType,
+        viewModel.anchorHereNow(screenCenterHit: hit?.position,hitType: hit?.source.rawValue ?? "unknown",
             rangeRejection: raycaster.lastPlacementRangeRejection)
         if viewModel.state == .walking { nearTreeFix = fix }
     }

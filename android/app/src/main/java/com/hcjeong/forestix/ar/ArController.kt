@@ -24,6 +24,7 @@ import com.hcjeong.forestix.common.HeightSampleFreshness
 import com.hcjeong.forestix.sensors.ArDepthFrame
 import com.hcjeong.forestix.sensors.DbhDepthInputPolicy
 import com.hcjeong.forestix.sensors.DbhDepthTrace
+import com.hcjeong.forestix.sensors.RawHeightSighting
 import com.hcjeong.forestix.common.MeasurementTargetRange
 import kotlinx.serialization.json.*
 import java.nio.ByteOrder
@@ -433,6 +434,7 @@ class ArController {
     internal data class HeightAimSighting(
         val camera: HeightCameraSnapshot,
         private val direction: Vec3,
+        val evidence: RawHeightSighting?,
     ) {
         val source: String get() = HeightReticleGeometry.SIGHTING_SOURCE
         val elevationRad: Float = HeightReticleGeometry.pitch(direction)
@@ -441,27 +443,36 @@ class ArController {
             HeightReticleGeometry.pointAtHorizontalDistance(camera.position, direction, distanceM)
     }
 
-    internal fun heightAimSighting(): HeightAimSighting? {
+    internal fun heightAimSighting(recordEvidence: Boolean): HeightAimSighting? {
         if (viewWidthPx <= 1 || viewHeightPx <= 1) return null
         val f = frame ?: return null
         val sample = heightCameraSnapshot() ?: return null
         if (f.timestamp != sample.timestampNanos) return null
-        val direction = try {
+        return try {
             val imageCenter = floatArrayOf(Float.NaN, Float.NaN)
             f.transformCoordinates2d(Coordinates2d.VIEW_NORMALIZED, floatArrayOf(0.5f, 0.5f),
                 Coordinates2d.IMAGE_PIXELS, imageCenter)
             val intrinsics = f.camera.imageIntrinsics
             val focal = intrinsics.focalLength
             val principal = intrinsics.principalPoint
-            HeightReticleGeometry.worldDirectionForImagePixel(
+            val direction = HeightReticleGeometry.worldDirectionForImagePixel(
                 imageCenter[0], imageCenter[1], focal[0], focal[1], principal[0], principal[1], sample.poseMatrix,
-            )
+            ) ?: return null // Never substitute the optical axis for a missing reticle projection.
+            // Never mix another frame's view transform/intrinsics with the tap pose.
+            if (frame !== f || f.timestamp != sample.timestampNanos) return null
+
+            // Raw-only metadata must never turn an already valid ray into a refused tap.
+            val evidence = if (recordEvidence) runCatching {
+                val size = intrinsics.imageDimensions
+                RawHeightSighting.fromArCore(
+                    sample.timestampNanos, imageCenter[0], imageCenter[1], size[0], size[1],
+                    focal[0], focal[1], principal[0], principal[1], sample.poseMatrix,
+                )?.takeIf { frame === f && f.timestamp == sample.timestampNanos }
+            }.getOrNull() else null
+            HeightAimSighting(sample, direction, evidence).takeIf { it.elevationRad.isFinite() }
         } catch (_: Exception) {
             null
-        } ?: return null // No reticle projection: never substitute the optical axis.
-        // Never mix another frame's view transform/intrinsics with the tap pose.
-        if (frame !== f || f.timestamp != sample.timestampNanos) return null
-        return HeightAimSighting(sample, direction).takeIf { it.elevationRad.isFinite() }
+        }
     }
 
     fun currentCameraPosition(): Vec3? {

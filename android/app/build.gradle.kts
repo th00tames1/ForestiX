@@ -42,8 +42,8 @@ android {
         targetSdk = 34
         // Increment for each distributed APK. Its GitHub release tag is
         // android-work-build-<versionCode> (test) or android-build-<versionCode> (stable).
-        versionCode = 9
-        versionName = "1.0.5"
+        versionCode = 10
+        versionName = "1.0.6"
 
         vectorDrawables { useSupportLibrary = true }
     }

@@ -941,8 +941,8 @@ public enum RawCaptureStore {
 
     // MARK: Export ZIP
 
-    /// Zip the entire raw-captures tree (stored, uncompressed) so the whole
-    /// research corpus can leave the device via the share sheet.
+    /// Nil includes the entire tree. A selection must contain at least one
+    /// exact bundle directory name, never a prefix or an arbitrary path.
     ///
     /// STREAMED, entry by entry, straight to a temp file: the previous version
     /// read every bundle into an array of `Data` and then concatenated a
@@ -952,7 +952,7 @@ public enum RawCaptureStore {
     ///
     /// Off the main actor (`nonisolated`, callers use a detached task) and
     /// THROWING — an export that fails must say so, not return silently.
-    public static func exportZIPStreaming() throws -> URL {
+    public static func exportZIPStreaming(selected: Set<String>? = nil) throws -> URL {
         let fm = FileManager.default
         // Export partial/unreadable bundles too; never clean source evidence
         // as a side effect of exporting it.
@@ -961,12 +961,19 @@ public enum RawCaptureStore {
         let root = rootDirectory.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = root.path + "/"
         let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: Array(resourceKeys))
+        var readError: Error?
+        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: Array(resourceKeys),
+                                     errorHandler: { _, error in readError = error; return false })
         else { throw RawCaptureError.bundleMissing("raw-captures folder unreadable") }
 
         var files: [(name: String, url: URL)] = []
+        var manifests: Set<String> = []
         for case let url as URL in en {
             let kind = try url.resourceValues(forKeys: resourceKeys)
+            if let selected, en.level == 1, !selected.contains(url.lastPathComponent) {
+                if kind.isDirectory == true { en.skipDescendants() }
+                continue
+            }
             let path = url.resolvingSymlinksInPath().standardizedFileURL.path
             guard kind.isSymbolicLink != true, path.hasPrefix(rootPrefix) else {
                 throw RawCaptureError.writeFailed("Unexpected path in raw captures")
@@ -976,16 +983,28 @@ public enum RawCaptureStore {
                 throw RawCaptureError.writeFailed("Unreadable file in raw captures")
             }
             let rel = String(path.dropFirst(rootPrefix.count))
+            if let selected {
+                let parts = rel.split(separator: "/")
+                guard parts.count >= 2, selected.contains(String(parts[0])) else {
+                    throw RawCaptureError.writeFailed("Unexpected capture path")
+                }
+                if parts.count == 2 && parts[1] == "manifest.json" { manifests.insert(String(parts[0])) }
+            }
             files.append((name: "raw-captures/" + rel, url: url))
+        }
+        if let readError { throw readError }
+        if let selected, manifests != selected {
+            throw RawCaptureError.bundleMissing("A selected capture is unavailable. Refresh and select again.")
         }
         guard !files.isEmpty else {
             throw RawCaptureError.bundleMissing("no captures to export")
         }
 
+        let prefix = selected == nil ? "forestix-raw-captures" : "forestix-selected-captures"
         let out = fm.temporaryDirectory
             // The save picker may still be reading a prior export. Always
             // stage a new file, even if two export requests start together.
-            .appendingPathComponent("forestix-raw-captures-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString).zip")
+            .appendingPathComponent("\(prefix)-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString).zip")
         let writer = try ZipStreamWriter(url: out)
         do {
             for f in files { try writer.add(name: f.name, fileURL: f.url) }
@@ -996,6 +1015,29 @@ public enum RawCaptureStore {
             throw error
         }
         return out
+    }
+
+    /// Publish a finished, app-staged ZIP with a same-container move. A Files
+    /// provider is optional and no second copy is needed for local storage.
+    public static func savePreparedZIP(_ source: URL, documents: URL) throws -> URL {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        let info = try source.resourceValues(forKeys: keys)
+        guard source.pathExtension == "zip", info.isRegularFile == true, info.isSymbolicLink != true,
+              let size = info.fileSize, size > 0 else {
+            throw RawCaptureError.writeFailed("Prepared ZIP is missing or empty.")
+        }
+        let folder = documents.appendingPathComponent("Exports", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+            throw RawCaptureError.writeFailed("Invalid Exports folder.")
+        }
+        let destination = folder.appendingPathComponent(source.lastPathComponent)
+        try fm.moveItem(at: source, to: destination)
+        guard try destination.resourceValues(forKeys: keys).fileSize == size else {
+            throw RawCaptureError.writeFailed("Could not verify the ZIP in Exports.")
+        }
+        return destination
     }
 
     // (The old nil-returning `exportZIP()` is deliberately gone: a corpus

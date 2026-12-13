@@ -1,8 +1,9 @@
 #if os(iOS)
 import SwiftUI
 import UIKit
+import Sensors
 
-/// Owns the prepared on-disk ZIP until the user chooses where to save a copy.
+/// The primary save is local. A document picker can export an additional copy.
 /// The Files picker gets only a URL, never an in-memory copy of the archive.
 @MainActor
 final class ZIPFilesExport: ObservableObject {
@@ -27,6 +28,7 @@ final class ZIPFilesExport: ObservableObject {
     @Published private(set) var notice: String?
     @Published var error: String?
     @Published var pickerItem: SaveRequest?
+    @Published private(set) var localFolder: String?
     private var activeSaveID: UUID?
     private var pendingOutcome: SaveOutcome?
 
@@ -41,12 +43,28 @@ final class ZIPFilesExport: ObservableObject {
             do {
                 let artifact = try await build()
                 lastPrepared = artifact
+                localFolder = nil
+                do {
+                    let source = artifact.url
+                    let saved = try await Task.detached(priority: .utility) {
+                        let documents = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                                                    appropriateFor: nil, create: true)
+                        return try RawCaptureStore.savePreparedZIP(source, documents: documents)
+                    }.value
+                    lastPrepared = Prepared(url: saved, auditSummary: artifact.auditSummary)
+                    let device = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+                    let folder = "Files → On My \(device) → Forestix → Exports"
+                    localFolder = folder
+                    notice = "Saved: \(folder)"
+                } catch {
+                    notice = "Local save failed. Choose another location."
+                    self.error = "\(error.localizedDescription) Use Save ZIP to save the prepared file elsewhere."
+                }
                 isPreparing = false
-                saveLastZIP()
             } catch {
                 isPreparing = false
                 self.error = error.localizedDescription
-                notice = "ZIP could not be prepared."
+                notice = lastPrepared == nil ? "ZIP could not be prepared." : "Export failed. Previous ZIP still available."
             }
         }
     }
@@ -99,10 +117,10 @@ final class ZIPFilesExport: ObservableObject {
         case .saved(let filename):
             notice = "Saved to Files: \(filename)"
         case .cancelled:
-            notice = "ZIP not saved. You can try again."
+            notice = localFolder.map { "Local ZIP: \($0)" } ?? "Save not confirmed. ZIP ready to retry."
         case .failed:
-            notice = "ZIP not saved."
-            error = "Files did not confirm a saved copy. Tap Save last ZIP and choose a destination again."
+            notice = localFolder.map { "Local ZIP: \($0)" } ?? "ZIP ready to retry."
+            error = "Files did not confirm the additional copy. Choose another destination."
         }
     }
 }
@@ -140,11 +158,14 @@ struct ZIPFilesExportPresentation: ViewModifier {
                             .accessibilityIdentifier("rawCaptures.exportNotice")
                         Spacer(minLength: 0)
                         if export.lastPrepared != nil {
-                            Button("Save last ZIP") { export.saveLastZIP() }
+                            Button(export.localFolder == nil ? "Save ZIP" : "Save a copy") { export.saveLastZIP() }
                                 .buttonStyle(.bordered)
                                 .disabled(export.isBusy)
                                 .accessibilityIdentifier("rawCaptures.saveLastZIP")
                         }
+                    }
+                    if let saved = export.lastPrepared, export.localFolder != nil {
+                        Text(saved.url.lastPathComponent).font(.caption2).lineLimit(1).truncationMode(.middle)
                     }
                     if let audit = export.lastPrepared?.auditSummary {
                         Text(audit).font(.caption).foregroundStyle(.secondary)

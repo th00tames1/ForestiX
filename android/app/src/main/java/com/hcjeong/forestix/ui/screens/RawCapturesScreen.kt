@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -78,6 +81,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.sqrt
@@ -86,7 +92,7 @@ private const val REL_TOL = 1e-3
 
 /// Both ZIP choices retain the raw corpus even when Field Log has moved on.
 private const val CORPUS_COMPLETENESS_NOTICE =
-    "Raw ZIP includes every stored bundle, even for retaken or deleted readings. " +
+    "The full raw ZIP includes retakes, deleted readings’ sensor files and incomplete bundles. " +
         "Complete field-study ZIP also includes IDs, references, timings, settings, results and an integrity audit."
 
 /// Minimum scored captures before the ranking table dares to crown a winner
@@ -184,6 +190,21 @@ fun RawCapturesScreen(nav: NavController) {
     var clearConfirm by remember { mutableStateOf(false) }
     val zipSave=rememberZipDocumentSave()
     val exporting=zipSave.busy
+    var choosingCaptures by remember { mutableStateOf(false) }
+    fun exportRaw(ids: Set<String>? = null) {
+        zipSave.prepare {
+            env.fieldStudy.awaitCaptureEvidence()
+            val res = RawCaptureStore.exportZip(context, ids)
+            val zip = res.file ?: throw IOException(res.error ?: "Raw archive unavailable.")
+            PreparedZip(zip, zip.name, ids?.let { "${it.size} selected captures · Sensor files only" })
+        }
+    }
+    if (choosingCaptures) {
+        RawSelectionDialog(summaries, onDismiss = { choosingCaptures = false }) {
+            choosingCaptures = false
+            exportRaw(it)
+        }
+    }
 
     // PREVIEW-THEN-COMMIT over the cruise diameters. Nothing here decides
     // anything — the rule, the tolerance and the skip reasons are
@@ -251,18 +272,19 @@ fun RawCapturesScreen(nav: NavController) {
                 }
                 FormDivider(startIndent = ForestixSpace.md)
                 RawActionRow(
-                    title = "Save raw ZIP (sensor files only)",
+                    title = "Select raw captures…",
+                    icon = Icons.Filled.Download,
+                    enabled = !exporting && summaries.isNotEmpty(),
+                ) { choosingCaptures = true }
+                FormDivider(startIndent = ForestixSpace.md)
+                RawActionRow(
+                    title = "Save all raw captures (ZIP)",
                     icon = Icons.Filled.Download,
                     // Unreadable bundles still count here: this is the only
                     // way to get their bytes off the phone.
                     enabled = RawCaptureExportAvailability.canExportRaw(inventory,exporting,heightTrackingCount),
                 ) {
-                    zipSave.prepare {
-                        env.fieldStudy.awaitCaptureEvidence()
-                        val res = RawCaptureStore.exportZip(context)
-                        val zip=res.file?:throw IOException(res.error?:"Raw archive unavailable.")
-                        PreparedZip(zip,zip.name)
-                    }
+                    exportRaw()
                 }
                 if (zipSave.hasLastZip) {
                     FormDivider(startIndent = ForestixSpace.md)
@@ -533,7 +555,45 @@ fun RawCapturesScreen(nav: NavController) {
 }
 
 @Composable
-private fun CaptureRow(s: RawCaptureStore.Summary, onClick: () -> Unit) {
+private fun RawSelectionDialog(
+    summaries: List<RawCaptureStore.Summary>, onDismiss: () -> Unit, onSave: (Set<String>) -> Unit,
+) {
+    val groups = remember(summaries) { summaries.groupBy { shortDate(it.createdAt).take(10) } }
+    var selected by remember { mutableStateOf(emptySet<String>()) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Select raw captures") },
+        text = {
+            LazyColumn {
+                item { Text("Sensor files only. Tap a date to select that day.") }
+                groups.forEach { (date, captures) ->
+                    item {
+                        val ids = captures.map { it.id }
+                        val all = selected.containsAll(ids)
+                        TextButton(onClick = { selected = if (all) selected - ids.toSet() else selected + ids }) {
+                            Text("${date.ifBlank { "Unknown date" }} · ${ids.count { it in selected }}/${ids.size}  ${if (all) "Clear" else "Select day"}")
+                        }
+                    }
+                    items(captures, key = { it.id }) { capture ->
+                        val id = capture.id
+                        CaptureRow(capture, selected = id in selected) {
+                            selected = if (id in selected) selected - id else selected + id
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = selected.isNotEmpty(), onClick = { onSave(selected) }) {
+                Text("Save ZIP (${selected.size})")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun CaptureRow(s: RawCaptureStore.Summary, selected: Boolean? = null, onClick: () -> Unit) {
     val colors = Forestix.colors
     val type = Forestix.type
     Row(
@@ -563,7 +623,8 @@ private fun CaptureRow(s: RawCaptureStore.Summary, onClick: () -> Unit) {
             Icon(Icons.Filled.Error, contentDescription = "Replay check failed",
                 tint = colors.confidenceBad, modifier = Modifier.size(18.dp))
         }
-        Icon(
+        if (selected != null) Checkbox(checked = selected, onCheckedChange = null)
+        else Icon(
             Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
             tint = colors.textTertiary, modifier = Modifier.size(14.dp),
         )
@@ -1277,5 +1338,7 @@ private fun formatBytes(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
-private fun shortDate(iso: String): String =
-    if (iso.length >= 19) iso.substring(0, 19).replace('T', ' ') else iso
+private val captureDateFormat = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.US)
+private fun shortDate(iso: String): String = runCatching {
+    captureDateFormat.format(Instant.parse(iso).atZone(ZoneId.systemDefault()))
+}.getOrElse { iso }

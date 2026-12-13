@@ -32,6 +32,8 @@ public struct RawCapturesScreen: View {
     @State private var confirmClear = false
     #if os(iOS)
     @StateObject private var zipExport = ZIPFilesExport()
+    @State private var choosingCaptures = false
+    @State private var selectedIDs = Set<String>()
     #endif
 
     public init() {}
@@ -58,9 +60,16 @@ public struct RawCapturesScreen: View {
                     .disabled(zipExport.isBusy)
                     .accessibilityIdentifier("rawCaptures.exportComplete")
                     Button {
+                        selectedIDs = []
+                        choosingCaptures = true
+                    } label: {
+                        Label("Select raw captures…", systemImage: "checklist")
+                    }
+                    .disabled(summaries.isEmpty || zipExport.isBusy)
+                    Button {
                         exportCorpus()
                     } label: {
-                        Label("Raw ZIP (sensor files only)", systemImage: "archivebox")
+                        Label("All raw captures (ZIP)", systemImage: "archivebox")
                     }
                     .disabled(!RawCaptureExportAvailability.canExportRaw(inventory,isExporting: zipExport.isBusy))
                     .accessibilityIdentifier("rawCaptures.exportRaw")
@@ -73,9 +82,66 @@ public struct RawCapturesScreen: View {
         }
         #if os(iOS)
         .modifier(ZIPFilesExportPresentation(export: zipExport))
+        .sheet(isPresented: $choosingCaptures) { selectionSheet }
         #endif
         .onAppear(perform: reload)
     }
+
+    #if os(iOS)
+    private var selectionSheet: some View {
+        let groups = Dictionary(grouping: summaries) { String(shortDate($0.manifest.createdAt).prefix(10)) }
+        return NavigationStack {
+            List {
+                Text("Sensor files only. Select a date or individual captures.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                ForEach(groups.keys.sorted(by: >), id: \.self) { date in
+                    selectionSection(date: date, captures: groups[date] ?? [])
+                }
+            }
+            .navigationTitle("Select raw captures")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { choosingCaptures = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save ZIP (\(selectedIDs.count))") {
+                        choosingCaptures = false
+                        exportCorpus(selected: selectedIDs)
+                    }.disabled(selectedIDs.isEmpty || zipExport.isBusy)
+                }
+            }
+        }
+    }
+
+    private func selectionSection(date: String, captures: [RawCaptureSummary]) -> some View {
+        let ids = Set(captures.map(\.id))
+        let all = ids.isSubset(of: selectedIDs)
+        return Section {
+            ForEach(captures) { item in
+                Button {
+                    if !selectedIDs.insert(item.id).inserted { selectedIDs.remove(item.id) }
+                } label: {
+                    HStack {
+                        Image(systemName: selectedIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                        row(item)
+                    }
+                }
+                .accessibilityValue(selectedIDs.contains(item.id) ? "Selected" : "Not selected")
+            }
+        } header: {
+            Button {
+                if all { selectedIDs.subtract(ids) } else { selectedIDs.formUnion(ids) }
+            } label: {
+                HStack {
+                    Text(date.isEmpty ? "Unknown date" : date)
+                    Spacer()
+                    Text(all ? "Clear" : "Select day (\(ids.count))")
+                }
+            }
+        }
+    }
+    #endif
 
     private var storageSection: some View {
         Section {
@@ -307,7 +373,7 @@ public struct RawCapturesScreen: View {
 
     /// A reading can disappear from the field log while its bundle remains on disk.
     static let corpusCompletenessNotice =
-        "Raw ZIP includes all stored captures, even for retaken or deleted readings. "
+        "The full raw ZIP includes retakes and sensor files for deleted readings. "
         + "The field-study ZIP also includes IDs, references, timings, settings, results and an integrity audit."
 
     /// "X MB on device · Y GB free".
@@ -334,14 +400,14 @@ public struct RawCapturesScreen: View {
     /// main thread from a SwiftUI button — on a real corpus that is a jetsam
     /// kill, and the field data is stranded on the phone with no way off.
     /// Failures now surface in an alert instead of silently doing nothing.
-    private func exportCorpus() {
+    private func exportCorpus(selected: Set<String>? = nil) {
         #if os(iOS)
         zipExport.prepare {
             await PendingWorkRegistry.rawCapture.waitUntilIdle()
             let url = try await Task.detached(priority: .userInitiated) {
-                try RawCaptureStore.exportZIPStreaming()
+                try RawCaptureStore.exportZIPStreaming(selected: selected)
             }.value
-            return ZIPFilesExport.Prepared(url: url)
+            return ZIPFilesExport.Prepared(url: url, auditSummary: selected.map { "\($0.count) selected captures · Sensor files only" })
         }
         #endif
     }
@@ -497,14 +563,18 @@ public struct RawCapturesScreen: View {
     }
 
     private func shortDate(_ iso: String) -> String {
-        // created_at is ISO8601 with fractional seconds; show the date +
-        // HH:MM prefix without a heavy formatter round-trip.
-        guard iso.count >= 16 else { return iso }
-        let dayPart = iso.prefix(10)
-        let timeStart = iso.index(iso.startIndex, offsetBy: 11)
-        let timeEnd = iso.index(iso.startIndex, offsetBy: 16)
-        return "\(dayPart) \(iso[timeStart..<timeEnd])"
+        guard let date = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(iso))
+                ?? (try? Date.ISO8601FormatStyle().parse(iso)) else { return iso }
+        return Self.localDate.string(from: date)
     }
+
+    private static let localDate: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter
+    }()
 }
 
 // MARK: - Detail

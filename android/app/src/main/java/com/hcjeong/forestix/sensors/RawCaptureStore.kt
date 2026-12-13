@@ -861,22 +861,48 @@ object RawCaptureStore {
     /// A completed cache file, or the reason the archive could not be produced.
     data class ExportResult(val file: File?, val error: String?)
 
-    /// Stream the whole raw-captures directory into a staged cache ZIP. Keep
+    /// Null means the entire directory, including damaged bundles and orphan traces.
+    /// Resolve selections against actual directory entries, never as user paths.
+    internal fun rawExportFiles(src: File, selected: Set<String>?): Sequence<File> {
+        require(selected == null || selected.isNotEmpty()) { "Select at least one capture." }
+        fun checked(file: File): File {
+            require(!java.nio.file.Files.isSymbolicLink(file.toPath())) { "Unexpected link in raw captures." }
+            return file
+        }
+        val entries = src.listFiles() ?: throw java.io.IOException("Cannot read raw captures.")
+        val roots = if (selected == null) entries.toList() else {
+            val bundles = entries.filter { it.name in selected && checked(it).isDirectory }
+            check(bundles.size == selected.size && bundles.all { checked(File(it, "manifest.json")).isFile }) {
+                "A selected capture is no longer available. Refresh and select again."
+            }
+            val traces = selected.mapTo(hashSetOf()) { "height-tracking-$it.json" }
+            bundles + entries.filter { it.name in traces && checked(it).isFile }
+        }
+        return roots.asSequence().flatMap { entry ->
+            checked(entry).walkTopDown().onEnter { checked(it); true }
+                .onFail { _, error -> throw error }
+                .filter { checked(it).isFile }
+        }
+    }
+
+    /// Stream the selected raw captures into a staged cache ZIP. Keep
     /// the last prepared ZIP available if a new preparation fails or is canceled.
-    suspend fun exportZip(context: Context): ExportResult = withContext(Dispatchers.IO) {
+    suspend fun exportZip(context: Context, selected: Set<String>? = null): ExportResult = withContext(Dispatchers.IO) {
         val operation=currentCoroutineContext()
         val src = root(context)
         val bundles = src.listFiles()?.filter { it.isDirectory } ?: emptyList()
         if (bundles.isEmpty() && heightTrackingCount(context) == 0)
             return@withContext ExportResult(null, "No captures to export.")
         val dir = File(context.cacheDir, "Exports").apply { mkdirs() }
-        val zip = File(dir, "forestix_raw_captures.zip")
+        val zip = File(dir, if (selected == null) "forestix_raw_captures.zip" else "forestix_selected_captures.zip")
         var staging:File?=null
         try {
             val temporary=File.createTempFile("raw-zip-",".pending",dir).also{staging=it}
             val buffer=ByteArray(64*1024)
             ZipOutputStream(temporary.outputStream().buffered()).use { zos ->
-                src.walkTopDown().filter { it.isFile }.forEach { file ->
+                val manifests = mutableSetOf<String>()
+                var wroteFile = false
+                rawExportFiles(src, selected).forEach { file ->
                     operation.ensureActive()
                     val rel = file.relativeTo(src).path
                     zos.putNextEntry(ZipEntry(rel))
@@ -889,7 +915,11 @@ object RawCaptureStore {
                         }
                     }
                     zos.closeEntry()
+                    wroteFile = true
+                    if (file.name == "manifest.json" && file.parentFile?.parentFile == src)
+                        manifests.add(file.parentFile!!.name)
                 }
+                check(wroteFile && (selected == null || manifests == selected)) { "Raw capture selection changed. Retry the export." }
             }
             operation.ensureActive()
             try { java.nio.file.Files.move(temporary.toPath(),zip.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,

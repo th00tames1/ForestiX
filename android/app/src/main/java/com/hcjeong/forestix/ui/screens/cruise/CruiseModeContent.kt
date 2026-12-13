@@ -10,15 +10,15 @@
 //
 // The map IS the cruise: plot RING pins (amber = active/in-progress,
 // green = closed, HOLLOW DASHED = planned) + cruise tree teardrop pins
-// are the whole workflow surface. The single primary (+) STATE-MORPHS:
+// are the whole workflow surface. The single primary control changes with the plot:
 // no active plot and no plans → "Start plot" (AR sampling-ring component
-// saving a cruise Plot row); plans waiting → "Go to Plot N", which glides
+// saving a cruise Plot row); plans waiting → "Navigate to Plot N", which glides
 // the camera onto the lowest-numbered unvisited plan, draws the guide to
-// it and raises its card; active plot → "Add tree · Plot N" straight into
-// the shared DBH→Height chain on the next auto tree number. A planned pin
-// peeks into the PAIR: "Start plot now" (one tap, the fix that is live at
+// it and raises its card; an explicitly active plot → "Add tree" straight
+// into the tally on the next auto tree number. A planned pin
+// peeks into the PAIR: "Set center here" (one tap, the fix that is live at
 // that instant, plot open and measurable immediately — field report 17)
-// and "Navigate" (dashed you-dot→plot guide line + live distance chip —
+// and "Navigate to Plot N" (dashed you-dot→plot guide line + live distance chip —
 // the map is the nav). The 60 s GPS-averaging sheet is no longer offered
 // there: field feedback found the window worse than not having it.
 // Quick-measure pins NEVER appear in cruise mode and cruise pins never
@@ -59,10 +59,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.ListAlt
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Adjust
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GridOn
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.Park
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -215,6 +220,10 @@ internal class CruiseModeState {
     /// Selected pin id ("plot-…" / "tree-…" / "planned-…") — peek card up.
     var selectedId by mutableStateOf<String?>(null)
     var projectSheetOpen by mutableStateOf(false)
+    var plotActionsOpen by mutableStateOf(false)
+    var finishPlotFor by mutableStateOf<UUID?>(null)
+    var finishingPlot by mutableStateOf(false)
+    var plotFinishFailure by mutableStateOf<String?>(null)
     /// Cruise setup (⑥) is up. Only ever raised with a project already in
     /// `data` — the sheet cannot draw without one, and a flag raised against
     /// no project is not a sheet that opens late, it is a tap that did
@@ -317,6 +326,7 @@ internal class CruiseModeState {
     /// Actions — wired by CruiseModeEffects (they need nav/scope/settings).
     var startPlot: () -> Unit = {}
     var addTree: (Plot) -> Unit = {}
+    var resumePlot: (Plot) -> Unit = {}
     var closePlot: (Plot) -> Unit = {}
     /// Planned-peek "Start plot now": open the planned plot on the fix that
     /// is live right now, with no averaging window in the way (field 17).
@@ -338,10 +348,14 @@ internal class CruiseModeState {
 
     val project: Project? get() = data.project
 
-    /// The ACTIVE (open) plot the (+) scopes "Add tree · Plot N" to.
+    /// Open plots stay on the map but only the explicitly chosen plot
+    /// can scope "Add tree". Finishing one never activates another.
     fun activePlot(settings: SettingsSnapshot): Plot? =
         settings.cruisePlotId?.let(::uuidOrNull)
-            ?.let { id -> data.plots.firstOrNull { it.id == id && it.closedAt == null } }
+            ?.let(::openPlot)
+
+    fun openPlot(id: UUID): Plot? =
+        data.plots.firstOrNull { it.id == id && it.projectId == project?.id && it.closedAt == null }
 
     /// Which units cruise surfaces render in: the PROJECT's, because a
     /// cruise is run in the units it was set up in. Falls back to the app
@@ -410,11 +424,13 @@ internal fun CruiseModeEffects(
         val planned = project?.let { p ->
             env.plannedPlotRepository.listByProject(p.id).filter { !it.visited }
         } ?: emptyList()
+        val latestSettings = env.settings.state.value
+        if (latestSettings.cruiseProjectId != settings.cruiseProjectId) return@LaunchedEffect
         state.data = CruiseData(project, plots, trees, planned,allTrees.mapValues{(_,rows)->rows.maxOfOrNull{it.treeNumber}?:0})
         // Stale active-plot guard (deleted / closed / other project).
-        val active = settings.cruisePlotId?.let(::uuidOrNull)
-        if (active != null && plots.none { it.id == active && it.closedAt == null }) {
-            env.settings.setCruisePlotId(null)
+        val active = latestSettings.cruisePlotId
+        if (active != null && state.activePlot(latestSettings) == null) {
+            env.settings.clearCruisePlotIdIfMatches(active)
         }
         // FIELD REPORT 7 — and the same guard for the AR RING, which had no
         // such rule at all: nothing dropped it when the cruiser closed a plot
@@ -510,19 +526,14 @@ internal fun CruiseModeEffects(
     /// photo on Accept; the screen resets per save until the floating
     /// back exits).
     state.addTree = addTree@{ plot ->
+        if (state.finishingPlot) return@addTree
         val p = state.project ?: return@addTree
+        val current = state.activePlot(env.settings.state.value)?.takeIf { it.id == plot.id }
+            ?: return@addTree
         scope.launch {
-            // The tally is switching to THIS plot, so a ring belonging to any
-            // other one stops being the boundary being measured — and the DBH
-            // / Height screens draw whatever ring is placed as their subdued
-            // overlay. An "Add tree" from a plot peek can target an OLDER open
-            // plot than the last-placed ring, which is exactly the case that
-            // survives the open-plot reconcile above (both plots are open).
-            ArSessionHub.dropPlotIfLinkedElsewhere(plot.id)
-            if (settings.cruisePlotId != plot.id.toString()) {
-                env.settings.setCruisePlotId(plot.id.toString())
-            }
-            val maximum=state.data.reservedTreeMaximum[plot.id]?:0
+            // A ring belonging to another open plot is not this plot's boundary.
+            ArSessionHub.dropPlotIfLinkedElsewhere(current.id)
+            val maximum=state.data.reservedTreeMaximum[current.id]?:0
             val next=if(maximum<Int.MAX_VALUE)maximum+1 else Int.MAX_VALUE
             // Picked up from the plot the loop is entering, not carried over
             // from whatever was tallied last: re-entering Plot 2 after naming
@@ -530,26 +541,47 @@ internal fun CruiseModeEffects(
             // plot has never been named, and the loop stays nameless until
             // the tally pill is tapped.
             CruiseCapture.begin(
-                env, p, plot, next, CruiseCapture.nextTreeName(env, plot.id))
+                env, p, current, next, CruiseCapture.nextTreeName(env, current.id))
             nav.navigate("${Routes.DBH}?chain=true")
         }
     }
 
-    state.closePlot = { plot ->
+    // Resuming from Plots only selects the plot. A separate Add tree tap
+    // still starts the tally, and no tree or centre records are changed.
+    state.resumePlot = resume@{ plot ->
+        val current = state.openPlot(plot.id) ?: return@resume
+        ArSessionHub.dropPlotIfLinkedElsewhere(current.id)
+        env.settings.setCruisePlotId(current.id.toString())
+        state.plotActionsOpen = false
+        state.selectedId = null
+    }
+
+    state.closePlot = finish@{ plot ->
+        if (state.finishingPlot) return@finish
+        val current = state.openPlot(plot.id) ?: return@finish
+        val completed = current.copy(
+            closedAt = System.currentTimeMillis(),
+            closedBy = state.project?.owner?.takeIf { it.isNotBlank() },
+        )
+        state.finishingPlot = true
         scope.launch {
             try {
-                plot.closedAt = System.currentTimeMillis()
-                plot.closedBy = state.project?.owner?.takeIf { it.isNotBlank() }
-                env.plotRepository.update(plot)
-                if (settings.cruisePlotId == plot.id.toString()) {
-                    env.settings.setCruisePlotId(null)
+                env.plotRepository.update(completed)
+                env.settings.clearCruisePlotIdIfMatches(current.id.toString())
+                if (state.project?.id == completed.projectId) {
+                    state.data = state.data.copy(
+                        plots = state.data.plots.map { if (it.id == completed.id) completed else it },
+                    )
                 }
+                if (state.selectedId == "plot-${current.id}") state.selectedId = null
+                state.refresh++
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
-                plot.closedAt = null
-                plot.closedBy = null
+                state.plotFinishFailure = "Plot ${current.plotNumber} is still open. Try finishing it again."
+            } finally {
+                state.finishingPlot = false
             }
-            state.selectedId = null
-            state.refresh++
         }
     }
 
@@ -1043,12 +1075,14 @@ internal fun CruiseModeBottomContent(
                 trees = state.data.treesByPlot[peekPlot.id].orEmpty(),
                 allProjectTrees = state.data.trees,
                 reservedMaximum = state.data.reservedTreeMaximum[peekPlot.id]?:0,
+                isActive = activePlot?.id == peekPlot.id,
                 modifier = Modifier
                     .padding(horizontal = 12.dp)
                     .padding(bottom = 20.dp),
                 onAddTree = { state.addTree(peekPlot) },
+                onResume = { state.resumePlot(peekPlot) },
                 onHeights = { state.heightsSheetFor = peekPlot.id },
-                onClose = { state.closePlot(peekPlot) },
+                onClose = { state.finishPlotFor = peekPlot.id },
                 onDelete = { state.deletePlot(peekPlot) },
                 onAddDetails = { state.detailPlotFor = peekPlot.id },
                 onDetails = {
@@ -1091,7 +1125,7 @@ internal fun CruiseModeBottomContent(
                     activePlot = activePlot,
                     targetPlanned = targetPlanned,
                     treeCount = activePlot?.let { state.data.treesByPlot[it.id]?.size } ?: 0,
-                    projectName = state.project?.name ?: "New project",
+                    projectName = state.project?.name,
                     modifier = Modifier.padding(bottom = ForestixSpace.sm),
                     onToggleMode = onToggleMode,
                     onCapture = {
@@ -1113,6 +1147,7 @@ internal fun CruiseModeBottomContent(
                         }
                     },
                     onProject = { state.projectSheetOpen = true },
+                    onPlots = { state.plotActionsOpen = true },
                 )
             }
         }
@@ -1306,15 +1341,10 @@ internal fun CruiseModeSheets(
         ProjectSheet(
             env = env,
             currentProject = state.project,
-            // FIELD REPORT 5 — the plot in hand, so the sheet can offer that
-            // plot's field log. Same `activePlot` the (+) scopes "Add tree ·
-            // Plot N" to, so the two can never name different plots.
-            activePlot = state.activePlot(settings),
             settings = settings,
             onDismiss = { state.projectSheetOpen = false; state.refresh++ },
             onSwitch = { id ->
-                env.settings.setCruiseProjectId(id)
-                env.settings.setCruisePlotId(null)
+                env.settings.chooseCruiseProject(id, clearPlot = state.project?.id?.toString() != id)
                 state.projectSheetOpen = false
                 state.refresh++
             },
@@ -1325,6 +1355,59 @@ internal fun CruiseModeSheets(
             onCruiseSetup = {
                 state.projectSheetOpen = false
                 state.cruiseSetupOpen = true
+            },
+        )
+    }
+
+    if (state.plotActionsOpen) {
+        val activePlot = state.activePlot(settings)
+        CruisePlotActionsSheet(
+            activePlot = activePlot,
+            openPlots = state.data.plots.filter { it.closedAt == null }.sortedBy { it.plotNumber },
+            treeCounts = state.data.treesByPlot,
+            onDismiss = { state.plotActionsOpen = false },
+            onFieldLog = {
+                state.plotActionsOpen = false
+                nav.navigate(
+                    activePlot?.let { Routes.fieldLogPlot(it.id.toString()) }
+                        ?: state.project?.let { Routes.fieldLogProject(it.id) }
+                        ?: Routes.FIELD_LOG_CRUISE,
+                )
+            },
+            onFinish = { plot ->
+                state.plotActionsOpen = false
+                state.finishPlotFor = plot.id
+            },
+            onResume = state.resumePlot,
+        )
+    }
+
+    state.finishPlotFor?.let(state::openPlot)?.let { plot ->
+        AlertDialog(
+            onDismissRequest = { state.finishPlotFor = null },
+            title = { Text("Finish Plot ${plot.plotNumber}?") },
+            text = { Text("The plot and its trees will stay in Field Log.") },
+            confirmButton = {
+                TextButton(
+                    enabled = !state.finishingPlot,
+                    onClick = {
+                        state.finishPlotFor = null
+                        state.closePlot(plot)
+                    },
+                ) { Text("Finish plot") }
+            },
+            dismissButton = {
+                TextButton(onClick = { state.finishPlotFor = null }) { Text("Cancel") }
+            },
+        )
+    }
+    state.plotFinishFailure?.let { message ->
+        AlertDialog(
+            onDismissRequest = { state.plotFinishFailure = null },
+            title = { Text("Couldn’t finish plot") },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(onClick = { state.plotFinishFailure = null }) { Text("OK") }
             },
         )
     }
@@ -1843,7 +1926,7 @@ private fun PlannedPeekCard(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                "Start plot now",
+                "Set center here",
                 style = type.bodyBold.copy(fontSize = 15.sp),
                 color = MaterialTheme.colorScheme.onPrimary,
             )
@@ -1868,7 +1951,7 @@ private fun PlannedPeekCard(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                "Navigate",
+                if (navigating) "Stop navigating" else "Navigate to Plot ${planned.plotNumber}",
                 style = type.bodyBold.copy(fontSize = 15.sp),
                 color = if (navigating) colors.accent else colors.primary,
             )
@@ -2019,27 +2102,19 @@ private fun SkippedChip() {
 
 // MARK: - Morphing (+) cluster (mock ① `.actioncluster`, v3.1 merged) ----------
 
-/// Cruise flavour of the map home's action cluster: the SAME three fixed
-/// ClusterSlots (mode toggle circle · 74 dp capture · PROJECT circle —
-/// pixel positions identical to measure mode by construction), with the
-/// toggle showing the CURRENT mode (plot-centre target ◎ + "CRUISE" in the
-/// cruise accent) and the (+) morphing between "Start plot" and "Add tree ·
-/// Plot N" over the LOCKED cruise-accent fill + white glyph. The RIGHT
-/// circle is the PROJECT button (folder → project sheet), where measure
-/// mode keeps its Log circle. The project strip floats in the shared
-/// reserved zone; the scoped halo paints outside the slot — neither is ever
-/// measured, so nothing shifts.
+/// Keep the same three control positions as Measure: mode, next action, plots.
+/// Only the name strip opens project settings; the right button acts on plots.
 @Composable
 private fun CruiseActionCluster(
     activePlot: Plot?,
-    /// The plan the (+) will take the cruiser to, so the button can NAME it.
     targetPlanned: PlannedPlot?,
     treeCount: Int,
-    projectName: String,
+    projectName: String?,
     modifier: Modifier = Modifier,
     onToggleMode: () -> Unit,
     onCapture: () -> Unit,
     onProject: () -> Unit,
+    onPlots: () -> Unit,
 ) {
     val colors = Forestix.colors
     // The PROJECT STRIP is now its OWN centred row ABOVE the three circles
@@ -2062,57 +2137,44 @@ private fun CruiseActionCluster(
             horizontalArrangement = Arrangement.spacedBy(ClusterSlots.gap),
         ) {
             SideCircleButton(
-                "Cruise", Icons.Filled.Adjust,
-                tint = colors.cruiseAccent,
+                "Measure", Icons.Filled.Park,
+                accessibilityLabel = "Switch to Measure mode",
                 onClick = onToggleMode,
             )
-            // 74 dp primary (+) — LOCKED cruise-accent fill + WHITE glyph;
-            // accent-scoped outline while a plot is active (mock
-            // `.capture.scoped`). LOCKED strings: active plot → "Add tree ·
-            // Plot N"; unvisited plan waiting → "Go to Plot N"; otherwise →
-            // "Start plot".
-            //
-            // It read "Set plot centre", which described a sheet that is no
-            // longer what the button opens. It NAMES THE PLOT because the
-            // whole complaint was that the cruiser could not tell which plan
-            // they were being sent to; "Add tree · Plot N" beside it already
-            // establishes that this button says what it is about to act on.
-            // ("Start cruising" was the other candidate and reads wrong by
-            // the third plot of the morning — the button is pressed once per
-            // plot all day, not once per cruise.)
             val captureLabel = when {
-                activePlot != null -> "Add tree · Plot ${activePlot.plotNumber}"
-                targetPlanned != null -> "Go to Plot ${targetPlanned.plotNumber}"
+                activePlot != null -> "Add tree"
+                targetPlanned != null -> "Navigate to Plot ${targetPlanned.plotNumber}"
                 else -> "Start plot"
             }
             CaptureColumn(
                 caption = captureLabel,
-                contentDescription = when {
-                    activePlot != null -> "Add tree"
-                    targetPlanned != null -> "Go to Plot ${targetPlanned.plotNumber}"
-                    else -> "Start plot"
-                },
+                contentDescription = activePlot?.let { "Add tree to Plot ${it.plotNumber}" }
+                    ?: captureLabel,
                 fill = colors.cruiseAccent,
                 ink = Color.White,
                 haloed = activePlot != null,
                 tallyPill = null,
+                icon = when {
+                    activePlot != null -> Icons.Filled.Add
+                    targetPlanned != null -> Icons.Filled.Navigation
+                    else -> Icons.Filled.Adjust
+                },
                 onClick = onCapture,
             )
-            // RIGHT circle: PROJECT (measure mode's Log slot) → project sheet.
-            SideCircleButton("Project", Icons.Filled.Folder, onClick = onProject)
+            SideCircleButton(
+                label = if (activePlot != null) "Plot" else "Plots",
+                icon = if (activePlot != null) Icons.Filled.Adjust else Icons.AutoMirrored.Filled.ListAlt,
+                accessibilityLabel = activePlot?.let { "Actions for Plot ${it.plotNumber}" } ?: "Plots",
+                onClick = onPlots,
+            )
         }
     }
 }
 
-/// Project strip — the cruise-only pill that REPLACES the old "N trees"
-/// tally pill (folding the count in): "<project> · Plot N · M trees", or
-/// "<project> · No active plot". A tappable dark-glass pill in the
-/// cluster's reserved tally zone as unbounded-width overflow, so its width
-/// never re-measures the pixel-invariant cluster; tapping opens the same
-/// project sheet as the PROJECT circle.
+/// The name and chevron are the single entry to the project sheet.
 @Composable
 private fun ProjectStrip(
-    projectName: String,
+    projectName: String?,
     activePlot: Plot?,
     treeCount: Int,
     onClick: () -> Unit,
@@ -2143,11 +2205,75 @@ private fun ProjectStrip(
                 .clip(CircleShape)
                 .background(if (activePlot != null) colors.accent else colors.textTertiary),
         )
-        Column(Modifier.widthIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(projectName, style = type.bodyBold.copy(fontSize = 16.sp),
+        Column(Modifier.widthIn(max = 224.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(projectName ?: "Choose project", style = type.bodyBold.copy(fontSize = 16.sp),
                 color = Color(0xFFF2F5F3), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(context, style = type.caption.copy(fontSize = 12.sp),
-                color = Color(0xFFF2F5F3), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (projectName != null) {
+                Text(context, style = type.caption.copy(fontSize = 12.sp),
+                    color = Color(0xFFF2F5F3), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null,
+            tint = Color(0xFFF2F5F3), modifier = Modifier.size(18.dp))
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CruisePlotActionsSheet(
+    activePlot: Plot?,
+    openPlots: List<Plot>,
+    treeCounts: Map<UUID, List<Tree>>,
+    onDismiss: () -> Unit,
+    onFieldLog: () -> Unit,
+    onFinish: (Plot) -> Unit,
+    onResume: (Plot) -> Unit,
+) {
+    val colors = Forestix.colors
+    val type = Forestix.type
+    fun countLabel(plot: Plot): String {
+        val count = treeCounts[plot.id].orEmpty().size
+        return if (count == 1) "1 tree" else "$count trees"
+    }
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
+        Column(
+            Modifier
+                .padding(horizontal = ForestixSpace.md)
+                .padding(bottom = ForestixSpace.xl)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                activePlot?.let { "Plot ${it.plotNumber}" } ?: "Plots",
+                style = type.sectionHead,
+                color = colors.textPrimary,
+            )
+            Text(
+                activePlot?.let { "${countLabel(it)} · Active" } ?: "No active plot",
+                style = type.caption,
+                color = colors.textSecondary,
+                modifier = Modifier.padding(bottom = ForestixSpace.xs),
+            )
+            SheetChoiceRow(
+                Icons.AutoMirrored.Filled.ListAlt,
+                "Field log",
+                activePlot?.let { FieldLogWords.plotName(it.plotNumber) }.orEmpty(),
+                onClick = onFieldLog,
+            )
+            if (activePlot != null) {
+                HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
+                SheetChoiceRow(Icons.Filled.CheckCircle, "Finish plot", "") {
+                    onFinish(activePlot)
+                }
+            } else {
+                openPlots.forEach { plot ->
+                    HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
+                    SheetChoiceRow(
+                        Icons.Filled.Adjust,
+                        "Resume plot ${plot.plotNumber}",
+                        countLabel(plot),
+                    ) { onResume(plot) }
+                }
+            }
         }
     }
 }
@@ -2162,8 +2288,10 @@ private fun PlotPeekCard(
     trees: List<Tree>,
     allProjectTrees: List<Tree>,
     reservedMaximum:Int,
+    isActive: Boolean,
     modifier: Modifier = Modifier,
     onAddTree: () -> Unit,
+    onResume: () -> Unit,
     onHeights: () -> Unit,
     onClose: () -> Unit,
     onDelete: () -> Unit,
@@ -2275,8 +2403,16 @@ private fun PlotPeekCard(
             )
             Spacer(Modifier.size(8.dp))
             StatusChipSoft(
-                label = if (closed) "Closed" else "In progress",
-                color = if (closed) colors.confidenceOk else colors.accent,
+                label = when {
+                    closed -> "Finished"
+                    isActive -> "Active"
+                    else -> "Open"
+                },
+                color = when {
+                    closed -> colors.confidenceOk
+                    isActive -> colors.accent
+                    else -> colors.textSecondary
+                },
             )
             Spacer(Modifier.weight(1f))
             Text(
@@ -2375,18 +2511,18 @@ private fun PlotPeekCard(
         HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
         Spacer(Modifier.size(ForestixSpace.sm))
         if (!closed) {
-            // 54 dp full-width primary with the next auto number baked in.
+            // Choosing an inactive plot never opens the tally on the same tap.
             Box(
                 Modifier
                     .fillMaxWidth()
                     .heightIn(min = 54.dp)
-                    .pressableNoRipple(onClick = onAddTree)
+                    .pressableNoRipple(onClick = if (isActive) onAddTree else onResume)
                     .clip(ForestixRadius.card)
                     .background(colors.primary),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    "Add tree · $nextTreeTitle",
+                    if (isActive) "Add tree · $nextTreeTitle" else "Resume plot",
                     style = type.bodyBold.copy(fontSize = 15.sp),
                     color = MaterialTheme.colorScheme.onPrimary,
                     maxLines = 1,
@@ -2395,8 +2531,7 @@ private fun PlotPeekCard(
             }
             Spacer(Modifier.size(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs)) {
-                // LOCKED string "Close plot".
-                PeekActionButton("Close plot", primary = false, modifier = Modifier.weight(1f)) {
+                PeekActionButton("Finish plot", primary = false, modifier = Modifier.weight(1f)) {
                     onClose()
                 }
                 PeekActionButton("Details", primary = false, modifier = Modifier.weight(1f)) {
@@ -3033,10 +3168,6 @@ private fun DetailChip(label: String, value: String) {
 private fun ProjectSheet(
     env: AppEnvironment,
     currentProject: Project?,
-    /// The open plot, when there is one — the sheet's "Field log · Plot N"
-    /// row scopes to it. Null hides that row: with no plot in hand there is
-    /// nothing to scope to.
-    activePlot: Plot?,
     settings: SettingsSnapshot,
     onDismiss: () -> Unit,
     onSwitch: (String) -> Unit,
@@ -3168,21 +3299,6 @@ private fun ProjectSheet(
                 enabled = projectId != null,
                 trailingChip = "Advanced",
             ) { if (projectId != null) onCruiseSetup() }
-
-            // One field-log entry, scoped to the active plot if present.
-            if (activePlot != null) {
-                HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
-                SheetChoiceRow(
-                    Icons.AutoMirrored.Filled.ListAlt,
-                    "Field log",
-                    FieldLogWords.plotName(activePlot.plotNumber),
-                ) { onNavigate(Routes.fieldLogPlot(activePlot.id.toString())) }
-            } else {
-                HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
-                SheetChoiceRow(Icons.AutoMirrored.Filled.ListAlt, "Field log", "") {
-                    onNavigate(currentProject?.let { Routes.fieldLogProject(it.id) } ?: Routes.FIELD_LOG_CRUISE)
-                }
-            }
 
             // Export collapse (mock ⑤ `.sheetcol`): one primary "Export
             // all" through the existing bundle path, the 11-row picker

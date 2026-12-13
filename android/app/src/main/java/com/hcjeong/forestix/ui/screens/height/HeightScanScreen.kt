@@ -109,6 +109,8 @@ import com.hcjeong.forestix.ui.screens.cruise.CruiseRoutes
 import com.hcjeong.forestix.ui.screens.ScanMetadataSheet
 import com.hcjeong.forestix.ui.screens.GpsFixChip
 import com.hcjeong.forestix.ui.screens.MeasureBackButton
+import com.hcjeong.forestix.ui.screens.ConfirmDiscardMeasurementDialog
+import com.hcjeong.forestix.common.MeasurementExitAction
 import com.hcjeong.forestix.ui.screens.MeasureCircleButton
 import com.hcjeong.forestix.ui.screens.MeasureShutterBar
 import com.hcjeong.forestix.ui.screens.MeasureStatusPanel
@@ -293,7 +295,6 @@ fun HeightScanScreen(
     DisposableEffect(pendingLock?.fieldTarget?.id){
         onDispose{pendingLock?.fieldTarget?.id?.let{id->if(env.fieldStudy.state.value.selectedTargetId==id)env.fieldStudy.selectTarget(null)}}
     }
-    BackHandler(enabled = accepting) { /* Wait for the durable application save. */ }
     val type = Forestix.type
 
     var stage by remember { mutableStateOf(Stage.ANCHOR) }
@@ -356,6 +357,25 @@ fun HeightScanScreen(
     var trackingDropped by remember { mutableStateOf(false) }
     var anchorLost by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<HeightResult?>(null) }
+    val canSaveResult = result?.let { HeightEstimator.canAccept(it) } == true
+    val hasUnsavedResult = distanceSeries == null &&
+        (stage == Stage.COMPUTED || stage == Stage.REJECTED) && canSaveResult
+    var confirmingExit by remember { mutableStateOf(false) }
+    fun requestBack() {
+        when (MeasurementExitAction.decide(isBusy = accepting, hasUnsavedResult = hasUnsavedResult)) {
+            MeasurementExitAction.WAIT_FOR_SAVE -> Unit
+            MeasurementExitAction.CONFIRM_DISCARD -> confirmingExit = true
+            MeasurementExitAction.LEAVE -> back()
+        }
+    }
+    BackHandler(enabled = accepting || hasUnsavedResult) { requestBack() }
+    if (confirmingExit && hasUnsavedResult && !accepting) {
+        ConfirmDiscardMeasurementDialog("height",
+            onKeep = { confirmingExit = false },
+            onDiscard = { confirmingExit = false; if (!accepting) back() },
+            hasSavedDiameter = chainedFromDiameter ||
+                (pendingLock?.hasSavedDiameter == true && treeOverride == pendingLock.number))
+    }
     var failure by remember { mutableStateOf<String?>(null) }
     var tapNotice by remember { mutableStateOf<HeightTapNotice?>(null) }
     fun showTapNotice(message: String) {
@@ -1484,7 +1504,7 @@ fun HeightScanScreen(
                 // pop, so a failed fold looked identical to a success and the
                 // tree peek quietly kept showing DBH alone. Keep the result on
                 // screen and name the failure instead; Accept can be retried.
-                val treeId = cruiseTreeId ?: error("The cruise tree is unavailable. Retry Accept.")
+                val treeId = cruiseTreeId ?: error("The cruise tree is unavailable. Tap Save again.")
                 val folded = CruiseCapture.recordHeight(env, r, photoPath = photo, fix = fix, treeId = treeId,
                     measurementId=fieldCapture.recordedMeasurementId(measurementId),resultMeasurementId=measurementId,
                     beforeSave={tree,previous->fieldCapture.prepareResultSave(measurementId,tree.id.toString(),"cruise",tree.heightM!!.toDouble(),
@@ -1519,7 +1539,7 @@ fun HeightScanScreen(
                     // that reason.
                     val reason = "Height NOT saved to " +
                         TreeLabel.title(CruiseCapture.savedTreeName, pendingTree) +
-                        " — the tree row couldn't be updated. Tap Accept again."
+                        " — the tree row couldn't be updated. Tap Save again."
                     failure = reason
                     fieldCapture.resultSaveFailed(measurementId, reason)
                 }
@@ -1684,7 +1704,7 @@ fun HeightScanScreen(
             try { saveResult() }
             catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (cause: Exception) {
-                fieldCapture.resultSaveFailed(measurementId, cause.message ?: "Storage unavailable. Retry Accept.")
+                fieldCapture.resultSaveFailed(measurementId, cause.message ?: "Storage unavailable. Tap Save again.")
             } finally { accepting = false }
         }
     }
@@ -1789,7 +1809,7 @@ fun HeightScanScreen(
                     }
                 })
         }
-        if (!hidingChromeForCapture) MeasureBackButton { if (!accepting) back() }
+        if (!hidingChromeForCapture) MeasureBackButton { requestBack() }
 
         // Plot mini-map — top-right, same row as the GPS badge: the active
         // cruise plot (ring + YOU + measured trees) or the quick sampling
@@ -2267,9 +2287,9 @@ fun HeightScanScreen(
                                 showMetadata = true
                             }
                             ForestixProminentButton(
-                                "Accept",
+                                if (distanceSeries == null) "Save" else "Accept",
                                 modifier = Modifier.weight(1f),
-                                enabled = !accepting && result?.let { HeightEstimator.canAccept(it) } == true,
+                                enabled = !accepting && canSaveResult,
                             ) {
                                 result?.let { acceptResult(it) }
                             }
@@ -2300,9 +2320,9 @@ fun HeightScanScreen(
                             resetAll(); manualOpen = true; manualText = ""
                         }
                         ForestixProminentButton(
-                            "Accept",
+                            if (distanceSeries == null) "Save" else "Accept",
                             modifier = Modifier.weight(1f),
-                            enabled = !accepting && result?.let { HeightEstimator.canAccept(it) } == true,
+                            enabled = !accepting && canSaveResult,
                         ) {
                             result?.let { acceptResult(it) }
                         }

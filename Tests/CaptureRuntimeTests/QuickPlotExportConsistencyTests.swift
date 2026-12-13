@@ -69,17 +69,72 @@ final class QuickPlotExportConsistencyTests: XCTestCase {
         XCTAssertEqual(row["total_bf"], "")
     }
 
-    private func reading(_ kind: QuickMeasureEntry.Kind, _ value: Double, plot: UUID, tree: Int? = nil,
+    @MainActor
+    func testScopedExportsNeverIncludeAnotherPlotsRecordsOrMetadata() throws {
+        let history = QuickMeasureHistory.ephemeral()
+        let defaultID = try XCTUnwrap(history.defaultPlotID())
+        let active = history.createPlot(name: "Synthetic A")
+        let other = history.createPlot(name: "Synthetic B")
+        let first = reading(.dbh, 36, plot: active.id, tree: 1, time: 1)
+        let height = reading(.height, 22, plot: active.id, tree: 1, time: 2)
+        let second = reading(.dbh, 58, plot: other.id, tree: 1, time: 3)
+        let legacy = reading(.dbh, 17, plot: nil, tree: 1, time: 4)
+        for entry in [first, height, second, legacy] { history.append(entry) }
+
+        let files = try bundle(history, plotID: active.id)
+        XCTAssertEqual(files.count, 5)
+        XCTAssertEqual(files["Samples.csv"]?.compactMap { $0["id"] }, [active.id.uuidString])
+        XCTAssertEqual(files["Trees.csv"]?.compactMap { $0["plot_id"] }, [active.id.uuidString])
+        XCTAssertEqual(files["Stems.csv"]?.compactMap { $0["id"] }, [first.id.uuidString])
+        XCTAssertEqual(files["Heights.csv"]?.compactMap { $0["id"] }, [height.id.uuidString])
+        XCTAssertEqual(files["Calculations.csv"]?.compactMap { $0["plot_id"] }, [active.id.uuidString])
+
+        let defaultFiles = try bundle(history, plotID: defaultID)
+        XCTAssertEqual(defaultFiles["Stems.csv"]?.compactMap { $0["id"] }, [legacy.id.uuidString])
+        XCTAssertEqual(defaultFiles["Calculations.csv"]?.compactMap { $0["plot_id"] }, [defaultID.uuidString])
+        XCTAssertEqual(try bundle(history)["Samples.csv"]?.count, 3)
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("scoped-csv-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let scopedURL = try XCTUnwrap(history.exportCSV(forPlot: active.id, directory: directory))
+        let allURL = try XCTUnwrap(history.exportCSV(directory: directory))
+        XCTAssertNotEqual(scopedURL, allURL)
+        let csv = try String(contentsOf: scopedURL, encoding: .utf8)
+        XCTAssertTrue(csv.contains(first.id.uuidString))
+        XCTAssertTrue(csv.contains(height.id.uuidString))
+        XCTAssertFalse(csv.contains(second.id.uuidString))
+        XCTAssertFalse(csv.contains(legacy.id.uuidString))
+        XCTAssertNil(history.exportCSV(forPlot: UUID(), directory: directory))
+        XCTAssertEqual(history.entries.map(\.id), [legacy.id, second.id, height.id, first.id])
+    }
+
+    #if canImport(UI)
+    func testNewMeasurementMovesAnOldTreeUpWithoutChangingItsOriginalTime() {
+        let plot = UUID()
+        let diameter = reading(.dbh, 36, plot: plot, tree: 1, time: 10)
+        let other = reading(.dbh, 50, plot: plot, tree: 2, time: 20)
+        let newest = reading(.height, 18, plot: plot, tree: 1, time: 30)
+        let backdated = reading(.height, 15, plot: plot, tree: 1, time: 5)
+        let rows = FieldLogRowModel.rows(from: [backdated, other, newest, diameter])
+        XCTAssertEqual(rows.map(\.id), [FieldLogRowModel.treeRowID(plotID: plot, treeNumber: 1),
+                                        FieldLogRowModel.treeRowID(plotID: plot, treeNumber: 2)])
+        XCTAssertEqual(rows.first?.height?.id, newest.id)
+        XCTAssertEqual(rows.first?.latestMeasurementAt, newest.createdAt)
+        XCTAssertEqual(rows.first?.measuredAt, backdated.createdAt)
+    }
+    #endif
+
+    private func reading(_ kind: QuickMeasureEntry.Kind, _ value: Double, plot: UUID?, tree: Int? = nil,
                          time: TimeInterval, area: Double? = nil, code: String? = nil, note: String? = nil) -> QuickMeasureEntry {
         .init(kind: kind, value: value, secondaryValue: area, sigma: nil, confidenceRaw: "", method: "typed",
               createdAt: Date(timeIntervalSince1970: time), treeNumber: tree, plotID: plot, speciesCode: code, note: note)
     }
 
     @MainActor
-    private func bundle(_ history: QuickMeasureHistory) throws -> [String: [[String: String]]] {
+    private func bundle(_ history: QuickMeasureHistory, plotID: UUID? = nil) throws -> [String: [[String: String]]] {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("quick-csv-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let url = try XCTUnwrap(history.exportBundle(directory: root))
+        let url = try XCTUnwrap(history.exportBundle(forPlot: plotID, directory: root))
         let files = try ZipReader.readAll(Data(contentsOf: url))
         return Dictionary(uniqueKeysWithValues: files.map { member in
             let csv = String(decoding: member.data, as: UTF8.self).replacingOccurrences(of: "\u{FEFF}", with: "")

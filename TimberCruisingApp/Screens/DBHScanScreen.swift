@@ -299,6 +299,9 @@ public struct DBHScanScreen: View {
     /// result stays on screen with this reason instead of the loop resetting
     /// (and, in cruise, chaining into Height) as if the tree had been written.
     @State private var dbhSaveFailure: String?
+    @State private var confirmingExit = false
+    /// True for the Quick Measure Full flow, which leaves this screen for Height.
+    private let continuesToHeight: Bool
 
     /// Saved-tree toast state: what the just-saved tree was called, shown in
     /// "Tree #7 saved · Undo". Held as the finished LABEL rather than a
@@ -318,6 +321,7 @@ public struct DBHScanScreen: View {
     public init(viewModel: @autoclosure @escaping () -> DBHScanViewModel,
                 onResult: @escaping (DBHResult) -> Void = { _ in },
                 onAccept: @escaping (DBHResult, ScanMetadata) -> Bool = { _, _ in true },
+                continuesToHeight: Bool = false,
                 cruisePlotInfo: PlotMiniMapInfo? = nil,
                 tallyTreeNumber: Int? = nil,
                 tallyTreeName: String? = nil,
@@ -351,6 +355,7 @@ public struct DBHScanScreen: View {
         _metaNote = State(initialValue: initialNote)
         self.onResult = onResult
         self.onAccept = onAccept
+        self.continuesToHeight = continuesToHeight
         self.cruisePlotInfo = cruisePlotInfo
         self.tallyTreeNumber = tallyTreeNumber
         self.tallyTreeName = tallyTreeName
@@ -384,7 +389,33 @@ public struct DBHScanScreen: View {
     }
 
     public var body: some View {
-        scanContent.allowsHitTesting(!tallyUndoBusy).modifier(FieldTargetSwitchPresentation(coordinator: fieldTargetSwitch))
+        scanContent
+            .allowsHitTesting(!tallyUndoBusy)
+            .modifier(FieldTargetSwitchPresentation(coordinator: fieldTargetSwitch))
+            .confirmDiscardMeasurement("diameter", isPresented: $confirmingExit) { dismiss() }
+            .interactiveDismissDisabled(exitAction != .leave)
+            .accessibilityAction(.escape) { requestBack() }
+    }
+
+    private var saveButtonTitle: String { continuesToHeight ? "Save & continue" : "Save" }
+
+    private var canSaveResult: Bool {
+        guard let result = viewModel.result else { return false }
+        return result.confidence != .red
+    }
+
+    private var exitAction: MeasurementExitAction {
+        let resultVisible = viewModel.state == .fitted || viewModel.state == .rejected
+        return MeasurementExitAction(isBusy: tallyUndoBusy || stationBusy || viewModel.state == .accepted,
+            hasUnsavedResult: stationControls == nil && resultVisible && canSaveResult)
+    }
+
+    private func requestBack() {
+        switch exitAction {
+        case .waitForSave: break
+        case .confirmDiscard: confirmingExit = true
+        case .leave: dismiss()
+        }
     }
 
     private var scanContent: some View {
@@ -726,7 +757,7 @@ public struct DBHScanScreen: View {
                 // Floating back button — full-bleed chrome exit (the system
                 // nav bar is hidden on the AR screens). In the cruise tally
                 // loop this is also the loop exit back to the cruise map.
-                MeasureBackButtonRow().disabled(stationBusy)
+                MeasureBackButtonRow(onBack: requestBack).disabled(exitAction == .waitForSave)
 
                 // Bottom block (U2): while AIMING the camera-app shutter
                 // row sits bottom-centre — Type left, Adjust right — with
@@ -1129,8 +1160,8 @@ public struct DBHScanScreen: View {
                     guard stored else {
                         if let id = viewModel.measurementId { fieldCapture.resultSaveFailed(id: id,reason: "application_result_write_failed") }
                         dbhSaveFailure = tallyTreeTitle.map {
-                            "Diameter NOT saved as \($0) — the tree row couldn't be written. Tap Accept again."
-                        } ?? "Diameter NOT saved — the tree row couldn't be written. Tap Accept again."
+                            "Diameter NOT saved as \($0) — the tree row couldn't be written. Tap \(saveButtonTitle) again."
+                        } ?? "Diameter NOT saved — the tree row couldn't be written. Tap \(saveButtonTitle) again."
                         // Back to the result panel so the value is still on
                         // screen and Accept is tappable again. Nothing is
                         // reset: no Undo toast for a tree that isn't there,
@@ -2380,8 +2411,8 @@ public struct DBHScanScreen: View {
             return "Hold steady, then tap + to capture."
         case .capturing:
             return "Capturing…"
-        case .fitted:       return "Scan complete. Accept or retake."
-        case .accepted:     return "Saved."
+        case .fitted:       return "Scan complete."
+        case .accepted:     return "Saving…"
         case .rejected:     return viewModel.result?.rejectionReason
                                  ?? "Scan rejected. Try again."
         // The banner names the SAME unit the field below it is placeheld with
@@ -2693,7 +2724,7 @@ public struct DBHScanScreen: View {
                 .keyboardType(.decimalPad)
                 #endif
                 .accessibilityIdentifier("dbhScan.manualInput")
-            Button("Save") {
+            Button(saveButtonTitle) {
                 // The field prompts in the ACTIVE unit system; the view model
                 // converts inches → cm on submit (it used to store the typed
                 // inches straight into diameterCm, a 2.54x corruption).
@@ -2799,26 +2830,16 @@ public struct DBHScanScreen: View {
     private var actionRow: some View {
         switch viewModel.state {
         case .fitted, .rejected:
-            // One result row for every outcome: Retake / Details / Accept.
-            // Details opens the metadata sheet; Accept stays disabled for
-            // a red (or missing) fit, whose escape hatch is Retake or the
-            // aiming-phase Type rail button. Secondary buttons are solid
-            // white (sun-glare legibility) — the green Accept stays.
-            HStack(spacing: 12) {
-                // The held frame captions the measurement being thrown away —
-                // keeping it would put the OLD aim on the NEW diameter.
-                Button("Retake") { discardHeldPhoto(); viewModel.retake() }
-                    .buttonStyle(.forestixARSecondary)
-                    .frame(maxWidth: .infinity)
-                Button("Details") { presentingMetadata = true }
-                    .buttonStyle(.forestixARSecondary)
-                    .frame(maxWidth: .infinity)
-                    .accessibilityIdentifier("dbhScan.editMetadata")
-                Button("Accept") { viewModel.accept() }
-                    .buttonStyle(.forestixProminent)
-                    .frame(maxWidth: .infinity)
-                    .disabled(viewModel.result == nil
-                              || viewModel.result?.confidence == .red)
+            if continuesToHeight {
+                VStack(spacing: 8) {
+                    HStack(spacing: 12) { resultSecondaryButtons }
+                    resultSaveButton
+                }
+            } else {
+                HStack(spacing: 12) {
+                    resultSecondaryButtons
+                    resultSaveButton
+                }
             }
         case .manualEntry:
             HStack(spacing: 12) {
@@ -2829,6 +2850,25 @@ public struct DBHScanScreen: View {
         case .idle, .aligning, .armed, .capturing, .accepted:
             EmptyView()
         }
+    }
+
+    @ViewBuilder
+    private var resultSecondaryButtons: some View {
+        // Never carry the previous sighting's photo into a retake.
+        Button("Retake") { discardHeldPhoto(); viewModel.retake() }
+            .buttonStyle(.forestixARSecondary)
+            .frame(maxWidth: .infinity)
+        Button("Details") { presentingMetadata = true }
+            .buttonStyle(.forestixARSecondary)
+            .frame(maxWidth: .infinity)
+            .accessibilityIdentifier("dbhScan.editMetadata")
+    }
+
+    private var resultSaveButton: some View {
+        Button(saveButtonTitle) { viewModel.accept() }
+            .buttonStyle(.forestixProminent)
+            .frame(maxWidth: .infinity)
+            .disabled(!canSaveResult)
     }
 
     private func bannerView(

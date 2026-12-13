@@ -94,6 +94,8 @@ public struct FieldLogScreen: View {
     /// heading. Item 8's second door: the first is the cruising map.
     @State private var editingPlotDetail: UUID?
     @State private var shareURL: URL?
+    @State private var exportingQuick = false
+    @State private var quickExportFailure: String?
     /// The row whose detail sheet is open. nil = closed.
     @State private var inspecting: FieldLogRowModel?
     /// The CRUISE tree being pushed onto TreeDetailScreen. nil = nothing
@@ -215,9 +217,7 @@ public struct FieldLogScreen: View {
                     ?? FieldLogWords.unknownPlot,
                 quickRows: rows,
                 cruiseRows: [],
-                // When work in this plot BEGAN — the same minimum the rows
-                // use, one level up. See `FieldLogSection.measuredAt`.
-                measuredAt: group.map(\.createdAt).min() ?? Date.distantPast)
+                measuredAt: rows.first?.latestMeasurementAt ?? Date.distantPast)
         }
         .sorted {
             $0.measuredAt == $1.measuredAt
@@ -342,24 +342,29 @@ public struct FieldLogScreen: View {
                             Label("New tree", systemImage: "plus")
                         }
                         .accessibilityIdentifier("fieldLog.newTree")
-                        if !history.entries.isEmpty {
-                            Section("Export") {
+                        if !quickEntriesInScope.isEmpty {
+                            Section("Export · \(scopeLabel)") {
                                 Button {
-                                    shareURL = history.exportCSV()
+                                    exportQuick(bundle: false)
                                 } label: {
                                     Label("CSV (single file)", systemImage: "doc.text")
                                 }
+                                .disabled(exportingQuick)
                                 Button {
-                                    shareURL = history.exportBundle(
-                                        logRule: settings.logRule, country: settings.country)
+                                    exportQuick(bundle: true)
                                 } label: {
                                     Label("All tables (zip of 5 CSVs)", systemImage: "doc.zipper")
                                 }
+                                .disabled(exportingQuick)
                             }
                         }
                     } label: {
-                        Label("More", systemImage: "ellipsis.circle")
-                            .foregroundStyle(ForestixPalette.primary)
+                        if exportingQuick {
+                            ProgressView().accessibilityLabel("Preparing export")
+                        } else {
+                            Label("More", systemImage: "ellipsis.circle")
+                                .foregroundStyle(ForestixPalette.primary)
+                        }
                     }
                     .accessibilityIdentifier("fieldLog.moreMenu")
                 }
@@ -412,6 +417,13 @@ public struct FieldLogScreen: View {
         } message: {
             Text("No records were removed. Check the Field Log and try again.")
         }
+        .alert("Couldn’t export records", isPresented: Binding(
+            get: { quickExportFailure != nil }, set: { if !$0 { quickExportFailure = nil } }
+        )) {
+            Button("OK", role: .cancel) { quickExportFailure = nil }
+        } message: {
+            Text(quickExportFailure ?? "")
+        }
         #if os(iOS)
         .sheet(item: Binding(
             get: { shareURL.map(ShareWrapper.init) },
@@ -420,6 +432,31 @@ public struct FieldLogScreen: View {
             FieldLogShareSheet(url: wrapper.url)
         }
         #endif
+    }
+
+    private func exportQuick(bundle: Bool) {
+        guard !exportingQuick, scope.isQuick else { return }
+        let plotID: UUID?
+        if case .quickPlot(let id) = scope { plotID = id } else { plotID = nil }
+        let label = scopeLabel
+        let snapshot = history.exportSnapshot(forPlot: plotID)
+        guard !snapshot.entries.isEmpty else {
+            quickExportFailure = "There are no readings to export in \(label)."
+            return
+        }
+        let logRule = settings.logRule, country = settings.country
+        exportingQuick = true
+        Task { @MainActor in
+            let url = await Task.detached(priority: .userInitiated) {
+                if bundle {
+                    return QuickMeasureHistory.writeExportBundle(snapshot, logRule: logRule, country: country)
+                }
+                return QuickMeasureHistory.writeExportCSV(snapshot)
+            }.value
+            exportingQuick = false
+            if let url { shareURL = url }
+            else { quickExportFailure = "Couldn’t prepare the file for \(label). Check available storage and try again." }
+        }
     }
 
     // MARK: - Bulk re-file (see TreeMove.swift)
@@ -1339,24 +1376,11 @@ public struct FieldLogRowModel: Identifiable, Equatable {
     public let height: QuickMeasureEntry?
     /// Every reading behind this row, newest first.
     public let entries: [QuickMeasureEntry]
-    /// WHEN THIS TREE WAS MEASURED — the sort key, and the time the row and
-    /// the record sheet print.
-    ///
-    /// It is the EARLIEST reading in the group: the moment the cruiser
-    /// arrived at this stem. Every later reading on it — the height after
-    /// the diameter, a re-measure, a number corrected from the sheet — is
-    /// the same visit to the same tree, not a new one.
-    ///
-    /// NOT the newest reading, which is what this used to be and is what
-    /// scrambled the log: adding any reading to an old tree re-dated the
-    /// whole row and threw it to the top of a list the cruiser was reading
-    /// in order. NOT the diameter's time either, tempting as it is when DBH
-    /// is what the workflow measures first — a row can have no diameter at
-    /// all (height-only trees, and every loose reading), and a key that some
-    /// rows do not have is a key that has to be invented for them.
-    ///
-    /// Android's `FieldLogRowModel.measuredAt` is the same minimum.
+    /// The first reading's time. The record detail and its original time
+    /// editor retain this meaning independently of the list's recency order.
     public let measuredAt: Date
+    /// Newest stored measurement, not the last metadata edit.
+    public var latestMeasurementAt: Date { entries.first?.createdAt ?? measuredAt }
 
     /// What the TREE column shows. nil for a row that belongs to no tree.
     public var treeLabel: String? {
@@ -1421,15 +1445,11 @@ public struct FieldLogRowModel: Identifiable, Equatable {
     /// Collapses the flat entry list into rows, most recently MEASURED tree
     /// first.
     ///
-    /// `entries` arrives newest-first from the history, and that order is
-    /// preserved INSIDE each group, so `dbh` / `height` pick up the latest
-    /// reading of each kind without a second sort.
+    /// Sort each group by measurement time, including manually backdated
+    /// readings appended after a newer measurement.
     ///
-    /// The rows themselves are then sorted on `measuredAt` — they used to be
-    /// left in the order the groups first appeared, which is the order of
-    /// each group's NEWEST reading, and that is the ordering this row's
-    /// doc comment describes as the bug. Ties break on `id` so a row can
-    /// never swap places with another between two renders of the same data.
+    /// Sort by each tree's latest measurement. Ties break on `id` so a row
+    /// cannot swap places with another between renders of the same data.
     public static func rows(from entries: [QuickMeasureEntry]) -> [FieldLogRowModel] {
         var order: [String] = []
         var grouped: [String: [QuickMeasureEntry]] = [:]
@@ -1447,7 +1467,9 @@ public struct FieldLogRowModel: Identifiable, Equatable {
         }
 
         return order.compactMap { key in
-            guard let group = grouped[key], let first = group.first else { return nil }
+            guard let readings = grouped[key] else { return nil }
+            let group = QuickMeasureHistory.newestFirst(readings)
+            guard let first = group.first else { return nil }
             let subject: Subject = first.treeNumber
                 .map { Subject.tree(number: $0) } ?? .loose(kind: first.kind)
             return FieldLogRowModel(
@@ -1463,9 +1485,9 @@ public struct FieldLogRowModel: Identifiable, Equatable {
                 measuredAt: group.map(\.createdAt).min() ?? first.createdAt)
         }
         .sorted {
-            $0.measuredAt == $1.measuredAt
+            $0.latestMeasurementAt == $1.latestMeasurementAt
                 ? $0.id < $1.id
-                : $0.measuredAt > $1.measuredAt
+                : $0.latestMeasurementAt > $1.latestMeasurementAt
         }
     }
 }
@@ -2096,7 +2118,7 @@ private struct FieldLogRow: View {
                     Spacer(minLength: 0)
                     // The time the row is SORTED on, so the order the cruiser
                     // reads is the order this column explains.
-                    Text(compactRelativeAgo(row.measuredAt))
+                    Text(compactRelativeAgo(row.latestMeasurementAt))
                         .font(FieldLogTable.metaFont)
                         .foregroundStyle(ForestixPalette.textTertiary)
                         .lineLimit(1)
@@ -3424,8 +3446,8 @@ private struct FieldLogDetailForm: View {
         return history.plot(id: id)?.name ?? FieldLogWords.unknownPlot
     }
 
-    /// The row's own time — the earliest reading on the tree, which is the
-    /// sort key (`FieldLogRowModel.measuredAt`).
+    /// The original reading time (`FieldLogRowModel.measuredAt`), retained
+    /// for the detail editor even when a later reading moves the list row.
     ///
     /// Printed through the SAME formatter as the per-reading times a section
     /// above, so one instant is never rendered two ways on one screen. It used

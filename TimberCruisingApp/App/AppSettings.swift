@@ -65,6 +65,7 @@ public final class AppSettings: ObservableObject {
         public static let researchTrueValue       = "tc.researchTrueValue"
         public static let researchSpecies         = "tc.researchSpecies"
         public static let currentCruiseProjectID  = "tc.currentCruiseProjectID"
+        public static let currentCruisePlotID     = "tc.currentCruisePlotID"
         public static let mapMode                 = "tc.mapMode"
         public static let mapType                 = "tc.mapType"
         public static let measureHeightAfterDBH   = "tc.measureHeightAfterDiameter"
@@ -147,10 +148,29 @@ public final class AppSettings: ObservableObject {
             return UUID(uuidString: raw)
         }
         set {
+            guard currentCruiseProjectID != newValue else { return }
             if let id = newValue {
                 defaults.set(id.uuidString, forKey: Keys.currentCruiseProjectID)
             } else {
                 defaults.removeObject(forKey: Keys.currentCruiseProjectID)
+            }
+            // An open plot from the previous project is still open, but is
+            // no longer the destination for the next tree.
+            defaults.removeObject(forKey: Keys.currentCruisePlotID)
+            objectWillChange.send()
+        }
+    }
+
+    /// The explicitly started or resumed plot. The cruise map checks that
+    /// this ID still belongs to an open plot in the current project.
+    public var currentCruisePlotID: UUID? {
+        get { defaults.string(forKey: Keys.currentCruisePlotID).flatMap(UUID.init(uuidString:)) }
+        set {
+            guard currentCruisePlotID != newValue else { return }
+            if let id = newValue {
+                defaults.set(id.uuidString, forKey: Keys.currentCruisePlotID)
+            } else {
+                defaults.removeObject(forKey: Keys.currentCruisePlotID)
             }
             objectWillChange.send()
         }

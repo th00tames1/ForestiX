@@ -25,16 +25,22 @@ package com.hcjeong.forestix.ui.screens.cruise
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -453,6 +460,7 @@ internal fun BoxScope.CruisePlotBanner(
     plot: CruisePlotOverlay,
     settings: SettingsSnapshot,
     state: CruiseModeState,
+    onHideWarning: () -> Unit,
 ) {
     val colors = Forestix.colors
     val type = Forestix.type
@@ -467,6 +475,12 @@ internal fun BoxScope.CruisePlotBanner(
     val distanceLabel = plot.distanceM
         ?.let { "${plotLengthLabel(it, system)} from centre" }
         ?: "Distance from centre unknown"
+    val isOutside = inside == false
+    var showingChoices by remember(plot.plot.id) { mutableStateOf(false) }
+    val openPlotOptions = {
+        state.selectedId = null
+        state.plotMenuFor = plot.plot.id
+    }
 
     Column(
         Modifier
@@ -479,21 +493,77 @@ internal fun BoxScope.CruisePlotBanner(
             .clip(ForestixRadius.card)
             .background(colors.surface)
             .border(1.dp, colors.divider, ForestixRadius.card)
+            .heightIn(min = 44.dp)
+            .clickable(
+                role = Role.Button,
+                onClickLabel = if (isOutside) "Outside-plot choices" else "Plot options",
+            ) {
+                if (isOutside) showingChoices = true else openPlotOptions()
+            }
             .padding(horizontal = 12.dp, vertical = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
-        Text(
-            stateLabel,
-            style = type.dataSmall.copy(fontSize = 12.sp),
-            color = if (inside == false) colors.confidenceBad else colors.textPrimary,
-            textAlign = TextAlign.Center,
-        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                stateLabel,
+                style = type.dataSmall.copy(fontSize = 12.sp),
+                color = if (isOutside) colors.confidenceBad else colors.textPrimary,
+                textAlign = TextAlign.Center,
+            )
+            if (isOutside) Icon(
+                Icons.Filled.KeyboardArrowDown, contentDescription = null,
+                modifier = Modifier.size(13.dp), tint = colors.textSecondary,
+            )
+        }
         Text(
             distanceLabel,
             style = type.caption.copy(fontSize = 11.sp),
             color = colors.textSecondary,
             textAlign = TextAlign.Center,
         )
+    }
+
+    if (showingChoices) {
+        Dialog(
+            onDismissRequest = { showingChoices = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Column(
+                Modifier.fillMaxWidth(0.86f).widthIn(max = 340.dp)
+                    .clip(ForestixRadius.card).background(colors.surface).padding(ForestixSpace.md),
+                verticalArrangement = Arrangement.spacedBy(ForestixSpace.sm),
+            ) {
+                Text("Outside Plot ${plot.plot.plotNumber}", style = type.bodyBold, color = colors.textPrimary)
+                Text(
+                    "Hiding the warning leaves this plot active. Starting a new plot keeps this plot and all its records.",
+                    style = type.body, color = colors.textSecondary,
+                )
+                ForestixProminentButton("Start new plot", Modifier.fillMaxWidth()) {
+                    showingChoices = false
+                    // The existing create route does not update or close the old plot.
+                    if (state.activePlot(settings)?.id == plot.plot.id) {
+                        state.selectedId = null
+                        state.plotMenuFor = null
+                        state.startPlot()
+                    }
+                }
+                ForestixBorderedButton("Hide warning", Modifier.fillMaxWidth()) {
+                    showingChoices = false
+                    onHideWarning()
+                }
+                ForestixBorderedButton("Plot options", Modifier.fillMaxWidth()) {
+                    showingChoices = false
+                    openPlotOptions()
+                }
+                TextButton(onClick = { showingChoices = false }, modifier = Modifier.align(Alignment.End)) {
+                    Text("Cancel")
+                }
+            }
+        }
     }
 }
 

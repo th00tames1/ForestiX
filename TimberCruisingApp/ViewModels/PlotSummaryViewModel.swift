@@ -29,6 +29,7 @@ public final class PlotSummaryViewModel: ObservableObject {
     private let speciesRepo: any SpeciesConfigRepository
     private let volRepo: any VolumeEquationRepository
     private let hdFitRepo: any HeightDiameterFitRepository
+    private let onPlotFinished: (UUID) -> Void
 
     // State
     @Published public private(set) var trees: [Tree] = []
@@ -54,7 +55,8 @@ public final class PlotSummaryViewModel: ObservableObject {
         treeRepo: any TreeRepository,
         speciesRepo: any SpeciesConfigRepository,
         volRepo: any VolumeEquationRepository,
-        hdFitRepo: any HeightDiameterFitRepository
+        hdFitRepo: any HeightDiameterFitRepository,
+        onPlotFinished: @escaping (UUID) -> Void = { _ in }
     ) {
         self.project = project
         self.design = design
@@ -64,6 +66,7 @@ public final class PlotSummaryViewModel: ObservableObject {
         self.speciesRepo = speciesRepo
         self.volRepo = volRepo
         self.hdFitRepo = hdFitRepo
+        self.onPlotFinished = onPlotFinished
         self.closedAt = plot.closedAt
     }
 
@@ -213,6 +216,7 @@ public final class PlotSummaryViewModel: ObservableObject {
             }
             hdFitDurationMs = Date().timeIntervalSince(startWall) * 1000
             errorMessage = nil
+            onPlotFinished(plot.id)
         } catch {
             errorMessage = "Close failed: \(error.localizedDescription). Your trees are saved; try again when you have signal."
         }
@@ -256,6 +260,7 @@ public final class PlotSummaryViewModel: ObservableObject {
                 try treeRepo.hardDelete(id: tree.id)
             }
             try plotRepo.delete(id: plot.id)
+            onPlotFinished(plot.id)
             isDeleted = true
             errorMessage = nil
         } catch {

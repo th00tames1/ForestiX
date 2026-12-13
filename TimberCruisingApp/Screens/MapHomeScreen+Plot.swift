@@ -373,56 +373,26 @@ extension MapHomeScreen {
     /// chrome: "Inside · Radius 7.2 m" over "3.1 m from centre". Outside
     /// turns the state line the warning colour, matching the boundary on
     /// the map; with no fix it says so instead of guessing.
-    @ViewBuilder
     func cruisePlotBanner(_ plot: CruisePlotOverlay) -> some View {
-        let system = settings.unitSystem
-        let radiusLabel = "Radius \(plotLengthLabel(plot.radiusM, system))"
-        let inside = plot.inside
-        let stateLabel: String = {
-            switch inside {
-            case .some(true):  return "Inside · \(radiusLabel)"
-            case .some(false): return "Outside · \(radiusLabel)"
-            case .none:        return "\(Self.noPositionLabel) · \(radiusLabel)"
-            }
-        }()
-        let distanceLabel = plot.distanceM
-            .map { "\(plotLengthLabel($0, system)) from centre" }
-            ?? "Distance from centre unknown"
+        CruisePlotStatusBanner(
+            plot: plot,
+            system: settings.unitSystem,
+            openPlotOptions: { openPlotMenu(plot.plot.id.uuidString) },
+            startNewPlot: { startNewPlotFromWarning(for: plot.plot.id) }
+        )
+        .id(plot.plot.id)
+    }
 
-        VStack(spacing: 2) {
-            Text(stateLabel)
-                .font(ForestixType.dataSmall)
-                .foregroundStyle(inside == false ? ForestixPalette.confidenceBad
-                                                 : ForestixPalette.textPrimary)
-            Text(distanceLabel)
-                .font(ForestixType.caption)
-                .foregroundStyle(ForestixPalette.textSecondary)
-        }
-        .multilineTextAlignment(.center)
-        .lineLimit(1)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: ForestixRadius.card,
-                             style: .continuous)
-                .fill(ForestixPalette.surface))
-        .overlay(
-            RoundedRectangle(cornerRadius: ForestixRadius.card,
-                             style: .continuous)
-                .stroke(ForestixPalette.divider, lineWidth: 1))
-        .shadow(color: Color.black.opacity(0.18), radius: 4, y: 2)
-        .frame(maxWidth: 320)
-        // The plot's circle lives inside a Canvas, which VoiceOver
-        // cannot target — so the banner is also the accessible way into
-        // the plot's menu, and the way in when the circle is off-screen.
-        .contentShape(RoundedRectangle(cornerRadius: ForestixRadius.card,
-                                       style: .continuous))
-        .onTapGesture { openPlotMenu(plot.plot.id.uuidString) }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(stateLabel). \(distanceLabel)")
-        .accessibilityHint("Opens the plot's edit and remove options")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityIdentifier("mapHome.plotBanner")
+    /// Enter the existing create path, not the edit/re-centre path. The
+    /// old plot remains open and is never written to by this shortcut.
+    private func startNewPlotFromWarning(for plotID: UUID) {
+        guard activePlot?.id == plotID, !presentingPlotSetup,
+              !chainingPlotSetup, !heightPlotSetup else { return }
+        withAnimation(.easeOut(duration: 0.18)) { selectedPinID = nil }
+        plotMenuPlotID = nil
+        editingMapPlotID = nil
+        armPlotSetup(editing: nil)
+        presentingPlotSetup = true
     }
 
     // MARK: - Tap menu (M2)
@@ -581,5 +551,82 @@ extension MapHomeScreen {
         }
         withAnimation(.easeOut(duration: 0.18)) { selectedPinID = nil }
         reloadCruise()
+    }
+}
+
+private struct CruisePlotStatusBanner: View {
+    let plot: MapHomeScreen.CruisePlotOverlay
+    let system: UnitSystem
+    let openPlotOptions: () -> Void
+    let startNewPlot: () -> Void
+
+    // Keyed to the active plot by the caller. GPS jitter must not bring the
+    // warning straight back; switching the active plot starts a new notice.
+    @State private var warningHidden = false
+    @State private var showingChoices = false
+
+    private var isOutside: Bool { plot.inside == false }
+
+    private var status: String {
+        let radius = "Radius \(plotLengthLabel(plot.radiusM, system))"
+        switch plot.inside {
+        case .some(true): return "Inside · \(radius)"
+        case .some(false): return "Outside · \(radius)"
+        case .none: return "\(MapHomeScreen.noPositionLabel) · \(radius)"
+        }
+    }
+
+    private var distance: String {
+        plot.distanceM.map { "\(plotLengthLabel($0, system)) from centre" }
+            ?? "Distance from centre unknown"
+    }
+
+    var body: some View {
+        if !(isOutside && warningHidden) {
+            Button {
+                if isOutside { showingChoices = true } else { openPlotOptions() }
+            } label: {
+                VStack(spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(status)
+                            .font(ForestixType.dataSmall)
+                            .foregroundStyle(isOutside ? ForestixPalette.confidenceBad : ForestixPalette.textPrimary)
+                        if isOutside {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(ForestixPalette.textSecondary)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    Text(distance)
+                        .font(ForestixType.caption)
+                        .foregroundStyle(ForestixPalette.textSecondary)
+                }
+                .multilineTextAlignment(.center)
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(minHeight: 44)
+                .background(ForestixPalette.surface, in: RoundedRectangle(cornerRadius: ForestixRadius.card))
+                .overlay(RoundedRectangle(cornerRadius: ForestixRadius.card)
+                    .stroke(ForestixPalette.divider, lineWidth: 1))
+                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                .contentShape(RoundedRectangle(cornerRadius: ForestixRadius.card))
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: 320)
+            .accessibilityLabel("\(status). \(distance)")
+            .accessibilityHint(isOutside ? "Opens the outside-plot choices" : "Opens the plot's edit and remove options")
+            .accessibilityIdentifier("mapHome.plotBanner")
+            .confirmationDialog("Outside Plot \(plot.plot.plotNumber)", isPresented: $showingChoices,
+                                titleVisibility: .visible) {
+                Button("Start new plot", action: startNewPlot)
+                Button("Hide warning") { warningHidden = true }
+                Button("Plot options", action: openPlotOptions)
+                Button("Cancel", role: .cancel) { }
+            } message: {
+                Text("Hiding the warning leaves this plot active. Starting a new plot keeps this plot and all its records.")
+            }
+        }
     }
 }

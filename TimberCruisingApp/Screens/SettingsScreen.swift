@@ -46,6 +46,7 @@ public struct SettingsScreen: View {
     @State private var isPresentingClearEvents = false
     /// Bumped after a clear so the row count / disabled state re-reads.
     @State private var storeRefresh = 0
+    @State private var researchRowCount: Int?
     /// Ground-truth recovery: the run is in flight, and what the last one did.
     @State private var truthBackfillRunning = false
     @State private var truthBackfillResult: String?
@@ -98,6 +99,13 @@ public struct SettingsScreen: View {
             unitSystem = settings.unitSystem
             providerAck = settings.providerUsageAcknowledged
             backup.configure(with: environment)
+        }
+        .task(id: settings.developerMode ? storeRefresh : nil) {
+            researchRowCount = nil
+            guard settings.developerMode else { return }
+            let count = await Task.detached(priority: .utility) { ResearchLog.shared.rowCount() }.value
+            guard !Task.isCancelled else { return }
+            researchRowCount = count
         }
         #if os(iOS)
         .sheet(item: Binding(
@@ -317,7 +325,7 @@ public struct SettingsScreen: View {
             Button {
                 backup.backupAllProjects()
             } label: {
-                Label("Back up all projects", systemImage: "arrow.up.doc")
+                Label("Back up Cruise projects", systemImage: "arrow.up.doc")
             }
             .disabled(backup.isBackingUp)
             .accessibilityIdentifier("settings.backupAll")
@@ -346,7 +354,11 @@ public struct SettingsScreen: View {
                     }
                 }
             }
-        } header: { ForestixSectionHeading(title: "Data & backup") }
+        } header: {
+            ForestixSectionHeading(title: "Data & backup")
+        } footer: {
+            Text("Quick Measure records, project photos and scans aren’t included. Export Quick Measure records from Field Log.")
+        }
     }
 
     // MARK: - 6. Developer & research (hidden until the map's seven-tap gesture)
@@ -365,9 +377,7 @@ public struct SettingsScreen: View {
             NavigationLink {
                 RawCapturesScreen()
             } label: {
-                let storage = rawCaptureSummary
-                DeveloperSettingsLabel(title: "Raw captures", icon: "shippingbox",
-                                       detail: storage.text, caution: storage.needsAttention)
+                DeveloperSettingsLabel(title: "Raw captures", icon: "shippingbox")
             }
             .accessibilityIdentifier("settings.rawCaptures")
         } header: {
@@ -406,9 +416,9 @@ public struct SettingsScreen: View {
         Section {
             // Keep the exported counts visible after the share sheet closes.
             Button { runResearchExport() } label: {
-                let rows = ResearchLog.shared.rowCount()
                 DeveloperSettingsLabel(title: researchExportRunning ? "Exporting…" : "Export research CSV",
-                                       icon: "square.and.arrow.up", detail: rows == 1 ? "1 row" : "\(rows) rows")
+                                       icon: "square.and.arrow.up",
+                                       detail: researchRowCount.map { $0 == 1 ? "1 row" : "\($0) rows" })
             }
             .disabled(!ResearchLog.shared.hasData || researchExportRunning)
             .accessibilityIdentifier("settings.exportResearch")
@@ -478,21 +488,6 @@ public struct SettingsScreen: View {
                 truthBackfillRunning = false
             }
         }
-    }
-
-    /// Keep unreadable bundles and the available disk space visible before recording.
-    private var rawCaptureSummary: (text: String, needsAttention: Bool) {
-        let inv = RawCaptureStore.inventory()
-        let bytes = RawCaptureStore.totalSizeBytes()
-        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        let free = RawCaptureStore.freeSpaceBytes()
-        let isLow = free.map { $0 < RawCaptureStore.minimumFreeBytes } == true
-        var bits = [inv.parsed == 1 ? "1 capture" : "\(inv.parsed) captures"]
-        if inv.unparseable > 0 { bits.append("\(inv.unparseable) unreadable") }
-        bits.append(size)
-        bits.append(free.map { (isLow ? "Low storage: " : "") + ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) + " free" }
-                    ?? "Free space unknown")
-        return (bits.joined(separator: " · "), inv.unparseable > 0 || isLow)
     }
 
     // MARK: - 7. Clear developer data (gated)
@@ -627,7 +622,6 @@ private struct DeveloperSettingsLabel: View {
     let title: String
     let icon: String
     var detail: String? = nil
-    var caution = false
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
@@ -642,7 +636,7 @@ private struct DeveloperSettingsLabel: View {
                 if let detail {
                     Text(detail)
                         .font(ForestixType.caption)
-                        .foregroundStyle(caution ? ForestixPalette.confidenceWarn : ForestixPalette.textSecondary)
+                        .foregroundStyle(ForestixPalette.textSecondary)
                 }
             }
         }

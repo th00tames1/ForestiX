@@ -22,7 +22,6 @@ package com.hcjeong.forestix.ui.screens
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
-import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -60,6 +59,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -89,7 +89,6 @@ import com.hcjeong.forestix.data.ResearchLog
 import com.hcjeong.forestix.data.TruthBackfill
 import com.hcjeong.forestix.sensors.ChordAlgorithm
 import com.hcjeong.forestix.sensors.LogRule
-import com.hcjeong.forestix.sensors.RawCaptureStore
 import com.hcjeong.forestix.ui.Routes
 import com.hcjeong.forestix.ui.clickableNoRipple
 import com.hcjeong.forestix.ui.screens.project.FormDivider
@@ -103,6 +102,7 @@ import com.hcjeong.forestix.ui.theme.ForestixSpace
 import com.hcjeong.forestix.ui.theme.forestixSegmentedButtonColors
 import com.hcjeong.forestix.updates.ApkUpdates
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -368,9 +368,10 @@ fun SettingsScreen(nav: NavController) {
             // PDF/CSV/GeoJSON exports live on each project's own screen).
             FormSection(
                 header = "Data & backup",
+                footer = "Quick Measure records aren’t included. Export them from Field Log.",
             ) {
                 SettingsActionRow(
-                    title = if (backupBusy) "Working…" else "Export backup",
+                    title = if (backupBusy) "Working…" else "Back up Cruise projects",
                     icon = Icons.Filled.IosShare,
                     enabled = !backupBusy,
                 ) { runExport() }
@@ -474,26 +475,19 @@ fun SettingsScreen(nav: NavController) {
             val hasData = remember(storeRefresh, settings.developerMode) {
                 settings.developerMode && ResearchLog.hasData(context)
             }
-            val rowCount = remember(storeRefresh, settings.developerMode) {
-                if (settings.developerMode) ResearchLog.rowCount(context) else 0
-            }
             val hasEvents = remember(storeRefresh, settings.developerMode) {
                 settings.developerMode && ForestixLogger.hasEvents()
             }
             if (settings.developerMode) {
-                val storage = remember(storeRefresh) {
-                    val inventory = RawCaptureStore.inventory(context)
-                    val bytes = RawCaptureStore.totalSizeBytes(context)
-                    val free = RawCaptureStore.freeSpaceBytes(context)
-                    val lowSpace = free < RawCaptureStore.MIN_FREE_BYTES
-                    val details = buildList {
-                        add(if (inventory.parsed == 1) "1 capture" else "${inventory.parsed} captures")
-                        if (inventory.unparseable > 0) add("${inventory.unparseable} unreadable")
-                        add(Formatter.formatShortFileSize(context, bytes))
-                        val freeLabel = "${Formatter.formatShortFileSize(context, free)} free"
-                        add(if (lowSpace) "Low storage: $freeLabel" else freeLabel)
+                var rowCount by remember(context, storeRefresh) { mutableStateOf<Int?>(null) }
+                LaunchedEffect(context, storeRefresh) {
+                    rowCount = withContext(Dispatchers.IO) {
+                        try {
+                            ResearchLog.rowCount(context)
+                        } catch (_: IOException) {
+                            null
+                        }
                     }
-                    details.joinToString(" · ") to (inventory.unparseable > 0 || lowSpace)
                 }
                 FormSection(header = "Developer & research", rowSpacing = ForestixSpace.xxs) {
                     DeveloperToggleRow("Developer mode", settings.developerMode) {
@@ -504,8 +498,7 @@ fun SettingsScreen(nav: NavController) {
                         env.settings.setRawCaptureEnabled(it)
                     }
                     FormDivider()
-                    ForestixFormActionRow("Raw captures", Icons.Filled.Inventory2, detail = storage.first,
-                        detailAttention = storage.second, showChevron = true) {
+                    ForestixFormActionRow("Raw captures", Icons.Filled.Inventory2, showChevron = true) {
                         nav.navigate(Routes.RAW_CAPTURES)
                     }
                 }
@@ -557,7 +550,7 @@ fun SettingsScreen(nav: NavController) {
                         title = if (researchExportRunning) "Exporting…" else "Export research CSV",
                         icon = Icons.Filled.IosShare,
                         enabled = hasData && !researchExportRunning,
-                        detail = if (rowCount == 1) "1 row" else "$rowCount rows",
+                        detail = rowCount?.let { if (it == 1) "1 row" else "$it rows" },
                     ) {
                         researchExportRunning = true
                         researchExportResult = null

@@ -63,12 +63,15 @@ public extension View {
 /// Android `MeasureBackButton`.
 public struct MeasureBackButton: View {
     @Environment(\.dismiss) private var dismiss
+    private let onBack: (() -> Void)?
 
-    public init() {}
+    public init(onBack: (() -> Void)? = nil) {
+        self.onBack = onBack
+    }
 
     public var body: some View {
         Button {
-            dismiss()
+            if let onBack { onBack() } else { dismiss() }
         } label: {
             ZStack {
                 Circle().fill(Color.black.opacity(0.55)).frame(width: 44, height: 44)
@@ -89,17 +92,38 @@ public struct MeasureBackButton: View {
 /// top 16 below the safe area, matching the Android chrome. Drop this
 /// into the screen's root ZStack.
 public struct MeasureBackButtonRow: View {
-    public init() {}
+    private let onBack: (() -> Void)?
+
+    public init(onBack: (() -> Void)? = nil) {
+        self.onBack = onBack
+    }
 
     public var body: some View {
         VStack {
             HStack {
-                MeasureBackButton()
+                MeasureBackButton(onBack: onBack)
                 Spacer()
             }
             .padding(.leading, ForestixSpace.md)
             .padding(.top, ForestixSpace.md)
             Spacer()
+        }
+    }
+}
+
+extension View {
+    func confirmDiscardMeasurement(_ kind: String,
+        isPresented: Binding<Bool>, hasSavedDiameter: Bool = false,
+        onDiscard: @escaping () -> Void) -> some View {
+        alert("Discard \(kind)?", isPresented: isPresented) {
+            Button("Keep measuring", role: .cancel) {}
+            Button("Discard", role: .destructive, action: onDiscard)
+        } message: {
+            if hasSavedDiameter {
+                Text("This height hasn’t been saved. The diameter is already saved.")
+            } else {
+                Text("This \(kind) hasn’t been saved.")
+            }
         }
     }
 }

@@ -478,8 +478,8 @@ public struct RecordCentreSheet: View {
 // MARK: - Shared conversion + single-fix centre
 
 /// Persist a Plot row at the recorded centre, mark the PlannedPlot visited,
-/// and hand back the created plot (iOS derives the ACTIVE plot as the newest
-/// open one, so a just-started plot wins with nothing else to write).
+/// and hand back the created plot. The map records the returned plot as its
+/// selected tally target after this operation succeeds.
 ///
 /// Free function rather than a method on the sheet because the planned pin's
 /// peek now starts a plot WITHOUT opening the sheet — and a second copy of

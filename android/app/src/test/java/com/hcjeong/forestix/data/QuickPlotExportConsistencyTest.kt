@@ -10,6 +10,7 @@ import java.util.zip.ZipInputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QuickPlotExportConsistencyTest {
@@ -66,15 +67,56 @@ class QuickPlotExportConsistencyTest {
         assertEquals("", folded.getValue("total_bf"))
     }
 
+    @Test fun scopedExportsNeverIncludeAnotherPlotsRecordsOrMetadata() {
+        val default = QuickMeasurePlot(name = "Synthetic default", isDefault = true)
+        val active = QuickMeasurePlot(name = "Synthetic A")
+        val other = QuickMeasurePlot(name = "Synthetic B")
+        val first = reading(MeasureKind.DBH, 36.0, active.id, 1, 1)
+        val height = reading(MeasureKind.HEIGHT, 22.0, active.id, 2, 1)
+        val second = reading(MeasureKind.DBH, 58.0, other.id, 3, 1)
+        val legacy = reading(MeasureKind.DBH, 17.0, null, 4, 1)
+        val entries = listOf(legacy, second, height, first)
+        val plots = listOf(default, active, other)
+
+        val scoped = QuickMeasureExport.scopedSnapshot(entries, plots, active.id)
+        val files = bundle(scoped.entries, scoped.plots)
+        assertEquals(5, files.size)
+        assertEquals(active.id.toString(), files.getValue("Samples.csv").single().getValue("id"))
+        assertEquals(active.id.toString(), files.getValue("Trees.csv").single().getValue("plot_id"))
+        assertEquals(first.id.toString(), files.getValue("Stems.csv").single().getValue("id"))
+        assertEquals(height.id.toString(), files.getValue("Heights.csv").single().getValue("id"))
+        assertEquals(active.id.toString(), files.getValue("Calculations.csv").single().getValue("plot_id"))
+        val csv = QuickMeasureExport.buildCsv(scoped.entries, scoped.plots).toString(Charsets.UTF_8)
+        assertTrue(csv.contains(first.id.toString()))
+        assertTrue(csv.contains(height.id.toString()))
+        assertFalse(csv.contains(second.id.toString()))
+        assertFalse(csv.contains(legacy.id.toString()))
+
+        val legacyScoped = QuickMeasureExport.scopedSnapshot(entries, plots, default.id)
+        val defaultFiles = bundle(legacyScoped.entries, legacyScoped.plots)
+        assertEquals(legacy.id.toString(), defaultFiles.getValue("Stems.csv").single().getValue("id"))
+        assertEquals(default.id.toString(), defaultFiles.getValue("Calculations.csv").single().getValue("plot_id"))
+        val all = QuickMeasureExport.scopedSnapshot(entries, plots, null)
+        assertEquals(entries, all.entries)
+        assertEquals(plots, all.plots)
+        val empty = QuickMeasureExport.scopedSnapshot(entries, plots, UUID.randomUUID())
+        assertTrue(empty.entries.isEmpty())
+        assertTrue(empty.plots.isEmpty())
+    }
+
     private fun reading(
-        kind: MeasureKind, value: Double, plot: UUID, time: Long, number: Int? = null,
+        kind: MeasureKind, value: Double, plot: UUID?, time: Long, number: Int? = null,
         code: String? = null, note: String? = null, area: Double? = null,
     ) = QuickMeasureEntry(kind = kind, value = value, secondaryValue = area, sigma = null,
         confidenceRaw = "", method = "typed", createdAt = time, treeNumber = number,
         plotID = plot, speciesCode = code, note = note)
 
     private fun bundle(entries: List<QuickMeasureEntry>, plot: QuickMeasurePlot): Map<String, List<Map<String, String>>> {
-        val bytes = QuickMeasureExport.buildBundleZip(entries, listOf(plot), LogRule.SCRIBNER)
+        return bundle(entries, listOf(plot))
+    }
+
+    private fun bundle(entries: List<QuickMeasureEntry>, plots: List<QuickMeasurePlot>): Map<String, List<Map<String, String>>> {
+        val bytes = QuickMeasureExport.buildBundleZip(entries, plots, LogRule.SCRIBNER)
         val files = mutableMapOf<String, List<Map<String, String>>>()
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
             while (true) {

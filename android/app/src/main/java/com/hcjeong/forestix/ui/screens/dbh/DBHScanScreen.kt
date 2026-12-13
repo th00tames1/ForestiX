@@ -152,6 +152,8 @@ import com.hcjeong.forestix.ui.screens.FieldScanIdentityBadge
 import com.hcjeong.forestix.ui.screens.FieldReferencePeek
 import com.hcjeong.forestix.ui.screens.GpsFixChip
 import com.hcjeong.forestix.ui.screens.MeasureBackButton
+import com.hcjeong.forestix.ui.screens.ConfirmDiscardMeasurementDialog
+import com.hcjeong.forestix.common.MeasurementExitAction
 import com.hcjeong.forestix.ui.screens.MeasureCircleButton
 import com.hcjeong.forestix.ui.screens.MeasureShutterBar
 import com.hcjeong.forestix.ui.screens.MeasureStatusPanel
@@ -423,7 +425,6 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
     DisposableEffect(pendingLock?.fieldTarget?.id){
         onDispose{pendingLock?.fieldTarget?.id?.let{id->if(env.fieldStudy.state.value.selectedTargetId==id)env.fieldStudy.selectTarget(null)}}
     }
-    BackHandler(enabled = accepting) { /* Wait for the durable application save. */ }
     // The DBH scan requires the ARCore Depth API (manual typed entry is the
     // only depth-free path left). Block when a previous session's DEFINITIVE
     // negative verdict is cached (tc.depthUnsupported — then no probe
@@ -538,6 +539,24 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
 
     var stage by remember { mutableStateOf(Stage.AIMING) }
     var result by remember { mutableStateOf<DBHResult?>(null) }
+    val continuesToHeight = chainToHeight && !CruiseCapture.isActive && stationShutter == null
+    val saveButtonTitle = if (continuesToHeight) "Save & continue" else "Save"
+    val canSaveResult = result?.let { it.confidence != ConfidenceTier.RED } == true
+    val hasUnsavedResult = stationShutter == null && !depthBlocked && stage == Stage.RESULT && canSaveResult
+    var confirmingExit by remember { mutableStateOf(false) }
+    fun requestBack() {
+        when (MeasurementExitAction.decide(isBusy = accepting || stationBusy, hasUnsavedResult = hasUnsavedResult)) {
+            MeasurementExitAction.WAIT_FOR_SAVE -> Unit
+            MeasurementExitAction.CONFIRM_DISCARD -> confirmingExit = true
+            MeasurementExitAction.LEAVE -> back()
+        }
+    }
+    BackHandler(enabled = accepting || hasUnsavedResult) { requestBack() }
+    if (confirmingExit && hasUnsavedResult && !accepting) {
+        ConfirmDiscardMeasurementDialog("diameter",
+            onKeep = { confirmingExit = false },
+            onDiscard = { confirmingExit = false; if (!accepting) back() })
+    }
     var failure by remember { mutableStateOf<String?>(null) }
     /// Why the last "+" did nothing. Held separately from `failure` so it can
     /// be taken down the moment the gate would honour a tap, without touching
@@ -2249,7 +2268,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                             resultFromAdjust -> "manual"
                             else -> "auto"
                         },
-                    ) ?: error("The cruise tree could not be saved. Retry Accept.")
+                    ) ?: error("The cruise tree could not be saved. Tap Save again.")
                 val superseded=env.fieldStudy.state.value.measurements.filter{
                     it.id!=measurementId&&it.kind==FieldStudyKind.DBH&&it.resultStore=="cruise"&&
                         it.resultRecordId?.equals(savedTreeId.toString(),true)==true&&it.selection==com.hcjeong.forestix.data.fieldstudy.FieldSelectionStatus.ACCEPTED
@@ -2401,7 +2420,8 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                 // returns to the map.
                 if (chainToHeight) {
                     PendingTreeNumber.set(number=pendingTree,name=reading.treeName,speciesCode=reading.speciesCode,
-                        plotID=reading.plotID,fieldTarget=fieldCapture.displayRecord.value?.targetSnapshot,fieldTargetLocked=true,fieldScope=fieldCapture.displayRecord.value?.measurementScope)
+                        plotID=reading.plotID,fieldTarget=fieldCapture.displayRecord.value?.targetSnapshot,fieldTargetLocked=true,fieldScope=fieldCapture.displayRecord.value?.measurementScope,
+                        hasSavedDiameter = true)
                     nav.navigate("height?tree=$pendingTree") {
                         popUpTo(Routes.DBH_PATTERN) { inclusive = true }
                     }
@@ -2465,7 +2485,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
             try { saveResult() }
             catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (cause: Exception) {
-                fieldCapture.resultSaveFailed(measurementId, cause.message ?: "Storage unavailable. Retry Accept.")
+                fieldCapture.resultSaveFailed(measurementId, cause.message ?: "Storage unavailable. Tap $saveButtonTitle again.")
             } finally { accepting = false }
         }
     }
@@ -2749,7 +2769,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
             )
         }
 
-        if (!hidingChromeForCapture) MeasureBackButton { if (!accepting && !stationBusy) back() }
+        if (!hidingChromeForCapture) MeasureBackButton { requestBack() }
 
         // Plot mini-map — top-right, same row as the GPS badge: the active
         // cruise plot (ring + YOU + measured trees) or the quick sampling
@@ -3323,7 +3343,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                 stage == Stage.CAPTURING -> null
                 result?.confidence == ConfidenceTier.RED ->
                     result?.rejectionReason ?: "Scan rejected. Try again."
-                else -> "Scan complete. Accept or retake."
+                else -> "Scan complete."
             },
             // A refused "+" gets the same amber surface a failed capture gets.
             // A real failure outranks it, so the refusal can never hide one.
@@ -3418,7 +3438,7 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                         else Units.inchesToCm(it.toDouble()).toFloat()
                     }
                     ForestixProminentButton(
-                        "Save",
+                        "Review",
                         enabled = (typedCm ?: 0f) > 0f,
                     ) {
                         val cm = typedCm
@@ -3570,6 +3590,10 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                         }
                     }
                 }
+                val saveResult: @Composable (Modifier) -> Unit = { modifier ->
+                    ForestixProminentButton(saveButtonTitle, modifier = modifier,
+                        enabled = !accepting && canSaveResult) { acceptResult(r) }
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     ForestixWhiteButton("Retake", modifier = Modifier.weight(1f), enabled = !accepting) {
                         fieldCapture.currentId?.let { fieldCapture.abandon(it, "retake") }
@@ -3591,12 +3615,9 @@ fun DBHScanScreen(nav: NavController, chainToHeight: Boolean = false,
                     ForestixWhiteButton("Details", modifier = Modifier.weight(1f), enabled = !accepting) {
                         showMetadata = true
                     }
-                    ForestixProminentButton(
-                        "Accept",
-                        modifier = Modifier.weight(1f),
-                        enabled = !accepting && r.confidence != ConfidenceTier.RED,
-                    ) { acceptResult(r) }
+                    if (!continuesToHeight) saveResult(Modifier.weight(1f))
                 }
+                if (continuesToHeight) saveResult(Modifier.fillMaxWidth())
                 }
             }
         }

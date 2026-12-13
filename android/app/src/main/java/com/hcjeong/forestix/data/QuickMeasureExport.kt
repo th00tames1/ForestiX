@@ -12,6 +12,7 @@ import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.math.sqrt
@@ -52,6 +53,17 @@ internal object QuickPlotAggregation {
 }
 
 object QuickMeasureExport {
+
+    internal data class Snapshot(val entries: List<QuickMeasureEntry>, val plots: List<QuickMeasurePlot>)
+
+    /** Use the same legacy default-plot membership as the visible Field Log. */
+    internal fun scopedSnapshot(
+        entries: List<QuickMeasureEntry>, plots: List<QuickMeasurePlot>, plotID: UUID?,
+    ): Snapshot {
+        if (plotID == null) return Snapshot(entries, plots)
+        val defaultPlot = plots.firstOrNull { it.isDefault }?.id
+        return Snapshot(entries.filter { (it.plotID ?: defaultPlot) == plotID }, plots.filter { it.id == plotID })
+    }
 
     private val BOM = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
 

@@ -36,8 +36,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Height
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
@@ -169,6 +171,29 @@ fun BoxScope.MeasureBackButton(onClick: () -> Unit) {
     ) {
         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(22.dp))
     }
+}
+
+@Composable
+internal fun ConfirmDiscardMeasurementDialog(
+    kind: String,
+    onKeep: () -> Unit,
+    onDiscard: () -> Unit,
+    hasSavedDiameter: Boolean = false,
+) {
+    AlertDialog(
+        onDismissRequest = onKeep,
+        title = { Text("Discard $kind?") },
+        text = {
+            Text(if (hasSavedDiameter) "This height hasn’t been saved. The diameter is already saved."
+                else "This $kind hasn’t been saved.")
+        },
+        confirmButton = {
+            TextButton(onClick = onDiscard) { Text("Discard", color = Forestix.colors.confidenceBad) }
+        },
+        dismissButton = {
+            TextButton(onClick = onKeep) { Text("Keep measuring") }
+        },
+    )
 }
 
 // MARK: - Sampling-plot tracking-loss wording

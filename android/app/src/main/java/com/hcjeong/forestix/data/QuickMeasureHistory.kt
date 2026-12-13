@@ -515,19 +515,20 @@ class QuickMeasureHistory private constructor(
     /// Native persisted rows, not the capped Compose cache. Read transaction only.
     suspend fun fieldStudySnapshot():FieldQuickExportSnapshot = withContext(Dispatchers.IO){dao.fieldStudySnapshot()}
 
-    suspend fun exportCSV(): Uri? = withContext(Dispatchers.IO) {
-        val entries = _entries.value
-        if (entries.isEmpty()) return@withContext null
-        val bytes = QuickMeasureExport.buildCsv(entries, _plots.value)
-        writeExport("quick-measure-${stamp()}.csv", bytes)
+    suspend fun exportCSV(plotID: UUID? = null): Uri? = withContext(Dispatchers.IO) {
+        val snapshot = QuickMeasureExport.scopedSnapshot(_entries.value, _plots.value, plotID)
+        if (snapshot.entries.isEmpty()) return@withContext null
+        val bytes = QuickMeasureExport.buildCsv(snapshot.entries, snapshot.plots)
+        writeExport("quick-measure-${stamp()}-${UUID.randomUUID()}.csv", bytes)
     }
 
-    suspend fun exportBundle(logRule: LogRule, country: com.hcjeong.forestix.common.Country = com.hcjeong.forestix.common.Country.UNITED_STATES): Uri? = withContext(Dispatchers.IO) {
-        val entries = _entries.value
-        if (entries.isEmpty()) return@withContext null
-        val bytes = QuickMeasureExport.buildBundleZip(entries, _plots.value, logRule,
+    suspend fun exportBundle(logRule: LogRule, country: com.hcjeong.forestix.common.Country = com.hcjeong.forestix.common.Country.UNITED_STATES,
+                             plotID: UUID? = null): Uri? = withContext(Dispatchers.IO) {
+        val snapshot = QuickMeasureExport.scopedSnapshot(_entries.value, _plots.value, plotID)
+        if (snapshot.entries.isEmpty()) return@withContext null
+        val bytes = QuickMeasureExport.buildBundleZip(snapshot.entries, snapshot.plots, logRule,
             includeBoardFeet = country != com.hcjeong.forestix.common.Country.INTERNATIONAL)
-        writeExport("quick-measure-bundle-${stamp()}.zip", bytes)
+        writeExport("quick-measure-bundle-${stamp()}-${UUID.randomUUID()}.zip", bytes)
     }
 
     private fun writeExport(name: String, bytes: ByteArray): Uri {

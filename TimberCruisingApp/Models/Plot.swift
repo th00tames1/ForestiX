@@ -95,6 +95,13 @@ public struct Plot: Identifiable, Codable, Sendable {
 
 public extension Plot {
 
+    /// A tally target must be the explicitly selected, open plot in the
+    /// current project. Do not substitute another plot when it is missing.
+    static func openCruiseSelection(id: UUID?, projectID: UUID?, from plots: [Plot]) -> Plot? {
+        guard let id, let projectID else { return nil }
+        return plots.first { $0.id == id && $0.projectId == projectID && $0.closedAt == nil }
+    }
+
     /// TRUE when this plot has a real recorded CENTRE.
     ///
     /// (0, 0) is the sentinel for "no centre": it is what a Plot is born

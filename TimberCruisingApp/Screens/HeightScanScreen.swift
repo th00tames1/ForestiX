@@ -198,6 +198,9 @@ public struct HeightScanScreen: View {
     /// stays on screen with this reason instead of the cover closing as if
     /// the reading had been saved.
     @State private var heightSaveFailure: String?
+    @State private var confirmingExit = false
+    /// Set by Quick Measure only after the Full flow's diameter is stored.
+    private let hasSavedDiameter: Bool
     /// Live camera→crosshair raycast distance sampled while the anchor
     /// stage is active — drives the ≤ 5 m anchor range gate's status
     /// line. nil while the raycast misses (sky, no mesh/plane yet,
@@ -249,6 +252,7 @@ public struct HeightScanScreen: View {
                 onResult: @escaping (HeightResult) -> Void = { _ in },
                 onAccept: @escaping @MainActor (HeightResult, ScanMetadata) async -> Bool = { _, _ in true },
                 onAccepted: (@MainActor () -> Void)? = nil,
+                hasSavedDiameter: Bool = false,
                 onCrown: @escaping (Double, Double) -> Void = { _, _ in },
                 onSkip: (() -> Void)? = nil,
                 cruisePlotInfo: PlotMiniMapInfo? = nil,
@@ -278,6 +282,7 @@ public struct HeightScanScreen: View {
         self.onResult = onResult
         self.onAccept = onAccept
         self.onAccepted = onAccepted
+        self.hasSavedDiameter = hasSavedDiameter
         self.onCrown = onCrown
         self.onSkip = onSkip
         self.cruisePlotInfo = cruisePlotInfo
@@ -332,7 +337,26 @@ public struct HeightScanScreen: View {
     @State private var crownHeightM: Double?
 
     public var body: some View {
-        scanContent.modifier(FieldTargetSwitchPresentation(coordinator: fieldTargetSwitch))
+        scanContent
+            .modifier(FieldTargetSwitchPresentation(coordinator: fieldTargetSwitch))
+            .confirmDiscardMeasurement("height", isPresented: $confirmingExit,
+                hasSavedDiameter: hasSavedDiameter || onSkip != nil) { dismiss() }
+            .interactiveDismissDisabled(exitAction != .leave)
+            .accessibilityAction(.escape) { requestBack() }
+    }
+
+    private var exitAction: MeasurementExitAction {
+        let resultVisible = viewModel.state == .computed || viewModel.state == .rejected
+        return MeasurementExitAction(isBusy: viewModel.state == .accepted,
+            hasUnsavedResult: !distanceValidation && resultVisible && viewModel.canAcceptResult)
+    }
+
+    private func requestBack() {
+        switch exitAction {
+        case .waitForSave: break
+        case .confirmDiscard: confirmingExit = true
+        case .leave: dismiss()
+        }
     }
 
     private var scanContent: some View {
@@ -418,7 +442,7 @@ public struct HeightScanScreen: View {
 
                 // Floating back button — full-bleed chrome exit (the system
                 // nav bar is hidden on the AR screens).
-                MeasureBackButtonRow().disabled(viewModel.state == .accepted)
+                MeasureBackButtonRow(onBack: requestBack).disabled(exitAction == .waitForSave)
 
                 // Top-centre instruction banner (U1) — the stage strings
                 // moved out of the bottom panel (the crown aim prompts
@@ -623,7 +647,6 @@ public struct HeightScanScreen: View {
             heldPhoto = nil
             Task { @MainActor in await saveAcceptedHeight(result, photo: photo) }
         }
-        .interactiveDismissDisabled(viewModel.state == .accepted)
         .sheet(isPresented: $presentingMetadata) {
             ScanMetadataSheet(
                 speciesCode: $metaSpecies,
@@ -670,8 +693,8 @@ public struct HeightScanScreen: View {
             // Still here: allow retry with the original crown-moment photo.
             heldPhoto = photo
             heightSaveFailure = treeTitle.map {
-                "Height NOT saved to \($0) — the tree row couldn't be updated. Tap Accept again."
-            } ?? "Height NOT saved — the tree row couldn't be updated. Tap Accept again."
+                "Height NOT saved to \($0) — the tree row couldn't be updated. Tap Save again."
+            } ?? "Height NOT saved — the tree row couldn't be updated. Tap Save again."
             viewModel.acceptFailed()
             return
         }
@@ -1767,7 +1790,7 @@ public struct HeightScanScreen: View {
                     Button("Retake") { discardHeldPhoto(); viewModel.retake(); resetCrown() }
                         .buttonStyle(.forestixARSecondary)
                         .frame(maxWidth: .infinity)
-                    Button("Accept") {
+                    Button(distanceValidation ? "Accept" : "Save") {
                         if crownStep == .done, let w = crownWidthM, let h = crownHeightM {
                             onCrown(w, h)
                         }
@@ -1830,7 +1853,7 @@ public struct HeightScanScreen: View {
                         .buttonStyle(.forestixARSecondary)
                         .frame(maxWidth: .infinity)
                     }
-                    Button("Accept") {
+                    Button(distanceValidation ? "Accept" : "Save") {
                         // Hand the crown up BEFORE the height, exactly as
                         // the `.computed` row does — an Accept that
                         // dropped it would throw away the taps the

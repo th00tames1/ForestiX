@@ -281,6 +281,7 @@ public struct MapHomeScreen: View {
 
     // Cruise sheets / covers / pushes.
     @State var presentingProjectSheet = false
+    @State var presentingCruisePlotPanel = false
     @State var presentingPlotSetup = false
     /// The cruise plot the MAP's plot-overlay Edit is editing. Set just
     /// before the setup cover opens and cleared on its dismissal, so the
@@ -290,14 +291,9 @@ public struct MapHomeScreen: View {
     @State var presentingCruiseHeight = false
     @State var pushed: CruiseDestination?
     @State var pendingDestination: CruiseDestination?
+    @State var pendingCruisePlotPanelAction: CruisePlotPanelAction?
     @State var closePlotCandidateID: UUID?
-
-    // Crash-recovery resume prompt — open plots (closedAt == nil) whose last
-    // activity is within the last 24 h, surfaced ONCE per launch on the home's
-    // first appear. `didScanForCrashRecovery` enforces once-per-launch (and so
-    // a dismiss/Discard never re-prompts); a non-empty list drives the dialog.
-    @State var crashRecoveryCandidates: [ResumeCandidate] = []
-    @State var didScanForCrashRecovery = false
+    @State var showCruisePlotFinishError = false
 
     // Map-peek destructive-delete targets (confirmed via .alert) and the
     // cruise tree photo viewer opened from the tree-peek thumbnail.
@@ -312,7 +308,7 @@ public struct MapHomeScreen: View {
     /// The plot whose SITE DESCRIPTION sheet is up ("Add details" on the plot
     /// peek). nil = closed.
     @State var sitePlotTarget: SitePlotTarget?
-    /// The camera glide in flight ("Go to Plot N"). Held so a second tap
+    /// The camera glide in flight ("Navigate to Plot N"). Held so a second tap
     /// cancels the first rather than two loops fighting over one camera.
     @State var cameraFlight: Task<Void, Never>?
 
@@ -548,7 +544,7 @@ public struct MapHomeScreen: View {
     }
 
     public var body: some View {
-        NavigationStack { mapDialogs }
+        NavigationStack { mapSettingsPresentations }
     }
 
     private var mapScene: some View {
@@ -662,15 +658,10 @@ public struct MapHomeScreen: View {
                 frameImportedBoundary()
             }
             .task {
-                // First-launch UX: auto-present the region picker once,
-                // after the splash has settled — but never re-prompt a
-                // cruiser who already has a region. A returning cruiser
-                // (region already seen) instead gets the crash-recovery
-                // scan, so the two never present over each other.
+                // Show the region picker only on first launch. Open cruise
+                // plots remain available from the Plot panel in Cruise mode.
                 if !settings.regionPickerSeen {
                     presentingRegionPicker = true
-                } else {
-                    scanForCrashRecovery()
                 }
             }
     }
@@ -840,36 +831,6 @@ public struct MapHomeScreen: View {
                 // Settings' ground-truth recovery writes into the quick-measure
                 // log, so the log has to travel with it.
                 .environmentObject(history)
-            }
-    }
-
-    private var mapDialogs: some View {
-            mapSettingsPresentations
-            // CRASH RECOVERY — resume an in-progress plot from a recent
-            // session. The summary (plot #, tree count, last-edited) is folded
-            // into each Resume row, so tapping shows the "View" detail inline
-            // before committing. Discard just dismisses — nothing is deleted
-            // and the plot stays reachable from the project dashboard.
-            .confirmationDialog(
-                crashRecoveryTitle,
-                isPresented: Binding(
-                    get: { !crashRecoveryCandidates.isEmpty },
-                    set: { if !$0 { crashRecoveryCandidates = [] } }),
-                titleVisibility: .visible,
-                presenting: crashRecoveryCandidates
-            ) { candidates in
-                ForEach(candidates.prefix(3)) { candidate in
-                    Button("Resume \(candidate.summary)") {
-                        resumeCrashRecovery(candidate)
-                    }
-                }
-                Button("Discard", role: .cancel) {
-                    crashRecoveryCandidates = []
-                }
-            } message: { candidates in
-                Text(candidates.count == 1
-                     ? "A plot from an earlier session is still open. Resume it, or dismiss this reminder. Nothing is deleted."
-                     : "\(candidates.count) plots from earlier sessions are still open. Resume one, or dismiss this reminder. Nothing is deleted.")
             }
     }
 
@@ -1244,7 +1205,7 @@ public struct MapHomeScreen: View {
     private var actionCluster: some View {
         HStack(alignment: .bottom, spacing: 26) {
             // Mode toggle (left circle, where CRUISE used to push) —
-            // shows the CURRENT mode; tapping flips it. Everything else
+            // names the mode it switches to. Everything else
             // in the cluster keeps its exact position: the caption slots
             // are fixed-width and the cruise-only tally pill is a
             // non-layout overlay, so flipping the mode can never change
@@ -1263,7 +1224,7 @@ public struct MapHomeScreen: View {
                     ZStack {
                         Circle().fill(isCruiseMode ? ForestixPalette.cruiseAccent
                                                    : ForestixPalette.primary)
-                        Image(systemName: "plus")
+                        Image(systemName: isCruiseMode ? cruisePrimarySymbol : "plus")
                             .font(.system(size: 30, weight: .semibold))
                             .foregroundStyle(isCruiseMode ? ForestixPalette.cruiseAccentInk
                                                           : ForestixPalette.primaryInk)
@@ -1287,7 +1248,7 @@ public struct MapHomeScreen: View {
                     .shadow(color: Color.black.opacity(0.28), radius: 10, y: 6)
                 }
                 .buttonStyle(MapPressableStyle())
-                .accessibilityLabel(isCruiseMode ? cruisePrimaryLabel
+                .accessibilityLabel(isCruiseMode ? cruisePrimaryAccessibilityLabel
                                                  : "New measurement")
                 .accessibilityIdentifier(isCruiseMode ? "cruiseMap.primary"
                                                       : "mapHome.measure")
@@ -1317,9 +1278,8 @@ public struct MapHomeScreen: View {
     }
 
     /// The left side-circle — same size and position the CRUISE push
-    /// circle had, now the mode toggle. Shows the CURRENT mode: tree
-    /// glyph + MEASURE, target-reticle glyph + CRUISE (matches Android's
-    /// Adjust icon; tinted with the cruise accent while cruising).
+    /// circle had, now the mode toggle. Its caption and glyph name the
+    /// destination; the centre + still starts an action in the current mode.
     private var modeToggleCircle: some View {
         VStack(spacing: 5) {
             Button {
@@ -1327,10 +1287,10 @@ public struct MapHomeScreen: View {
             } label: {
                 ZStack {
                     Circle().fill(ForestixPalette.surface)
-                    Image(systemName: isCruiseMode ? "target" : "tree")
+                    Image(systemName: isCruiseMode ? "tree" : "target")
                         .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(isCruiseMode ? ForestixPalette.cruiseAccent
-                                                      : ForestixPalette.textPrimary)
+                        .foregroundStyle(isCruiseMode ? ForestixPalette.textPrimary
+                                                      : ForestixPalette.cruiseAccent)
                 }
                 .frame(width: 54, height: 54)
                 .overlay(Circle().stroke(ForestixPalette.divider, lineWidth: 1))
@@ -1340,28 +1300,30 @@ public struct MapHomeScreen: View {
             .accessibilityLabel(isCruiseMode ? "Switch to measure mode"
                                              : "Switch to cruise mode")
             .accessibilityIdentifier("mapHome.modeToggle")
-            clusterCaption(isCruiseMode ? "Cruise" : "Measure",
+            clusterCaption(isCruiseMode ? "Measure" : "Cruise",
                            slots: ["Measure", "Cruise"])
         }
     }
 
     /// The RIGHT cluster circle — mode-dependent, same size/position the
     /// "Log" circle always had. MEASURE: "Log" pushes FieldLog
-    /// (list.bullet). CRUISE: "Project" opens the project sheet (folder).
-    /// The caption slot carries BOTH captions so its width is identical
+    /// (list.bullet). CRUISE: "Plot" opens the plot panel.
+    /// The caption slot carries all captions so its width is identical
     /// across the mode flip — only the glyph, caption and action differ,
     /// keeping the cluster pixel-invariant.
     private var rightClusterCircle: some View {
-        VStack(spacing: 5) {
+        let plot = isCruiseMode ? activePlot : nil
+        let plotLabel = plot == nil ? "Plots" : "Plot"
+        return VStack(spacing: 5) {
             if isCruiseMode {
                 Button {
-                    presentingProjectSheet = true
+                    presentingCruisePlotPanel = true
                 } label: {
-                    clusterCircleGlyph("folder")
+                    clusterCircleGlyph(plot == nil ? "list.bullet.rectangle" : "target")
                 }
                 .buttonStyle(MapPressableStyle())
-                .accessibilityLabel("Project")
-                .accessibilityIdentifier("cruiseMap.projectCircle")
+                .accessibilityLabel(plot.map { "Actions for Plot \($0.plotNumber)" } ?? "Plots")
+                .accessibilityIdentifier("cruiseMap.plotCircle")
             } else {
                 NavigationLink {
                     FieldLogScreen()
@@ -1372,8 +1334,8 @@ public struct MapHomeScreen: View {
                 .accessibilityLabel("Log")
                 .accessibilityIdentifier("mapHome.log")
             }
-            clusterCaption(isCruiseMode ? "Project" : "Log",
-                           slots: ["Log", "Project"])
+            clusterCaption(isCruiseMode ? plotLabel : "Log",
+                           slots: ["Log", "Plot", "Plots", "Project"])
         }
     }
 
@@ -2214,6 +2176,7 @@ public struct MapHomeScreen: View {
                     // The durable journal write completed before dismissal.
                     return true
                 },
+                continuesToHeight: fullMeasurementChain,
                 // Raw-capture join keys: without these a stored bundle can't
                 // be paired back to the tree (and its truth) it documents.
                 projectID: fieldMeasurementPlotID == nil ? currentProject?.id.uuidString : nil,
@@ -2280,6 +2243,7 @@ public struct MapHomeScreen: View {
                     return true
                 },
                 onAccepted: { presentingHeightScan = false },
+                hasSavedDiameter: fullMeasurementChain,
                 onCrown: { widthM, heightM in
                     // Crown is measured inside the Height session — it
                     // reuses the walk-off distance d_h so the canopy points

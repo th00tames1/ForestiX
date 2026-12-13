@@ -59,6 +59,8 @@ object PendingTreeNumber {
         // Keep these as drafts, not Save-time fallbacks: an explicit clear must stick.
         val initialNote: String? = null,
         val initialDamageCodes: List<String> = emptyList(),
+        // Quick Full handoff after a successful DBH save. Presentation only.
+        val hasSavedDiameter: Boolean = false,
     )
 
     internal fun withQuickRemeasureDraft(lock: Lock, kind: MeasureKind, siblings: List<QuickMeasureEntry>): Lock {
@@ -84,6 +86,7 @@ object PendingTreeNumber {
         fieldTargetLocked: Boolean = false,
         uiFlow:FieldUIFlowClock? = null,
         fieldScope:com.hcjeong.forestix.data.fieldstudy.FieldMeasurementScope? = null,
+        hasSavedDiameter: Boolean = false,
     ) {
         // TRIMMED before it is stored, exactly as iOS does in
         // MapHomeScreen.lockChooserTree(). The name is a join key: a split
@@ -92,7 +95,8 @@ object PendingTreeNumber {
         // A gloved thumb or a paste that leaves a leading space must not
         // create " Plot3-T07" here and "Plot3-T07" there.
         lock = Lock(number, name?.trim()?.takeIf { it.isNotEmpty() }, speciesCode,
-                    replaceExisting, truth, truthSource, truthUnit, plotID, fieldTarget, fieldTargetLocked, uiFlow,fieldScope)
+                    replaceExisting, truth, truthSource, truthUnit, plotID, fieldTarget, fieldTargetLocked, uiFlow,fieldScope,
+                    hasSavedDiameter = hasSavedDiameter)
     }
 
     /// Read-and-clear, so a stale lock can never leak into a later,

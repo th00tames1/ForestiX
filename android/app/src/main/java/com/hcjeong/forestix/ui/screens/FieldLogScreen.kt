@@ -107,6 +107,7 @@ import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
@@ -245,6 +246,8 @@ fun FieldLogScreen(
     if(settings.developerMode)validationDetail?.let{t->ValidationTreeDetail(t,validationRoot,close={validationDetail=null},
         saved={validationDetail=null;validationRefresh++})}
     var menuOpen by remember { mutableStateOf(false) }
+    var exportingQuick by remember { mutableStateOf(false) }
+    var quickExportFailure by remember { mutableStateOf<String?>(null) }
     /// The row whose detail sheet is open, held by ID rather than by value:
     /// an edit made in the sheet changes the store, and a snapshot taken
     /// when the sheet opened would keep showing the number just replaced.
@@ -341,15 +344,14 @@ fun FieldLogScreen(
         // silently re-homed under another plot's heading.
         quickEntriesInScope.groupBy { it.plotID ?: defaultPlotID }
             .map { (plotID, group) ->
+                val rows = fieldLogRows(group)
                 FieldLogSection(
                     id = "q|${plotID ?: "-"}",
                     projectLabel = null,
                     plotLabel = plots.firstOrNull { it.id == plotID }?.name
                         ?: FieldLogWords.UNKNOWN_PLOT,
-                    quickRows = fieldLogRows(group),
-                    // When work in this plot BEGAN — the same minimum the
-                    // rows use, one level up. See [FieldLogSection.measuredAt].
-                    measuredAt = group.minOf { it.createdAt },
+                    quickRows = rows,
+                    measuredAt = rows.first().latestMeasurementAt,
                 )
             }
     }
@@ -550,6 +552,32 @@ fun FieldLogScreen(
         )
     }
 
+    fun exportQuick(bundle: Boolean) {
+        if (exportingQuick) return
+        val plotID = when (val selected = logScope) {
+            FieldLogScope.AllQuick -> null
+            is FieldLogScope.QuickPlot -> selected.id
+            else -> return
+        }
+        val label = fieldLogScopeLabel(logScope, plots, cruiseData)
+        val rule = settings.logRule
+        val country = settings.country
+        menuOpen = false
+        exportingQuick = true
+        scope.launch {
+            try {
+                val file = if (bundle) env.history.exportBundle(rule, country, plotID)
+                    else env.history.exportCSV(plotID)
+                if (file == null) quickExportFailure = "There are no readings to export in $label."
+                else shareFile(context, file, if (bundle) "application/zip" else "text/csv")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                quickExportFailure = "Couldn’t prepare the file for $label. Check available storage and try again."
+            } finally { exportingQuick = false }
+        }
+    }
+
     ForestixScaffold(
         nav, title = "Field log",
         actions = {
@@ -571,7 +599,8 @@ fun FieldLogScreen(
             }
             if (quickWorldVisible) {
                 IconButton(onClick = { menuOpen = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = colors.primary)
+                    if (exportingQuick) CircularProgressIndicator(Modifier.size(20.dp), color = colors.primary, strokeWidth = 2.dp)
+                    else Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = colors.primary)
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     DropdownMenuItem(
@@ -583,26 +612,25 @@ fun FieldLogScreen(
                             menuOpen = false
                             startNewTree()
                         })
-                    if (entries.isNotEmpty()) {
+                    if (quickEntriesInScope.isNotEmpty()) {
                         HorizontalDivider(color = colors.divider, thickness = 0.5.dp)
+                        Text("Export · ${fieldLogScopeLabel(logScope, plots, cruiseData)}",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            style = Forestix.type.caption, color = colors.textSecondary)
                         DropdownMenuItem(
+                            enabled = !exportingQuick,
                             text = { Text("CSV (single file)") },
                             leadingIcon = {
                                 Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(18.dp))
                             },
-                            onClick = {
-                                menuOpen = false
-                                scope.launch { env.history.exportCSV()?.let { shareFile(context, it, "text/csv") } }
-                            })
+                            onClick = { exportQuick(bundle = false) })
                         DropdownMenuItem(
+                            enabled = !exportingQuick,
                             text = { Text("All tables (zip of 5 CSVs)") },
                             leadingIcon = {
                                 Icon(Icons.Filled.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
                             },
-                            onClick = {
-                                menuOpen = false
-                                scope.launch { env.history.exportBundle(settings.logRule, settings.country)?.let { shareFile(context, it, "application/zip") } }
-                            })
+                            onClick = { exportQuick(bundle = true) })
                     }
                 }
             }
@@ -1167,6 +1195,15 @@ fun FieldLogScreen(
     rescanScopeFailure?.let{message->AlertDialog(onDismissRequest={rescanScopeFailure=null},
         title={Text("Measurement target unavailable")},text={Text(message)},
         confirmButton={TextButton(onClick={rescanScopeFailure=null}){Text("OK")}})}
+    quickExportFailure?.let { message ->
+        AlertDialog(
+            onDismissRequest = { quickExportFailure = null },
+            title = { Text("Couldn’t export records") },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = { quickExportFailure = null }) { Text("OK") } },
+            containerColor = colors.surface,
+        )
+    }
     pendingSelectionDelete?.let { plan ->
         AlertDialog(
             onDismissRequest = { if (!deletingSelection) pendingSelectionDelete = null },
@@ -1527,25 +1564,12 @@ data class FieldLogRowModel(
     val height: QuickMeasureEntry?,
     /// Every reading behind this row, newest first.
     val entries: List<QuickMeasureEntry>,
-    /// WHEN THIS TREE WAS MEASURED — the sort key, and the time the row and
-    /// the record sheet print.
-    ///
-    /// It is the EARLIEST reading in the group: the moment the cruiser
-    /// arrived at this stem. Every later reading on it — the height after the
-    /// diameter, a re-measure, a number corrected from the sheet — is the
-    /// same visit to the same tree, not a new one.
-    ///
-    /// NOT the newest reading, which is what this used to be and is what
-    /// scrambled the log: adding any reading to an old tree re-dated the
-    /// whole row and threw it to the top of a list the cruiser was reading in
-    /// order. NOT the diameter's time either, tempting as it is when DBH is
-    /// what the workflow measures first — a row can have no diameter at all
-    /// (height-only trees, and every loose reading), and a key that some rows
-    /// do not have is a key that has to be invented for them.
-    ///
-    /// The iOS `FieldLogRowModel.measuredAt` is the same minimum.
+    /// Original reading time retained by the record detail and its editor.
     val measuredAt: Long,
 ) {
+    /// Newest stored measurement, not the last metadata edit.
+    val latestMeasurementAt: Long get() = entries.firstOrNull()?.createdAt ?: measuredAt
+
     /// What the TREE column shows. Null for a row that belongs to no tree.
     val treeLabel: String?
         get() = treeName ?: treeNumber?.let { "#$it" }
@@ -1609,15 +1633,11 @@ internal fun kindWord(kind: MeasureKind): String = when (kind) {
 /// Collapses the flat entry list into rows, most recently MEASURED tree
 /// first.
 ///
-/// [entries] arrives newest-first from the history, and that order is
-/// preserved INSIDE each group, so `dbh` / `height` pick up the latest
-/// reading of each kind without a second sort.
+/// Sort each group by measurement time, including manually backdated
+/// readings appended after a newer measurement.
 ///
-/// The rows themselves are then sorted on [FieldLogRowModel.measuredAt] —
-/// they used to be left in the order the groups first appeared, which is the
-/// order of each group's NEWEST reading, and that is the ordering that field
-/// note describes as the bug. Ties break on `id` so a row can never swap
-/// places with another between two renders of the same data.
+/// Sort by each tree's latest measurement. Ties break on `id` so a row
+/// cannot swap places with another between renders of the same data.
 internal fun fieldLogRows(entries: List<QuickMeasureEntry>): List<FieldLogRowModel> {
     val order = mutableListOf<String>()
     val grouped = LinkedHashMap<String, MutableList<QuickMeasureEntry>>()
@@ -1629,7 +1649,7 @@ internal fun fieldLogRows(entries: List<QuickMeasureEntry>): List<FieldLogRowMod
         grouped.getOrPut(key) { mutableListOf() }.add(e)
     }
     return order.mapNotNull { key ->
-        val group = grouped[key] ?: return@mapNotNull null
+        val group = grouped[key]?.sortedByDescending { it.createdAt } ?: return@mapNotNull null
         val first = group.firstOrNull() ?: return@mapNotNull null
         FieldLogRowModel(
             id = key,
@@ -1644,7 +1664,7 @@ internal fun fieldLogRows(entries: List<QuickMeasureEntry>): List<FieldLogRowMod
             measuredAt = group.minOf { it.createdAt },
         )
     }.sortedWith(
-        compareByDescending<FieldLogRowModel> { it.measuredAt }.thenBy { it.id },
+        compareByDescending<FieldLogRowModel> { it.latestMeasurementAt }.thenBy { it.id },
     )
 }
 
@@ -2013,7 +2033,7 @@ private fun FieldLogRow(
                     // The time the row is SORTED on, so the order the cruiser
                     // reads is the order this column explains.
                     Text(
-                        relativeAgo(row.measuredAt), style = type.fieldLogMeta,
+                        relativeAgo(row.latestMeasurementAt), style = type.fieldLogMeta,
                         color = colors.textTertiary, maxLines = 1, softWrap = false,
                         overflow = TextOverflow.Ellipsis)
                     // The standard "there is more behind this" affordance —

@@ -25,6 +25,21 @@ import Models
 import Common
 import Sensors
 
+/// Read-only snapshot of the exact Quick Measure scope being exported. Keep
+/// the legacy default-plot fallback even when the plot array is narrowed.
+struct QuickMeasureExportSnapshot: Sendable {
+    let entries: [QuickMeasureEntry]
+    let plots: [QuickMeasurePlot]
+    let defaultPlotID: UUID?
+
+    init(entries: [QuickMeasureEntry], plots: [QuickMeasurePlot], plotID: UUID?) {
+        let defaultID = plots.first(where: \.isDefault)?.id
+        defaultPlotID = defaultID
+        self.entries = plotID.map { id in entries.filter { ($0.plotID ?? defaultID) == id } } ?? entries
+        self.plots = plotID.map { id in plots.filter { $0.id == id } } ?? plots
+    }
+}
+
 /// Quick plot identity and analysis shared by the Field Log and its ZIP
 /// export. Loose readings still belong in the history, not the tree tally.
 enum QuickPlotAggregation {
@@ -1154,7 +1169,7 @@ public final class QuickMeasureHistory: ObservableObject {
     /// over a log where a burst of readings can share a second would reorder
     /// rows nobody touched. Sorting on (time, original position) makes it
     /// stable without depending on the algorithm.
-    static func newestFirst(_ list: [QuickMeasureEntry]) -> [QuickMeasureEntry] {
+    nonisolated static func newestFirst(_ list: [QuickMeasureEntry]) -> [QuickMeasureEntry] {
         list.enumerated()
             .sorted { a, b in
                 a.element.createdAt == b.element.createdAt
@@ -1666,7 +1681,17 @@ public final class QuickMeasureHistory: ObservableObject {
     /// • Units are now explicit per-field columns (`value_unit`,
     ///   `sigma_unit`) so spreadsheet formulas can't accidentally mix
     ///   DBH millimetres with height metres.
-    public func exportCSV(directory: URL? = nil) -> URL? {
+    public func exportCSV(forPlot id: UUID? = nil, directory: URL? = nil) -> URL? {
+        Self.writeExportCSV(exportSnapshot(forPlot: id), directory: directory)
+    }
+
+    func exportSnapshot(forPlot id: UUID?) -> QuickMeasureExportSnapshot {
+        QuickMeasureExportSnapshot(entries: entries, plots: plots, plotID: id)
+    }
+
+    nonisolated static func writeExportCSV(_ snapshot: QuickMeasureExportSnapshot, directory: URL? = nil) -> URL? {
+        let entries = snapshot.entries
+        let plots = snapshot.plots
         guard !entries.isEmpty else { return nil }
         let fm = FileManager.default
         guard let docs = try? fm.url(for: .documentDirectory,
@@ -1680,7 +1705,7 @@ public final class QuickMeasureHistory: ObservableObject {
         iso.formatOptions = [.withInternetDateTime]
         let stamp = iso.string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
-        let url = dir.appendingPathComponent("quick-measure-\(stamp).csv")
+        let url = dir.appendingPathComponent("quick-measure-\(stamp)-\(UUID().uuidString).csv")
 
         // "truth_source" is deliberately the LAST column — same order as the
         // Android exporter so the two platforms' CSVs diff clean, and APPENDED
@@ -1784,7 +1809,7 @@ public final class QuickMeasureHistory: ObservableObject {
     /// RFC-4180 field quoting: wraps every value in `"…"` and doubles
     /// any embedded double-quotes. CR / LF inside a field survive
     /// because the surrounding quotes escape them.
-    private static func csvField(_ s: String) -> String {
+    nonisolated private static func csvField(_ s: String) -> String {
         "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 
@@ -1802,7 +1827,15 @@ public final class QuickMeasureHistory: ObservableObject {
     ///
     /// Returns the URL of the generated zip in Documents/Exports/,
     /// or nil if the log is empty / disk write failed.
-    public func exportBundle(logRule: LogRule = .scribner, country: Country = .unitedStates, directory: URL? = nil) -> URL? {
+    public func exportBundle(logRule: LogRule = .scribner, country: Country = .unitedStates,
+                             forPlot id: UUID? = nil, directory: URL? = nil) -> URL? {
+        Self.writeExportBundle(exportSnapshot(forPlot: id), logRule: logRule, country: country, directory: directory)
+    }
+
+    nonisolated static func writeExportBundle(_ snapshot: QuickMeasureExportSnapshot, logRule: LogRule,
+                                               country: Country, directory: URL? = nil) -> URL? {
+        let entries = snapshot.entries
+        let plots = snapshot.plots
         guard !entries.isEmpty else { return nil }
         let includeBoardFeet = country != .international
 
@@ -1811,7 +1844,7 @@ public final class QuickMeasureHistory: ObservableObject {
 
         // Use the same plot membership as the Field Log (including its
         // default-plot fallback for legacy readings with no plot ID).
-        let defaultPlot = defaultPlotID()
+        let defaultPlot = snapshot.defaultPlotID
         let byPlot = Dictionary(grouping: entries) { $0.plotID ?? defaultPlot }
 
         // -- Samples.csv --
@@ -1974,7 +2007,7 @@ public final class QuickMeasureHistory: ObservableObject {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let stamp = iso.string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
-        let url = dir.appendingPathComponent("quick-measure-bundle-\(stamp).zip")
+        let url = dir.appendingPathComponent("quick-measure-bundle-\(stamp)-\(UUID().uuidString).zip")
         do {
             try archive.write(to: url)
             return url

@@ -25,7 +25,7 @@
 //     distance · bearing row; Navigate toggles the dashed map guide
 //     line + floating distance chip (arrival <5 m pulses a haptic and
 //     clears it) — there is no separate navigation screen.
-//   • "Start plot now" (field report 17) converts the planned pin into
+//   • "Set center here" converts the planned pin into
 //     a real active plot on the fix that is live at that instant — one
 //     tap, no window to sit out, measuring available immediately. It
 //     and Navigate are the card's PAIR of primary actions.
@@ -38,8 +38,8 @@
 //     bundle + share sheet, progress inline); "Choose files…" keeps
 //     the per-file ExportScreen reachable.
 //
-// The single primary action is the state-morphing (+):
-//   • plans waiting   → "Go to Plot N" — glides the camera onto the
+// The single primary action changes with the plot state:
+//   • plans waiting   → "Navigate to Plot N" — glides the camera onto the
 //     lowest-numbered unvisited plan, draws the navigation guide to it
 //     and raises its card, which is the whole of "where is it?";
 //   • no active plot  → "Start plot" — the existing sampling-ring AR
@@ -47,7 +47,7 @@
 //     in the current project (auto-numbered "Plot N", centre from the
 //     GPS fix) and leaves `ActiveSamplingPlot` placed so the scan
 //     screens overlay the ring;
-//   • active plot     → "Add tree · Plot N" — the DIAMETER LOOP: each
+//   • active plot     → "Add tree" — the DIAMETER LOOP: each
 //     DBH Accept saves a cruise Tree through the Accept path with the
 //     project's REAL calibration (value + σ + species/damage metadata +
 //     GPS + auto-photo), auto-increments the tree number, and resets
@@ -58,12 +58,12 @@
 //
 // Tapping a plot ring peeks the tally card (live TREES/BA/TPA/QMD via
 // the InventoryEngine, Add tree, sample heights, Add details — the
-// site description sheet — Close plot, Details); tapping a tree
+// site description sheet — Finish plot, Details); tapping a tree
 // pin peeks the v2-anatomy card (photo, metric rows, chips, Edit
 // details — post-hoc, never a gate). The project chip opens the
 // project sheet: switcher, one-time naming, Stand summary, advanced
-// Cruise setup, Export all + Choose files…, and the relocated hub
-// tools (Field log · Reference · Settings).
+// Cruise setup, Export all + Choose files…, and Settings. The Plot
+// button opens the scoped Field Log and offers Finish or Resume.
 
 import SwiftUI
 import Common
@@ -88,13 +88,16 @@ enum CruiseDestination: Hashable, Identifiable {
     case standSummary
     case export
     case fieldLog
-    /// The field log opened already narrowed to ONE cruise plot — the one
-    /// the cruiser has open. The project footer uses `.fieldLog` to show
-    /// the current project, or all cruise projects if none is selected.
     case fieldLogPlot(UUID)
+    case fieldLogProject(UUID)
     case reference
     case settings
     var id: Self { self }
+}
+
+enum CruisePlotPanelAction {
+    case fieldLog(CruiseDestination)
+    case finish(UUID)
 }
 
 /// The CruiseDesign a project's roll-ups are computed against.
@@ -169,10 +172,11 @@ extension MapHomeScreen {
         return projects.max(by: { $0.updatedAt < $1.updatedAt })
     }
 
-    /// The ACTIVE plot — the open (not-closed) plot started last.
+    /// The tally target is the plot explicitly started or resumed. A project
+    /// can have several open plots; closing one must not select another.
     var activePlot: Plot? {
-        plots.filter { $0.closedAt == nil }
-            .max(by: { $0.startedAt < $1.startedAt })
+        Plot.openCruiseSelection(id: settings.currentCruisePlotID,
+                                 projectID: currentProject?.id, from: plots)
     }
 
     func liveTrees(in plotID: UUID) -> [Tree] {
@@ -278,13 +282,15 @@ extension MapHomeScreen {
     // MARK: Data
 
     func reloadCruise() {
-        projects = (try? environment.projectRepository.list()) ?? []
+        let storedProjects = try? environment.projectRepository.list()
+        projects = storedProjects ?? []
         if speciesByCode.isEmpty {
             let species = (try? environment.speciesRepository.list()) ?? []
             speciesByCode = Dictionary(
                 uniqueKeysWithValues: species.map { ($0.code, $0) })
         }
         guard let project = currentProject else {
+            if storedProjects != nil { settings.currentCruisePlotID = nil }
             plots = []
             plannedPlots = []
             navTargetPlannedID = nil
@@ -295,7 +301,11 @@ extension MapHomeScreen {
             reconcileSamplingRing()
             return
         }
-        plots = (try? environment.plotRepository.listByProject(project.id)) ?? []
+        let storedPlots = try? environment.plotRepository.listByProject(project.id)
+        plots = storedPlots ?? []
+        // A failed read disables tallying for now, but isn't evidence the
+        // selected plot is closed or gone. Keep its ID for the next reload.
+        if storedPlots != nil, activePlot == nil { settings.currentCruisePlotID = nil }
         // Unvisited planned plots render as hollow dashed pins; visited
         // ones already have a real Plot ring standing on them.
         plannedPlots = ((try? environment.plannedPlotRepository
@@ -315,6 +325,30 @@ extension MapHomeScreen {
         reservedTreeMaximum = maximum
         reloadAreas()
         reconcileSamplingRing()
+    }
+
+    /// Select an already open plot from this project's current snapshot.
+    /// This changes the map's context only; Add tree opens the camera.
+    @discardableResult
+    func resumeCruisePlot(_ plot: Plot) -> Bool {
+        guard let selected = Plot.openCruiseSelection(id: plot.id,
+                    projectID: currentProject?.id, from: plots) else { return false }
+        selectStoredCruisePlot(selected)
+        return true
+    }
+
+    /// Called only after a successful create/conversion or explicit select.
+    /// Pin the project too if it was being shown via the recent-project fallback.
+    private func selectStoredCruisePlot(_ plot: Plot) {
+        samplingPlot.dropIfLinkedElsewhere(than: plot.id)
+        settings.currentCruiseProjectID = plot.projectId
+        settings.currentCruisePlotID = plot.id
+    }
+
+    /// Clear only the finished/removed plot, never the other open plots.
+    private func clearCruisePlotSelection(for plotID: UUID) {
+        if settings.currentCruisePlotID == plotID { settings.currentCruisePlotID = nil }
+        if samplingPlot.linkedCruisePlotID == plotID { samplingPlot.drop() }
     }
 
     // MARK: The AR ring's lifetime (field report 7)
@@ -387,51 +421,6 @@ extension MapHomeScreen {
         }
     }
 
-    // MARK: Crash recovery (resume an in-progress plot)
-
-    /// Once-per-launch scan for OPEN plots (closedAt == nil) across every
-    /// project whose last activity falls inside the last 24 h. Populates the
-    /// resume-prompt candidate list and emits `crashRecoveryPrompted` for the
-    /// most-recent one when the prompt is about to appear. Guarded so a
-    /// dismiss/Discard never re-prompts within the same launch.
-    func scanForCrashRecovery() {
-        guard !didScanForCrashRecovery else { return }
-        didScanForCrashRecovery = true
-        let candidates = (try? CrashRecoveryService.openPlotsWithinLast(
-            86400,
-            projectRepo: environment.projectRepository,
-            plotRepo: environment.plotRepository,
-            treeRepo: environment.treeRepository)) ?? []
-        guard let first = candidates.first else { return }
-        crashRecoveryCandidates = candidates
-        ForestixLogger.log(.crashRecoveryPrompted(
-            projectId: first.plot.projectId, plotId: first.plot.id))
-    }
-
-    /// Confirmation-dialog title — names the plot when there is a single
-    /// candidate, else a generic prompt covering the surfaced set.
-    var crashRecoveryTitle: String {
-        guard let first = crashRecoveryCandidates.first else { return "" }
-        return crashRecoveryCandidates.count == 1
-            ? "Resume plot \(first.plot.plotNumber)?"
-            : "Resume an in-progress plot?"
-    }
-
-    /// Resume a crash-recovery candidate: scope the cruise to the plot's
-    /// project, flip to cruise mode, and enter the plot's active tally loop
-    /// via the SAME route the (+) and plot-peek "Add tree" use
-    /// (`startAddTree`). Emits `plotOpened` on entry. Discards NOTHING.
-    func resumeCrashRecovery(_ candidate: ResumeCandidate) {
-        let plot = candidate.plot
-        crashRecoveryCandidates = []            // dismiss the prompt
-        settings.currentCruiseProjectID = plot.projectId
-        if settings.mapMode != "cruise" { settings.mapMode = "cruise" }
-        reloadCruise()
-        ForestixLogger.log(.plotOpened(plotId: plot.id,
-                                       projectId: plot.projectId))
-        startAddTree(in: plot)
-    }
-
     // MARK: Markers
 
     /// Plot ring markers + cruise tree teardrops. Quick-measure entries
@@ -439,6 +428,7 @@ extension MapHomeScreen {
     /// the mode merge: accent-amber active, ok-green closed, dashed
     /// grey planned.
     var cruiseMarkers: [BasemapMarker] {
+        let activeID = activePlot?.id
         // A plot whose centre was cleared by the map overlay's "Remove
         // plot" reads as (0, 0) — it has no place on the map, and a ring
         // pin at null island would be worse than no pin at all. The plot
@@ -451,8 +441,7 @@ extension MapHomeScreen {
                     latitude: plot.centerLat,
                     longitude: plot.centerLon,
                     title: "P\(plot.plotNumber)",
-                    tint: plot.closedAt == nil ? ForestixPalette.accent
-                                               : ForestixPalette.confidenceOk,
+                    tint: cruisePlotTint(closed: plot.closedAt != nil, active: plot.id == activeID),
                     shape: .ring(dashed: false))
             }
         // Planned plots — the mock's hollow dashed "planned" ring style.
@@ -511,31 +500,25 @@ extension MapHomeScreen {
         return nil
     }
 
-    // MARK: The state-morphing (+) (label + action; the button itself
-    // is the home's shared 74 pt circle)
+    // MARK: Primary map action
 
-    /// LOCKED strings: "Add tree · Plot N" (active plot), "Go to Plot N"
-    /// (unvisited planned plots waiting, none active), else "Start plot"
-    /// (ad-hoc). The (+) caption slot already absorbs the variable width, so
-    /// the cluster stays pixel-invariant.
-    ///
-    /// It read "Set plot centre", which described a sheet that is no longer
-    /// what the button opens. It NAMES THE PLOT because the whole complaint
-    /// was that the cruiser could not tell which plan they were being sent
-    /// to; "Add tree · Plot N" beside it already establishes that this
-    /// button says what it is about to act on. ("Start cruising" was the
-    /// other candidate and reads wrong by the third plot of the morning —
-    /// the button is pressed once per plot all day, not once per cruise.)
     var cruisePrimaryLabel: String {
-        if let plot = activePlot {
-            return "Add tree · Plot \(plot.plotNumber)"
+        if activePlot != nil {
+            return "Add tree"
         }
-        // Built from the SAME target the action uses, so the label can never
-        // promise a plot the (+) will not go to.
         if let planned = cruiseTargetPlannedPlot() {
-            return "Go to Plot \(planned.plotNumber)"
+            return "Navigate to Plot \(planned.plotNumber)"
         }
         return "Start plot"
+    }
+
+    var cruisePrimaryAccessibilityLabel: String {
+        activePlot.map { "Add tree to Plot \($0.plotNumber)" } ?? cruisePrimaryLabel
+    }
+
+    var cruisePrimarySymbol: String {
+        if activePlot != nil { return "plus" }
+        return cruiseTargetPlannedPlot() == nil ? "target" : "location.fill"
     }
 
     func cruisePrimaryAction() {
@@ -616,31 +599,35 @@ extension MapHomeScreen {
                   zoom: zoom)
     }
 
-    /// CRUISE PROJECT STRIP text — "<project> · Plot N · M trees" while a
-    /// plot is active, else "<project> · No active plot". Folds in the
-    /// live tree count the standalone tally pill used to show ("M trees"
-    /// unpluralised, matching the retired pill).
-    var projectStripText: String {
-        let name = currentProject?.name ?? "New project"
-        if let plot = activePlot {
-            return "\(name) · Plot \(plot.plotNumber) · \(liveTrees(in: plot.id).count) trees"
-        }
-        return "\(name) · No active plot"
+    private func plotTreeCountText(_ plot: Plot) -> String {
+        let count = liveTrees(in: plot.id).count
+        return "\(count) tree\(count == 1 ? "" : "s")"
     }
 
     /// Readable project name above the capture controls. Keep plot context
     /// secondary instead of squeezing everything into a tiny one-line pill.
     var projectStrip: some View {
-        Button {
+        let projectName = currentProject?.name ?? "Choose project"
+        let plotContext = activePlot.map { "Plot \($0.plotNumber) · \(plotTreeCountText($0))" }
+        return Button {
             presentingProjectSheet = true
         } label: {
             VStack(spacing: 3) {
-                Text(currentProject?.name ?? "New project")
-                    .font(.system(size: 16, weight: .bold))
-                    .lineLimit(1)
-                Text(activePlot.map { "Plot \($0.plotNumber) · \(liveTrees(in: $0.id).count) trees" } ?? "No active plot")
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(projectName)
+                        .font(.system(size: 16, weight: .bold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                if let plotContext {
+                    Text(plotContext)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                } else if currentProject != nil {
+                    Text("No active plot")
+                        .font(.system(size: 12, weight: .medium))
+                }
             }
                 .frame(maxWidth: 270)
                 .foregroundStyle(Color(red: 0.949, green: 0.961, blue: 0.953)) // #F2F5F3
@@ -654,7 +641,8 @@ extension MapHomeScreen {
                 .contentShape(RoundedRectangle(cornerRadius: 16))
         }
         .buttonStyle(CruisePressableStyle())
-        .accessibilityLabel("Project: \(currentProject?.name ?? "New project")")
+        .accessibilityLabel(plotContext.map { "\(projectName), \($0)" } ?? projectName)
+        .accessibilityHint("Choose or manage Cruise projects")
         .accessibilityIdentifier("cruiseMap.projectStrip")
     }
 
@@ -668,7 +656,24 @@ extension MapHomeScreen {
         // of this chain: this one is already long enough that adding two
         // more modifiers put the type-checker over its budget and failed
         // the build outright.
-        areaPresentations(over: cruiseOwnPresentations(over: content))
+        areaPresentations(over: cruisePlotPanelPresentation(over: cruiseOwnPresentations(over: content)))
+    }
+
+    private func cruisePlotPanelPresentation<Content: View>(over content: Content) -> some View {
+        content.sheet(isPresented: $presentingCruisePlotPanel, onDismiss: {
+            let action = pendingCruisePlotPanelAction
+            pendingCruisePlotPanelAction = nil
+            switch action {
+            case .fieldLog(let destination): pushed = destination
+            case .finish(let plotID): closePlotCandidateID = plotID
+            case nil: break
+            }
+        }) { cruisePlotPanel }
+        .alert("Couldn't finish the plot", isPresented: $showCruisePlotFinishError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("The plot is still open. Try finishing it again.")
+        }
     }
 
     private func cruiseOwnPresentations<Content: View>(over content: Content) -> some View {
@@ -772,22 +777,17 @@ extension MapHomeScreen {
             .navigationDestination(item: $pushed) { destination in
                 destinationView(destination)
             }
-            // ALERT, not a confirmationDialog — the same shape as the "Delete
-            // plot?" immediately below it, which is raised from the same peek.
-            // A destructive confirmation is centred and reads the same
-            // wherever the pin or row that raised it sits; an action sheet
-            // becomes a popover pinned to its source in a regular size class,
-            // so these two questions about the SAME plot would have appeared
-            // in two different places on the screen. See the field log's
-            // delete for the full argument.
+            // The map peek and the Plot panel share one confirmation.
             .alert(
-                "Close this plot?",
+                "Finish this plot?",
                 isPresented: Binding(
                     get: { closePlotCandidateID != nil },
                     set: { if !$0 { closePlotCandidateID = nil } })
             ) {
-                Button("Close plot", role: .destructive) {
-                    if let id = closePlotCandidateID { closePlot(id: id) }
+                Button("Finish plot") {
+                    if let id = closePlotCandidateID, !closePlot(id: id) {
+                        showCruisePlotFinishError = true
+                    }
                     closePlotCandidateID = nil
                 }
                 Button("Keep tallying", role: .cancel) {
@@ -796,8 +796,7 @@ extension MapHomeScreen {
             } message: {
                 if let id = closePlotCandidateID,
                    let plot = plots.first(where: { $0.id == id }) {
-                    let n = liveTrees(in: plot.id).count
-                    Text("Plot \(plot.plotNumber) has \(n) tree\(n == 1 ? "" : "s"). Closing stamps it done — you can reopen from Details.")
+                    Text("Plot \(plot.plotNumber) has \(plotTreeCountText(plot)). Its records are kept, and you can reopen it from Plot summary.")
                 }
             }
             // Delete plot (peek) — cascades trees + photos, then the plot.
@@ -918,8 +917,7 @@ extension MapHomeScreen {
                 // when the save landed and it may close. See `editCruisePlot`
                 // for why the refusal travels back here instead of raising the
                 // map's `plotSaveRefusal` alert.
-                if chainingPlotSetup || heightPlotSetup || editingMapPlotID != nil,
-                   editableCruisePlot != nil {
+                if chainingPlotSetup || heightPlotSetup || editingMapPlotID != nil {
                     return editCruisePlot(radiusM: radiusM)
                 } else {
                     return createCruisePlot(radiusM: radiusM)
@@ -931,18 +929,12 @@ extension MapHomeScreen {
     }
     #endif
 
-    /// The plot a re-opened setup session edits: the one the MAP's plot
-    /// overlay named, else the one the tally is measuring into, else the
-    /// active plot. nil ⇒ there is nothing to edit and Save creates
-    /// instead.
+    /// A re-opened setup is scoped to the plot from the map or scan that
+    /// opened it. A stale/missing target must not edit or create another plot.
     var editableCruisePlot: Plot? {
-        if let id = editingMapPlotID, let hit = plots.first(where: { $0.id == id }) {
-            return hit
-        }
-        if let id = chainPlotID, let hit = plots.first(where: { $0.id == id }) {
-            return hit
-        }
-        return activePlot
+        guard let id = editingMapPlotID ?? chainPlotID,
+              let projectID = currentProject?.id else { return nil }
+        return plots.first { $0.id == id && $0.projectId == projectID }
     }
 
     /// FIELD REPORT F11 — apply a re-opened setup session to the EXISTING
@@ -971,7 +963,7 @@ extension MapHomeScreen {
     /// from the map with no cover in the way.
     func editCruisePlot(radiusM: Double) -> String? {
         guard var plot = editableCruisePlot else {
-            return createCruisePlot(radiusM: radiusM)
+            return "Couldn't save the plot: the plot being edited is no longer available."
         }
         plot.plotAreaAcres = Float(.pi * radiusM * radiusM / Units.squareMetersPerAcre)
 
@@ -1112,11 +1104,12 @@ extension MapHomeScreen {
         // started tallying into a plot that does not exist.
         var storeError: String?
         do {
-            _ = try environment.plotRepository.create(plot)
+            let created = try environment.plotRepository.create(plot)
+            selectStoredCruisePlot(created)
             // Stamp the placed AR ring as THIS cruise plot's centre so
             // the scan screens' mini-map may use the anchor path (the
             // accurate one) for YOU while measuring into this plot.
-            ActiveSamplingPlot.shared.link(cruisePlotID: plot.id)
+            ActiveSamplingPlot.shared.link(cruisePlotID: created.id)
             // A plot that has just come into existence is the one thing on
             // the map worth looking at, and the first question about it is
             // whether the cruiser is inside its boundary. Frame the ring.
@@ -1142,8 +1135,10 @@ extension MapHomeScreen {
     /// centre is the anchor for every tree tallied into the plot, so the
     /// wrong one is worse than none. Same refusal, word for word, as the
     /// AR "Start plot" path.
-    func startPlannedPlotNow(_ planned: PlannedPlot) {
-        guard let project = currentProject else { return }
+    func startPlannedPlotNow(_ target: PlannedPlot) {
+        guard let project = currentProject, target.projectId == project.id,
+              let planned = plannedPlots.first(where: { $0.id == target.id && $0.projectId == project.id })
+        else { return }
         guard let result = singleFixCentre(location.latestSnapshot) else {
             plotSaveRefusal = "No GPS fix — the plot centre would be saved "
                 + "in the wrong place. Step out for sky and try again."
@@ -1155,6 +1150,7 @@ extension MapHomeScreen {
                 project: project,
                 planned: planned,
                 result: result)
+            selectStoredCruisePlot(created)
             if navTargetPlannedID == planned.id { navTargetPlannedID = nil }
             HapticFeedback.play(.success)
             withAnimation(.easeOut(duration: 0.18)) {
@@ -1216,13 +1212,11 @@ extension MapHomeScreen {
     /// map until the floating back. Per-tree height on demand lives on
     /// the tree peek / sample heights sheet instead.
     func startAddTree(in plot: Plot) {
-        // The tally is switching to THIS plot, so a ring belonging to any
-        // other one stops being the boundary being measured — and the DBH /
-        // Height screens draw whatever ring is placed as their subdued
-        // overlay. An "Add tree" from a plot peek can target an OLDER open
-        // plot than the last-placed ring, which is exactly the case that
-        // survives `reconcileSamplingRing` (both plots are open).
-        samplingPlot.dropIfLinkedElsewhere(than: plot.id)
+        guard resumeCruisePlot(plot) else { return }
+        presentTally(for: plot)
+    }
+
+    private func presentTally(for plot: Plot) {
         chainPlotID = plot.id
         chainProjectID = plot.projectId
         chainDBHCalibration = calibration(from: try? environment.projectRepository.read(id: plot.projectId))
@@ -1826,7 +1820,7 @@ extension MapHomeScreen {
                 Text("Plot \(plot.plotNumber)")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(ForestixPalette.textPrimary)
-                statusChip(closed: isClosed)
+                statusChip(closed: isClosed, active: activePlot?.id == plot.id)
                 Spacer(minLength: 4)
                 // Same ring, same label as the plot banner and the plot menu —
                 // one plot cannot have one radius where you tap it and another
@@ -1870,15 +1864,20 @@ extension MapHomeScreen {
 
             VStack(spacing: ForestixSpace.xs) {
                 if !isClosed {
+                    let isActive = activePlot?.id == plot.id
                     Button {
-                        startAddTree(in: plot)
+                        if isActive {
+                            startAddTree(in: plot)
+                        } else if resumeCruisePlot(plot) {
+                            withAnimation(.easeOut(duration: 0.18)) { selectedPinID = nil }
+                        }
                     } label: {
                         // Names the tree the button is about to open the tally
                         // on — the auto-incremented name when this plot has a
                         // series running, else "Tree #<next>".
-                        Text("Add tree · " + TreeLabel.title(
+                        Text(isActive ? "Add tree · " + TreeLabel.title(
                             name: nextTreeName(in: plot.id),
-                            number: nextTreeNumber(in: plot.id)))
+                            number: nextTreeNumber(in: plot.id)) : "Resume plot")
                             .font(.system(size: 15, weight: .bold))
                             .foregroundStyle(ForestixPalette.primaryInk)
                             .lineLimit(1)
@@ -1890,7 +1889,7 @@ extension MapHomeScreen {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(CruisePressableStyle())
-                    .accessibilityIdentifier("cruiseMap.plotPeek.addTree")
+                    .accessibilityIdentifier(isActive ? "cruiseMap.plotPeek.addTree" : "cruiseMap.plotPeek.resume")
                 }
 
                 // PLOT SAMPLE HEIGHTS — full-width secondary into the sample
@@ -1954,7 +1953,7 @@ extension MapHomeScreen {
                         Button {
                             closePlotCandidateID = plot.id
                         } label: {
-                            Text("Close plot")
+                            Text("Finish plot")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(ForestixPalette.textPrimary)
                                 .frame(maxWidth: .infinity, minHeight: 44)
@@ -2020,13 +2019,16 @@ extension MapHomeScreen {
         .accessibilityIdentifier("cruiseMap.plotPeek")
     }
 
-    /// One shared status colour everywhere (mock rule 5): active =
-    /// accent, done = ok green — identical on pin, chip, list.
-    func statusChip(closed: Bool) -> some View {
-        let color = closed ? ForestixPalette.confidenceOk : ForestixPalette.accent
+    private func cruisePlotTint(closed: Bool, active: Bool) -> Color {
+        closed ? ForestixPalette.confidenceOk
+            : active ? ForestixPalette.accent : ForestixPalette.textSecondary
+    }
+
+    func statusChip(closed: Bool, active: Bool) -> some View {
+        let color = cruisePlotTint(closed: closed, active: active)
         return HStack(spacing: 4) {
             Circle().fill(color).frame(width: 6, height: 6)
-            Text(closed ? "CLOSED" : "ACTIVE")
+            Text(closed ? "FINISHED" : active ? "ACTIVE" : "OPEN")
                 .font(.system(size: 10, weight: .bold))
                 .tracking(0.6)
         }
@@ -2363,25 +2365,40 @@ extension MapHomeScreen {
 
     /// Stamp closedAt — the ring turns done-green. Validation lives in
     /// Details (PlotSummaryScreen); the peek's close is one confirm.
-    func closePlot(id: UUID) {
-        guard var plot = plots.first(where: { $0.id == id }) else { return }
+    @discardableResult
+    func closePlot(id: UUID) -> Bool {
+        guard var plot = Plot.openCruiseSelection(id: id, projectID: currentProject?.id,
+                                                  from: plots) else { return false }
         plot.closedAt = Date()
         plot.closedBy = "field"
-        _ = try? environment.plotRepository.update(plot)
+        guard (try? environment.plotRepository.update(plot)) != nil else { return false }
+        clearCruisePlotSelection(for: id)
+        if selectedPinID == "plot-\(id.uuidString)" {
+            withAnimation(.easeOut(duration: 0.18)) { selectedPinID = nil }
+        }
         reloadCruise()
+        return true
     }
 
     /// Hard-remove a plot AND its trees from the map (peek "Delete plot").
     /// Cascades every tree row (including soft-deleted, so no orphans) and
     /// its photo, then the plot row. The pin/peek dismiss after.
     func deletePlot(id: UUID) {
+        guard plots.contains(where: { $0.id == id && $0.projectId == currentProject?.id })
+        else { return }
         let trees = (try? environment.treeRepository
             .listByPlot(id, includeDeleted: true)) ?? []
         for tree in trees {
             if let photo = tree.photoPath { MeasurePhotoStore.delete(photo) }
             try? environment.treeRepository.hardDelete(id: tree.id)
         }
-        try? environment.plotRepository.delete(id: id)
+        do {
+            try environment.plotRepository.delete(id: id)
+            clearCruisePlotSelection(for: id)
+        } catch {
+            reloadCruise()
+            return
+        }
         withAnimation(.easeOut(duration: 0.18)) { selectedPinID = nil }
         reloadCruise()
     }
@@ -2702,7 +2719,7 @@ extension MapHomeScreen {
     }
 
     /// Peek for a hollow dashed pin: live distance · bearing from the
-    /// current fix, then the PAIR — "Start plot now" (opens the plot on that
+    /// current fix, then the PAIR — "Set center here" (opens the plot on that
     /// fix, field report 17) and "Navigate" (toggles the map guide), both in
     /// primary treatment because they are the two things a cruiser standing
     /// in front of this pin actually does. Replaces NavigationScreen.
@@ -2756,7 +2773,7 @@ extension MapHomeScreen {
                 Button {
                     startPlannedPlotNow(planned)
                 } label: {
-                    Text("Start plot now")
+                    Text("Set center here")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(ForestixPalette.primaryInk)
                         .frame(maxWidth: .infinity, minHeight: 54)
@@ -2767,6 +2784,7 @@ extension MapHomeScreen {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(CruisePressableStyle())
+                .accessibilityHint("Uses your current GPS location, not the planned pin")
                 .accessibilityIdentifier("cruiseMap.plannedPeek.startNow")
 
                 // THE OTHER HALF OF THE PAIR — same 54 pt outlined primary
@@ -2779,7 +2797,7 @@ extension MapHomeScreen {
                         navTargetPlannedID = navigating ? nil : planned.id
                     }
                 } label: {
-                    Text("Navigate")
+                    Text(navigating ? "Stop navigating" : "Navigate to plot")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(navigating ? ForestixPalette.accent
                                                     : ForestixPalette.primary)
@@ -2964,7 +2982,61 @@ extension MapHomeScreen {
                       (b + 360).truncatingRemainder(dividingBy: 360))
     }
 
-    // MARK: Project sheet (mock ⑤)
+    // MARK: Plot panel and project sheet
+
+    private var cruisePlotPanel: some View {
+        let active = activePlot
+        let project = currentProject
+        let openPlots = plots.filter { $0.projectId == project?.id && $0.closedAt == nil }
+            .sorted { $0.plotNumber < $1.plotNumber }
+        return ScrollView {
+            VStack(alignment: .leading, spacing: ForestixSpace.xs) {
+                Text(active.map { FieldLogWords.plotName(number: $0.plotNumber) } ?? "Plots")
+                    .font(.title2.bold())
+                    .foregroundStyle(ForestixPalette.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Text(active.map { "\(plotTreeCountText($0)) · In progress" } ?? "No active plot")
+                    .font(ForestixType.caption)
+                    .foregroundStyle(ForestixPalette.textSecondary)
+
+                sheetChoiceRow(
+                    "Field log",
+                    subtitle: active.map { FieldLogWords.plotName(number: $0.plotNumber) }
+                        ?? project?.name ?? "All cruise projects",
+                    icon: "list.bullet.rectangle",
+                    accessibilityID: "cruiseMap.plot.fieldLog", disabled: false
+                ) {
+                    let destination: CruiseDestination = active.map { .fieldLogPlot($0.id) }
+                        ?? project.map { .fieldLogProject($0.id) } ?? .fieldLog
+                    pendingCruisePlotPanelAction = .fieldLog(destination)
+                    presentingCruisePlotPanel = false
+                }
+
+                if let active {
+                    Divider()
+                    sheetChoiceRow("Finish plot", subtitle: "", icon: "checkmark.circle",
+                                   accessibilityID: "cruiseMap.plot.finish", disabled: false) {
+                        pendingCruisePlotPanelAction = .finish(active.id)
+                        presentingCruisePlotPanel = false
+                    }
+                } else {
+                    ForEach(openPlots) { plot in
+                        Divider()
+                        sheetChoiceRow("Resume \(FieldLogWords.plotName(number: plot.plotNumber))",
+                                       subtitle: plotTreeCountText(plot), icon: "arrow.uturn.forward",
+                                       accessibilityID: "cruiseMap.plot.resume.\(plot.id)", disabled: false) {
+                            if resumeCruisePlot(plot) { presentingCruisePlotPanel = false }
+                        }
+                    }
+                }
+            }
+            .padding(ForestixSpace.md)
+            .padding(.top, ForestixSpace.xs)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(ForestixPalette.surface)
+    }
 
     var projectSheet: some View {
         ScrollView {
@@ -3015,26 +3087,6 @@ extension MapHomeScreen {
                 ) {
                     pendingCruiseSetup = true
                     presentingProjectSheet = false
-                }
-
-                // One field-log entry, scoped to the active plot if present.
-                if let plot = activePlot {
-                    sheetChoiceRow(
-                        "Field log",
-                        subtitle: FieldLogWords.plotName(number: plot.plotNumber),
-                        icon: "list.bullet.rectangle",
-                        accessibilityID: "cruiseMap.project.plotFieldLog",
-                        disabled: false
-                    ) {
-                        pendingDestination = .fieldLogPlot(plot.id)
-                        presentingProjectSheet = false
-                    }
-                } else {
-                    sheetChoiceRow("Field log", subtitle: "", icon: "list.bullet.rectangle",
-                                   accessibilityID: "cruiseMap.project.fieldLog", disabled: false) {
-                        pendingDestination = .fieldLog
-                        presentingProjectSheet = false
-                    }
                 }
 
                 // Export collapse (mock ⑤): ONE primary button runs the
@@ -3347,9 +3399,11 @@ extension MapHomeScreen {
                                         .fill(ForestixPalette.surfaceRaised))
                         }
                     }
-                    Text(subtitle)
-                        .font(ForestixType.caption)
-                        .foregroundStyle(ForestixPalette.textSecondary)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(ForestixType.caption)
+                            .foregroundStyle(ForestixPalette.textSecondary)
+                    }
                 }
                 Spacer()
                 Image(systemName: "chevron.forward")
@@ -3404,7 +3458,8 @@ extension MapHomeScreen {
                     treeRepo: environment.treeRepository,
                     speciesRepo: environment.speciesRepository,
                     volRepo: environment.volumeEquationRepository,
-                    hdFitRepo: environment.hdFitRepository),
+                    hdFitRepo: environment.hdFitRepository,
+                    onPlotFinished: { clearCruisePlotSelection(for: $0) }),
                     areaUnit: settings.unitSystem.areaUnit,
                     unitSystem: settings.unitSystem)
             }
@@ -3440,6 +3495,8 @@ extension MapHomeScreen {
             FieldLogScreen(scope: currentProject.map { .cruiseProject($0.id) } ?? .allCruise)
         case .fieldLogPlot(let plotID):
             FieldLogScreen(scope: .cruisePlot(plotID))
+        case .fieldLogProject(let projectID):
+            FieldLogScreen(scope: .cruiseProject(projectID))
         case .reference:
             ReferenceLibraryScreen()
         case .settings:

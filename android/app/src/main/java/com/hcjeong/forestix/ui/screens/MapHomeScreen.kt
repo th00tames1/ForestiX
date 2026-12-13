@@ -21,7 +21,6 @@
 package com.hcjeong.forestix.ui.screens
 
 import android.graphics.Bitmap
-import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -61,6 +60,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Adjust
 import androidx.compose.material.icons.filled.CenterFocusWeak
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Height
@@ -130,7 +130,6 @@ import com.hcjeong.forestix.basemap.MapMarker
 import com.hcjeong.forestix.basemap.MapMarkerShape
 import com.hcjeong.forestix.basemap.MapView
 import com.hcjeong.forestix.basemap.rememberMapCameraState
-import com.hcjeong.forestix.common.ForestixLogger
 import com.hcjeong.forestix.common.DeveloperModeUnlock
 import com.hcjeong.forestix.common.MeasurementFormatter
 import com.hcjeong.forestix.common.UncertaintyBand
@@ -145,7 +144,6 @@ import com.hcjeong.forestix.data.preferredQuickTreeFix
 import com.hcjeong.forestix.data.treeAddress
 import com.hcjeong.forestix.data.fieldstudy.*
 import com.hcjeong.forestix.data.SettingsSnapshot
-import com.hcjeong.forestix.data.cruise.CrashRecoveryService
 import com.hcjeong.forestix.data.cruise.TreeLabel
 import com.hcjeong.forestix.geo.BoundaryGeometryKind
 import com.hcjeong.forestix.geo.CoordinateConversions
@@ -385,12 +383,6 @@ fun MapHomeScreen(nav: NavController) {
     // opened on the row behind the tapped pin. Null = closed.
     var inspectingRowId by remember { mutableStateOf<String?>(null) }
 
-    // Crash-recovery resume prompt: open plots (closedAt == null) edited within
-    // the last 24h, most-recent first. Non-null + non-empty shows the prompt.
-    var recoveryPrompt by remember {
-        mutableStateOf<List<CrashRecoveryService.ResumeCandidate>?>(null)
-    }
-
     // MARK: - Cruise mode state + effects (data load / navigate guide /
     // actions run only while the mode is on; the holder survives toggles so
     // the 180 ms exit crossfade renders from live data)
@@ -417,36 +409,13 @@ fun MapHomeScreen(nav: NavController) {
         )
     }
 
-    // Crash recovery: on the home's FIRST appearance per launch, scan for open
-    // plots edited within the last 24h and surface the most-recent as a
-    // Resume / View / Discard prompt. The process-static guard makes this run
-    // AT MOST once per launch (the home recomposes / is re-entered on every
-    // Settings round-trip and mode toggle); a dismiss / Discard never re-prompts.
-    LaunchedEffect(Unit) {
-        if (!CrashRecoveryService.checkedThisLaunch) {
-            CrashRecoveryService.checkedThisLaunch = true
-            val found = try {
-                CrashRecoveryService.openPlotsWithinLast(
-                    projectRepo = env.projectRepository,
-                    plotRepo = env.plotRepository,
-                    treeRepo = env.treeRepository,
-                )
-            } catch (_: Exception) {
-                emptyList()
-            }
-            if (found.isNotEmpty()) {
-                recoveryPrompt = found
-                val top = found.first()
-                ForestixLogger.crashRecoveryPrompted(top.plot.projectId, top.plot.id)
-            }
-        }
-    }
-
     /// The toggle circle + system back both land here. Leaving a mode drops
     /// its selection so no stale peek pops back on the next visit.
     fun setMode(mode: String) {
         selectedPinId = null
         cruise.selectedId = null
+        cruise.plotActionsOpen = false
+        cruise.finishPlotFor = null
         env.settings.setMapMode(mode)
     }
 
@@ -494,6 +463,10 @@ fun MapHomeScreen(nav: NavController) {
     val usableFix = freshFixOrNull(fix, fixNowMs)
     val plotOverlay =
         if (isCruise) cruiseModePlotOverlay(cruise, settings, fix, fixNowMs) else null
+    // Hide only the warning for the currently active plot, not the plot or
+    // its status on the map. A different plot starts with a visible warning.
+    var outsideWarningHidden by remember(plotOverlay?.plot?.id) { mutableStateOf(false) }
+    val plotBanner = plotOverlay?.takeUnless { it.inside == false && outsideWarningHidden }
 
     val selectedPin = pins.firstOrNull { it.id == selectedPinId }
     // System back: cruise mode is a MODE of the home, not a destination —
@@ -720,7 +693,7 @@ fun MapHomeScreen(nav: NavController) {
         // The plot's own status line: INSIDE / OUTSIDE (or "no position"),
         // the radius, and the live distance from the centre — all in the
         // cruiser's units.
-        plotOverlay?.let { CruisePlotBanner(it, settings, cruise) }
+        plotBanner?.let { CruisePlotBanner(it, settings, cruise, onHideWarning = { outsideWarningHidden = true }) }
 
         // The map is waiting for a press: says so. Rides under the plot
         // status banner when there is one, so the two stack rather than
@@ -728,14 +701,14 @@ fun MapHomeScreen(nav: NavController) {
         if (isCruise && (cruise.awaitingPlanPress || cruise.movingPlannedId != null)) {
             CruisePlanPromptBanner(
                 cruise,
-                topPaddingDp = if (plotOverlay != null) 108.dp else 56.dp,
+                topPaddingDp = if (plotBanner != null) 108.dp else 56.dp,
             )
         }
 
         // The overlap toggle, said once — see MapAreaState.stackHint.
         MapAreaStackHintBanner(
             areaState,
-            topPaddingDp = if (plotOverlay != null) 152.dp else 100.dp,
+            topPaddingDp = if (plotBanner != null) 152.dp else 100.dp,
         )
 
         // Cruise navigate mode: floating live distance chip riding the
@@ -1159,69 +1132,6 @@ fun MapHomeScreen(nav: NavController) {
         )
     }
 
-    // Crash-recovery resume prompt. Resume reuses the SAME enter-open-plot
-    // mechanism the cruise map uses (current project + active plot pointer +
-    // cruise mode), so it lands on that plot's active cruise/tally surface;
-    // Discard dismisses without deleting anything (the plot stays open).
-    recoveryPrompt?.let { candidates ->
-        CrashRecoveryDialog(
-            candidates = candidates,
-            onResume = {
-                val c = candidates.first()
-                env.settings.setCruiseProjectId(c.plot.projectId.toString())
-                env.settings.setCruisePlotId(c.plot.id.toString())
-                env.settings.setMapMode("cruise")
-                ForestixLogger.plotOpened(c.plot.id, c.plot.projectId)
-                recoveryPrompt = null
-            },
-            onDiscard = { recoveryPrompt = null },
-        )
-    }
-}
-
-// MARK: - Crash-recovery resume prompt ---------------------------------------
-
-/// Three-option resume prompt (mock: Resume / View / Discard). "View" is
-/// folded into the card — the top candidate's plot #, project, live-tree count
-/// and relative last-edited time are shown inline so the cruiser can decide
-/// before acting. Resume targets the most-recent candidate; when several open
-/// plots qualify the rest are summarised so nothing is hidden. Discard deletes
-/// nothing — the plot stays open and reachable from the cruise map.
-@Composable
-private fun CrashRecoveryDialog(
-    candidates: List<CrashRecoveryService.ResumeCandidate>,
-    onResume: () -> Unit,
-    onDiscard: () -> Unit,
-) {
-    val top = candidates.firstOrNull() ?: return
-    val edited = DateUtils.getRelativeTimeSpanString(
-        top.lastEditedAt,
-        System.currentTimeMillis(),
-        DateUtils.MINUTE_IN_MILLIS,
-    )
-    val treeWord = if (top.liveTreeCount == 1) "tree" else "trees"
-    AlertDialog(
-        onDismissRequest = onDiscard,
-        title = { Text("Resume plot ${top.plot.plotNumber}?") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(ForestixSpace.xs)) {
-                Text(
-                    "Plot ${top.plot.plotNumber} · ${top.projectName}\n" +
-                        "${top.liveTreeCount} $treeWord · edited $edited",
-                )
-                if (candidates.size > 1) {
-                    val moreWord = if (candidates.size - 1 == 1) "plot" else "plots"
-                    Text(
-                        "+ ${candidates.size - 1} more open $moreWord from the last 24 hours.",
-                        color = Forestix.colors.textSecondary,
-                        style = Forestix.type.caption,
-                    )
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onResume) { Text("Resume") } },
-        dismissButton = { TextButton(onClick = onDiscard) { Text("Discard") } },
-    )
 }
 
 // MARK: - Measure-mode bottom region -----------------------------------------
@@ -1414,12 +1324,10 @@ private fun ActionCluster(
         verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.spacedBy(ClusterSlots.gap),
     ) {
-        // v3.1: the left circle is the MODE TOGGLE showing the CURRENT mode
-        // — tree icon + "MEASURE" here; plot-centre target + "CRUISE" in
-        // cruise mode (CruiseModeContent's cluster). Tap flips the map in
-        // place.
+        // The left button names the mode it opens; + measures in this mode.
         SideCircleButton(
-            "Measure", Icons.Filled.Park,
+            "Cruise", Icons.Filled.Adjust,
+            tint = colors.cruiseAccent,
             accessibilityLabel = "Switch to Cruise mode",
             onClick = onToggleMode,
         )
@@ -1454,6 +1362,7 @@ internal fun CaptureColumn(
     ink: Color,
     haloed: Boolean = false,
     tallyPill: (@Composable () -> Unit)? = null,
+    icon: ImageVector = Icons.Filled.Add,
     onClick: () -> Unit,
 ) {
     val colors = Forestix.colors
@@ -1491,7 +1400,7 @@ internal fun CaptureColumn(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                Icons.Filled.Add,
+                icon,
                 contentDescription = contentDescription,
                 tint = ink,
                 modifier = Modifier.size(30.dp),
@@ -1501,8 +1410,7 @@ internal fun CaptureColumn(
     }
 }
 
-/// 54 dp side circle + caption pill. `tint` overrides the glyph ink — the
-/// cruise cluster tints its mode-toggle ring in the cruise accent (v3.1).
+/// 54 dp side circle + caption pill. `tint` can identify a destination mode.
 /// Internal: the cruise-mode cluster reuses it for its exact positions.
 @Composable
 internal fun SideCircleButton(

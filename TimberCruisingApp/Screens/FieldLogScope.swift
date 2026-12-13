@@ -196,14 +196,7 @@ public struct FieldLogSection: Identifiable, Equatable {
     public let quickRows: [FieldLogRowModel]
     /// Read-only cruise rows. Empty on a quick section.
     public let cruiseRows: [FieldLogCruiseRow]
-    /// WHEN WORK IN THIS PLOT BEGAN — the sort key.
-    ///
-    /// The EARLIEST reading in the section, for the reason
-    /// `FieldLogRowModel.measuredAt` gives one level down: keyed on the
-    /// newest, as it was, a single late reading added to a plot the cruiser
-    /// finished an hour ago threw that whole plot back to the top of the log
-    /// while they were reading it. Keyed on the earliest, a section takes
-    /// its place the moment its first tree is measured and then stays there.
+    /// Most recent actual measurement in this plot; the section sort key.
     public let measuredAt: Date
 
     public var heading: String {
@@ -291,7 +284,7 @@ public final class FieldLogCruiseFeed: ObservableObject {
 
     // MARK: Sections
 
-    /// Cruise sections in scope, most recently STARTED plot first. A plot
+    /// Cruise sections in scope, most recently measured plot first. A plot
     /// with no trees is dropped from `.allCruise` and from a whole-project
     /// scope (there is nothing to read), but KEPT when the cruiser asked for
     /// that one plot —
@@ -322,13 +315,7 @@ public final class FieldLogCruiseFeed: ObservableObject {
                     plotLabel: FieldLogWords.plotName(number: plot.plotNumber),
                     quickRows: [],
                     cruiseRows: rows,
-                    // The OLDEST tree in the plot, not the newest: same rule
-                    // as the quick sections, so one late tree cannot throw a
-                    // finished plot back to the top of the log. `rows` is
-                    // sorted newest-first just above, so the oldest is last.
-                    // An empty plot falls back to when it was started, which
-                    // is the only time it has.
-                    measuredAt: rows.last?.recordedAt ?? plot.startedAt))
+                    measuredAt: rows.first?.recordedAt ?? plot.startedAt))
             }
         }
         return out.sorted {

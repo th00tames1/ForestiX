@@ -149,12 +149,12 @@ fun ProjectBrowserScreen(nav: NavController) {
                     // from tallying. The map's cruise effect re-runs on
                     // return, so pins, strip and AR ring reconcile there.
                     onOpen = {
-                        env.settings.setCruiseProjectId(row.project.id.toString())
                         // Same pair as the project sheet's switcher row: the
                         // active-plot pointer belongs to the project being
-                        // left, and carrying it over would aim the tally at
-                        // a plot in another project.
-                        env.settings.setCruisePlotId(null)
+                        // left. Picking this same project keeps its tally.
+                        env.settings.chooseCruiseProject(
+                            row.project.id.toString(), clearPlot = row.project.id != activeId,
+                        )
                         back()
                     },
                     // The KEPT StandSummaryScreen, scoped to the browsed

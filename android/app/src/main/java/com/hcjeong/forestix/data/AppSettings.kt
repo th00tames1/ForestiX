@@ -314,9 +314,24 @@ class AppSettings(private val context: Context) {
         if (value == null) it.remove(Keys.cruiseProjectId) else it[Keys.cruiseProjectId] = value
     }
 
+    /** Switching projects clears the old plot as part of the same preference write. */
+    fun chooseCruiseProject(id: String, clearPlot: Boolean) = update {
+        it[Keys.cruiseProjectId] = id
+        if (clearPlot) it.remove(Keys.cruisePlotId)
+        _state.value = _state.value.copy(cruiseProjectId = id, cruisePlotId = it[Keys.cruisePlotId])
+    }
+
     fun setCruisePlotId(value: String?) = update {
         _state.value = _state.value.copy(cruisePlotId = value)
         if (value == null) it.remove(Keys.cruisePlotId) else it[Keys.cruisePlotId] = value
+    }
+
+    /** A late finish or refresh must not unset a more recent explicit selection. */
+    fun clearCruisePlotIdIfMatches(id: String) = update {
+        if (it[Keys.cruisePlotId] == id) {
+            it.remove(Keys.cruisePlotId)
+            _state.value = _state.value.copy(cruisePlotId = null)
+        }
     }
 
     fun setAppearance(value: String) = update {

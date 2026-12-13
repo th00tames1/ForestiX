@@ -1,6 +1,13 @@
 package com.hcjeong.forestix.sensors
 
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.DigestOutputStream
+import java.security.MessageDigest
+import java.util.Collections
 import kotlinx.serialization.json.*
 
 data class RawIMUStream(val name:String,val source:String,val columns:List<String>,val units:List<String>,
@@ -45,39 +52,116 @@ data class RawInertialRecording(val measurementId:String,val streams:List<RawIMU
         return if(capped||droppedSamples>0||interruptions>0||!listOf("anchor","base","top").all{n->events.any{it.event==n}}||
             !required.all{n->samples.any{it.stream==n}}||events.any{it.event=="sensor_error"}) "partial" else "captured"
     }
-    fun json()=buildJsonObject {
-        put("schema",1);put("measurementId",measurementId);put("platform","android");put("status",status)
+    private fun header(recordedStatus:String)=buildJsonObject {
+        put("schema",1);put("measurementId",measurementId);put("platform","android");put("status",recordedStatus)
         put("sensorTimeUnit","nanoseconds");put("hostTimeUnit","nanoseconds")
         put("sensorClock","SensorEvent.timestamp: BOOTTIME, same clock as elapsedRealtimeNanos")
         put("hostClock","SystemClock.elapsedRealtimeNanos: BOOTTIME")
         put("arTimeUnit","nanoseconds (ARCore Frame.timestamp); preserve native clock, do not assume same epoch as BOOTTIME")
         put("axes","device-fixed: x right, y top, z out of screen; independent of display rotation")
         put("includesCameraInInertialSamples",false);put("maximumDurationSeconds",maximumDurationSeconds)
-        put("streams",JsonArray(streams.map{it.json()}));put("samples",JsonArray(samples.map{it.json()}))
-        put("events",JsonArray(events.map{it.json()}));put("observations",JsonArray(observations.map{it.json()}))
-        put("droppedSamples",droppedSamples);put("capped",capped);put("interruptions",interruptions)
-        put("streamStatistics",buildJsonObject { streams.forEach { spec ->
-            val rows=samples.filter{it.stream==spec.name}
-            val delta=rows.zipWithNext{a,b->(b.timestamp.toLong()-a.timestamp.toLong())/1e9}
-            val positive=delta.filter{it>0}
-            put(spec.name,buildJsonObject { put("count",rows.size)
-                rows.firstOrNull()?.let{put("firstTimestamp",it.timestamp)};rows.lastOrNull()?.let{put("lastTimestamp",it.timestamp)}
-                if(positive.isNotEmpty()){put("meanIntervalSeconds",positive.average());put("maximumGapSeconds",positive.max())}
-                put("nonIncreasingTimestamps",delta.count{it<=0}) })
-        } })
     }
+
+    private class Cadence {
+        private var first:String?=null
+        private var last:String?=null
+        private var lastNanos=0L
+        private var count=0
+        private var nonIncreasing=0
+        private var positiveCount=0
+        private var positiveSum=0.0
+        private var largestGap=0.0
+
+        fun add(timestamp:String) {
+            if(first==null) first=timestamp
+            val nanos=timestamp.toLong()
+            if(count>0) {
+                val elapsed=(nanos-lastNanos)/1e9
+                if(elapsed>0) {
+                    positiveCount++
+                    positiveSum+=elapsed
+                    largestGap=maxOf(largestGap,elapsed)
+                } else nonIncreasing++
+            }
+            lastNanos=nanos
+            last=timestamp
+            count++
+        }
+
+        fun json()=buildJsonObject {
+            put("count",count)
+            first?.let { put("firstTimestamp",it) }
+            last?.let { put("lastTimestamp",it) }
+            if(positiveCount>0) {
+                put("meanIntervalSeconds",positiveSum/positiveCount)
+                put("maximumGapSeconds",largestGap)
+            }
+            put("nonIncreasingTimestamps",nonIncreasing)
+        }
+    }
+
+    private fun writeJson(out:Appendable,recordedStatus:String) {
+        fun writeField(name:String,value:JsonElement) {
+            out.append(JsonPrimitive(name).toString()).append(':').append(value.toString())
+        }
+        fun <T> writeArray(name:String,values:List<T>,row:(T)->JsonObject) {
+            out.append(',').append(JsonPrimitive(name).toString()).append(":[")
+            values.forEachIndexed { index,value ->
+                if(index>0) out.append(',')
+                out.append(row(value).toString())
+            }
+            out.append(']')
+        }
+        out.append('{')
+        header(recordedStatus).entries.forEachIndexed { index,(name,value) ->
+            if(index>0) out.append(',')
+            writeField(name,value)
+        }
+        val cadence=streams.associate { it.name to Cadence() }
+        writeArray("streams",streams,RawIMUStream::json)
+        writeArray("samples",samples) { sample ->
+            cadence[sample.stream]?.add(sample.timestamp)
+            sample.json()
+        }
+        writeArray("events",events,RawIMUEvent::json)
+        writeArray("observations",observations,RawHeightObservation::json)
+        footer(cadence).forEach { (name,value) -> out.append(',');writeField(name,value) }
+        out.append('}')
+    }
+
+    private fun footer(cadence:Map<String,Cadence>)=buildJsonObject {
+        put("droppedSamples",droppedSamples);put("capped",capped);put("interruptions",interruptions)
+        put("streamStatistics",buildJsonObject { cadence.forEach { (name,cadence) -> put(name,cadence.json()) } })
+    }
+
+    // Small in-memory view for tests. Field capture always calls write().
+    internal fun json()=Json.parseToJsonElement(buildString { writeJson(this,status) }).jsonObject
+
     fun write(id:String,directory:File):JsonObject {
         require(id==measurementId){"IMU measurement identity mismatch"}
-        val temporary=File.createTempFile("imu_",".pending",directory)
-        val written=RawCaptureEvidenceIO.write(json().toString().toByteArray(Charsets.UTF_8),temporary.name,directory)
         val destination=File(directory,"imu.json")
         require(!destination.exists()){"IMU sidecar already exists"}
-        try { java.nio.file.Files.move(temporary.toPath(),destination.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE) }
-        catch (_:java.nio.file.AtomicMoveNotSupportedException) { java.nio.file.Files.move(temporary.toPath(),destination.toPath()) }
-        val f=written.copy(file="imu.json")
-        f.read(directory)
+        val recordedStatus=status
+        val temporary=File.createTempFile("imu_",".pending",directory)
+        val digest=MessageDigest.getInstance("SHA-256")
+        FileOutputStream(temporary).use { file ->
+            DigestOutputStream(file,digest).bufferedWriter(Charsets.UTF_8).use { json ->
+                writeJson(json,recordedStatus)
+                json.flush()
+                file.fd.sync()
+            }
+        }
+        val bytes=temporary.length()
+        require(bytes in 1L..32L*1024*1024){"Invalid IMU evidence length"}
+        // Verify the temporary file before publishing it under the final name.
+        val pending=RawCapturedFile(temporary.name,bytes.toInt(),RawCaptureEvidenceIO.hexDigest(digest.digest()))
+        pending.verifyContents(directory)
+        val f=pending.copy(file=destination.name)
+        val checkedDestination=f.checkedFile(directory)
+        try { Files.move(temporary.toPath(),checkedDestination.toPath(),StandardCopyOption.ATOMIC_MOVE) }
+        catch (_:AtomicMoveNotSupportedException) { Files.move(temporary.toPath(),checkedDestination.toPath()) }
         return buildJsonObject { put("file",buildJsonObject { put("file",f.file);put("bytes",f.bytes);put("sha256",f.sha256) })
-            put("status",status);put("sampleCount",samples.size);put("observationCount",observations.size) }
+            put("status",recordedStatus);put("sampleCount",samples.size);put("observationCount",observations.size) }
     }
 }
 /** Thread-safe bounded evidence; never enters the measurement algorithm. */
@@ -121,10 +205,11 @@ class RawIMUBuffer(private val maximumSamples:Int=40_000,private val maximumDura
     }
     @Synchronized fun finish():RawInertialRecording? {
         val id=id?:return null;if(finished)return null;finished=true;active=false
-        val recording=RawInertialRecording(id,streams.toList(),samples.toList(),events.toList(),observations.toList(),dropped,capped,interruptions,maximumDuration)
-        // The writer owns immutable copies now. Do not retain every sensor
-        // object while the operator leaves the result screen open.
-        samples.clear();hostTimes.clear();events.clear();observations.clear()
+        // Transfer the finished buffers instead of copying potentially tens of
+        // thousands of references. Re-arming writes only to the new buffers.
+        val recording=RawInertialRecording(id,streams,Collections.unmodifiableList(samples),
+            Collections.unmodifiableList(events),Collections.unmodifiableList(observations),dropped,capped,interruptions,maximumDuration)
+        samples=ArrayList();hostTimes=ArrayList();events=ArrayList();observations=ArrayList()
         return recording
     }
 }

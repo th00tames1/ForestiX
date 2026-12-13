@@ -5,13 +5,12 @@
 //   4. Data & backup        — .tcproj backup/restore (per-project exports live on the project screen)
 //   5. Advanced             — Basemap tiles overlay, behind a navigation row (ordinary
 //                             field setup, so it sits ABOVE the developer group)
-//   6. Developer & research — gated by developer mode: DBH algorithm, research CSV /
-//                             diagnostic log EXPORTS, raw-capture recorder + Raw captures
+//   6. Developer & research — gated by developer mode: raw recording, measurement
+//                             validation, exports and reference recovery
 //   7. Clear developer data — gated; the destructive Clears, kept in their own section
 //                             away from the Export rows, each confirmed
 //   8. Danger zone          — erase all data (always last)
-// This is a re-grouping + gating pass: every binding, action, and string is the
-// same one committed before; only where it lives changed.
+// The developer grouping changes presentation, not bindings or actions.
 
 import SwiftUI
 #if canImport(UniformTypeIdentifiers)
@@ -64,24 +63,31 @@ public struct SettingsScreen: View {
 
     public var body: some View {
         Form {
-            regionAndUnitsSection
+            regionAndUnitsSection.listRowBackground(ForestixPalette.surface)
             Section { NavigationLink("Species") { SpeciesSettingsScreen(catalog: environment.speciesCatalog) } }
-            displaySection
-            measuringSection
-            dataBackupSection
+                .listRowBackground(ForestixPalette.surface)
+            displaySection.listRowBackground(ForestixPalette.surface)
+            measuringSection.listRowBackground(ForestixPalette.surface)
+            dataBackupSection.listRowBackground(ForestixPalette.surface)
             // Basemap tiles is ordinary field setup, not developer tooling —
             // it sits ABOVE the developer group (Android matches).
-            advancedSection
-            Section("Tools") {
+            advancedSection.listRowBackground(ForestixPalette.surface)
+            Section {
                 NavigationLink("Field study") {
                     FieldStudySettingsScreen(store: environment.fieldStudy)
                 }
                 NavigationLink("Reference & formulas") { ReferenceLibraryScreen() }
+            } header: { ForestixSectionHeading(title: "Tools") }
+                .listRowBackground(ForestixPalette.surface)
+            if settings.developerMode {
+                developerRecordingSection.listRowBackground(ForestixPalette.surface)
+                developerValidationSection.listRowBackground(ForestixPalette.surface)
+                developerExportSection.listRowBackground(ForestixPalette.surface)
             }
-            if settings.developerMode { developerSection }
             clearDeveloperDataSection
             dangerZoneSection
         }
+        .forestixGroupedSurface()
         .navigationTitle("Settings")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -197,7 +203,7 @@ public struct SettingsScreen: View {
     // dependency-ordered group: the country drives units, species and the
     // volume standard; Units and the US-only Log rule are overrides below it.
     private var regionAndUnitsSection: some View {
-        Section(header: Text("Region & units")) {
+        Section(header: ForestixSectionHeading(title: "Region & units")) {
             Picker("Country",
                    selection: Binding(
                     get: { settings.country },
@@ -247,11 +253,8 @@ public struct SettingsScreen: View {
 
             // Units override — display DBH, height and distance in metric or
             // imperial regardless of the country default above.
-            Picker("Default units", selection: $unitSystem) {
-                Text("Imperial").tag(UnitSystem.imperial)
-                Text("Metric").tag(UnitSystem.metric)
-            }
-            .pickerStyle(.segmented)
+            ForestixSettingOptions(title: "Default units", selection: $unitSystem,
+                                   options: [(.imperial, "Imperial"), (.metric, "Metric")])
             .onChange(of: unitSystem) { _, new in settings.unitSystem = new }
 
             // Log rule — US only, and an override of the region default derived
@@ -276,27 +279,18 @@ public struct SettingsScreen: View {
     // LOCKED strings/placement (Android matches): "Light" | "Dark" segmented
     // control. Pulled out of the region block into its own small group.
     private var displaySection: some View {
-        Section(header: Text("Display")) {
-            Picker("Appearance",
+        Section(header: ForestixSectionHeading(title: "Display")) {
+            ForestixSettingOptions(title: "Appearance",
                    selection: Binding(
                     get: { settings.appearance },
-                    set: { settings.appearance = $0 })
-            ) {
-                Text("Light").tag("light")
-                Text("Dark").tag("dark")
-            }
-            .pickerStyle(.segmented)
+                    set: { settings.appearance = $0 }),
+                   options: [("light", "Light"), ("dark", "Dark")])
             .accessibilityIdentifier("settings.appearance")
 
-            Picker("Guide height", selection: Binding(
+            ForestixSettingOptions(title: "Guide height", selection: Binding(
                 get: { settings.breastHeightGuideHeight },
-                set: { settings.breastHeightGuideHeight = $0 })
-            ) {
-                ForEach(BreastHeightGuideHeight.allCases, id: \.self) { height in
-                    Text(height.label(imperial: settings.unitSystem == .imperial)).tag(height)
-                }
-            }
-            .pickerStyle(.segmented)
+                set: { settings.breastHeightGuideHeight = $0 }),
+                options: BreastHeightGuideHeight.allCases.map { ($0, $0.label(imperial: settings.unitSystem == .imperial)) })
             .accessibilityIdentifier("settings.breastHeightGuideHeight")
         }
     }
@@ -306,7 +300,7 @@ public struct SettingsScreen: View {
     // default. Cruisers who only want diameters turn it off here. Strings
     // and the stored key are identical on Android.
     private var measuringSection: some View {
-        Section(header: Text("Measuring")) {
+        Section(header: ForestixSectionHeading(title: "Measuring")) {
             Toggle("Measure height after diameter",
                    isOn: Binding(
                     get: { settings.measureHeightAfterDiameter },
@@ -319,7 +313,7 @@ public struct SettingsScreen: View {
     // The existing backup/restore surface, relocated here. Per-project exports
     // (PDF/CSV/GeoJSON) live on each project's screen.
     private var dataBackupSection: some View {
-        Section("Data & backup") {
+        Section {
             Button {
                 backup.backupAllProjects()
             } label: {
@@ -343,200 +337,107 @@ public struct SettingsScreen: View {
                         backup.shareURL = b.url
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(b.url.lastPathComponent).font(.subheadline)
+                            Text(b.url.lastPathComponent).font(ForestixType.bodyBold)
+                                .foregroundStyle(ForestixPalette.textPrimary)
                             Text("\(ByteCountFormatter.string(fromByteCount: b.byteSize, countStyle: .file))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(ForestixType.caption)
+                                .foregroundStyle(ForestixPalette.textSecondary)
                         }
                     }
                 }
             }
+        } header: { ForestixSectionHeading(title: "Data & backup") }
+    }
+
+    // MARK: - 6. Developer & research (hidden until the map's seven-tap gesture)
+    private var developerRecordingSection: some View {
+        Section {
+            Toggle("Developer mode", isOn: Binding(
+                get: { settings.developerMode },
+                set: { if !$0 { settings.developerMode = false } }))
+            .accessibilityIdentifier("settings.developerMode")
+
+            Toggle("Record raw captures", isOn: Binding(
+                get: { settings.rawCaptureEnabled },
+                set: { settings.rawCaptureEnabled = $0 }))
+            .accessibilityIdentifier("settings.rawCaptureEnabled")
+
+            NavigationLink {
+                RawCapturesScreen()
+            } label: {
+                let storage = rawCaptureSummary
+                DeveloperSettingsLabel(title: "Raw captures", icon: "shippingbox",
+                                       detail: storage.text, caution: storage.needsAttention)
+            }
+            .accessibilityIdentifier("settings.rawCaptures")
+        } header: {
+            ForestixSectionHeading(title: "Developer & research")
         }
     }
 
-    // MARK: - 6. Developer & research
-    // Hidden until the map's seven-tap gesture enables developer mode.
-    // When on, this is the single home for every dev/study tool — the DBH
-    // algorithm picker (moved in from its own section), Research CSV, the
-    // diagnostic log (gated here too, matching Android), and the raw-capture
-    // recorder + Raw captures browser. The destructive Clears live in their
-    // own section AFTER this one.
-    private var developerSection: some View {
+    private var developerValidationSection: some View {
         Section {
-            Toggle(isOn: Binding(
-                get: { settings.developerMode },
-                set: { if !$0 { settings.developerMode = false } })
-            ) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Developer / research mode")
-                    Text("Overlay live measurement internals on the AR screens for the validation study.")
-                        .font(ForestixType.caption)
-                        .foregroundStyle(ForestixPalette.textSecondary)
+            #if os(iOS)
+            Toggle("1–5 m DBH validation", isOn: $distanceFromMeasure)
+            if distanceFromMeasure { Toggle("Include height in validation", isOn: $distanceWalkHeight) }
+            #endif
+            Toggle("Use 5 depth frames for DBH", isOn: Binding(
+                get: { settings.dbhCaptureMode == .multi5 },
+                set: { settings.dbhCaptureMode = $0 ? .multi5 : .single }))
+            .accessibilityIdentifier("settings.dbhMultiFrame")
+            Picker("DBH algorithm", selection: Binding(
+                get: { settings.dbhMeasurementMethod },
+                set: { settings.dbhMeasurementMethod = $0 })) {
+                ForEach(DBHMeasurementMethod.allCases, id: \.self) { method in
+                    Text(method.displayName).tag(method)
                 }
             }
-            .accessibilityIdentifier("settings.developerMode")
+            .accessibilityIdentifier("settings.dbhMethod")
+        } header: {
+            ForestixSectionHeading(title: "Measurement validation")
+        } footer: {
+            #if os(iOS)
+            if distanceFromMeasure { Text("Distance validation opens from Measure and saves its own inputs.") }
+            #endif
+        }
+    }
 
-            if settings.developerMode {
-                Toggle("Multi-frame DBH capture (5 frames)", isOn: Binding(
-                    get: { settings.dbhCaptureMode == .multi5 },
-                    set: { settings.dbhCaptureMode = $0 ? .multi5 : .single }))
-                    .accessibilityIdentifier("settings.dbhMultiFrame")
-                Text("Experimental. Off uses one depth frame per measurement; live preview is unchanged.")
-                    .font(ForestixType.caption)
-                    .foregroundStyle(ForestixPalette.textSecondary)
-                // AUTOMATIC STEM EDGES — an on-device segmentation model
-                // placing the measuring bracket.
-                //
-                // Developer-only: it decides the two pixels a diameter is
-                // measured between. Against 60 real captures it found a
-                // trunk in 40 % of frames, and where it did the edges spanned
-                // about 0.21 of the screen against the cruiser's own 0.36:
-                // the mask has holes mid-stem and bleeds into the background.
-                // An experiment does not belong on a cruiser's settings
-                // screen. The scan gate reads BOTH keys.
-                // DBH algorithm — developer-only; normal users get the single
-                // blessed DBH path. Moved in from its former standalone section.
-                Picker("DBH algorithm",
-                       selection: Binding(
-                        get: { settings.dbhMeasurementMethod },
-                        set: { settings.dbhMeasurementMethod = $0 })
-                ) {
-                    ForEach(DBHMeasurementMethod.allCases, id: \.self) { m in
-                        Text(m.displayName).tag(m)
-                    }
-                }
-                .accessibilityIdentifier("settings.dbhMethod")
-                Text("Chord is the stable default for hand-held scans. Switch to Partial-arc circle fit for irregular trunks the silhouette under-reads.")
-                    .font(ForestixType.caption)
-                    .foregroundStyle(ForestixPalette.textSecondary)
+    private var developerExportSection: some View {
+        Section {
+            // Keep the exported counts visible after the share sheet closes.
+            Button { runResearchExport() } label: {
+                let rows = ResearchLog.shared.rowCount()
+                DeveloperSettingsLabel(title: researchExportRunning ? "Exporting…" : "Export research CSV",
+                                       icon: "square.and.arrow.up", detail: rows == 1 ? "1 row" : "\(rows) rows")
+            }
+            .disabled(!ResearchLog.shared.hasData || researchExportRunning)
+            .accessibilityIdentifier("settings.exportResearch")
+            if let result = researchExportResult {
+                developerResult(result).accessibilityIdentifier("settings.exportResearchResult")
+            }
 
-                // Research CSV — the per-measurement diagnostic rows
-                // (value, true value, error, distance, pitch/α, n, σ, tier)
-                // the accuracy study analyses. Rows are appended by the
-                // scan/distance screens whenever developer mode is on.
-                //
-                // Field fix: Clear used to sit DIRECTLY under Export for both
-                // logs, so one mis-tap destroyed the research corpus. Only the
-                // non-destructive Exports live here now; both Clears moved to
-                // their own "Clear developer data" section below, behind a
-                // confirmation.
-                HStack {
-                    Text("Research CSV")
-                    Spacer()
-                    Text("\(ResearchLog.shared.rowCount()) rows")
-                        .foregroundStyle(ForestixPalette.textSecondary)
-                }
-                .id(storeRefresh)
-                // THE EXPORT IS CLASSIFIED, NOT COPIED. The log is append-only,
-                // so it still holds the row a retake replaced and the ground
-                // truth a correction moved on from. `ResearchExport` splits it
-                // into what the FIELD LOG shows and what it no longer does,
-                // ships BOTH files in one archive, and returns the counts —
-                // which are put on screen below, because a quiet filter is how
-                // someone later concludes data went missing. Nothing on disk is
-                // touched.
-                Button {
-                    runResearchExport()
-                } label: {
-                    Label(researchExportRunning
-                          ? "Exporting…" : "Export research CSV",
-                          systemImage: "square.and.arrow.up")
-                }
-                .disabled(!ResearchLog.shared.hasData || researchExportRunning)
-                .accessibilityIdentifier("settings.exportResearch")
-                if let result = researchExportResult {
-                    Text(result)
-                        .font(ForestixType.caption)
-                        .foregroundStyle(ForestixPalette.textSecondary)
-                        .accessibilityIdentifier("settings.exportResearchResult")
-                }
+            Button { backup.shareURL = ForestixLogger.currentLogURL } label: {
+                DeveloperSettingsLabel(title: "Export diagnostic log", icon: "square.and.arrow.up")
+            }
+            .accessibilityIdentifier("settings.exportLog")
 
-                // Diagnostic log — gated here to match Android (it used to be a
-                // standalone, always-visible section). Share only; the Clear
-                // lives in the separate section below.
-                Button {
-                    backup.shareURL = ForestixLogger.currentLogURL
-                } label: {
-                    Label("Export diagnostic log", systemImage: "square.and.arrow.up")
-                }
-                .accessibilityIdentifier("settings.exportLog")
-                Text("All logs stay on this device. Export here if Forestix support asks you to.")
-                    .font(ForestixType.caption)
-                    .foregroundStyle(ForestixPalette.textSecondary)
-
-                // RAW-CAPTURE REPLAY — record the exact raw inputs each
-                // measurement consumes so estimator code can be re-run on
-                // stored field data offline. Off by default.
-                Toggle(isOn: Binding(
-                    get: { settings.rawCaptureEnabled },
-                    set: { settings.rawCaptureEnabled = $0 })
-                ) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Record raw captures")
-                        Text("Store raw depth, intrinsics, poses and calibration for each measurement so the estimator can be re-run offline. Off by default.")
-                            .font(ForestixType.caption)
-                            .foregroundStyle(ForestixPalette.textSecondary)
-                    }
-                }
-                .accessibilityIdentifier("settings.rawCaptureEnabled")
-                #if os(iOS)
-                Toggle("1–5 m DBH validation in Measure",isOn:$distanceFromMeasure)
-                if distanceFromMeasure { Toggle("Include height in DBH distance validation",isOn:$distanceWalkHeight) }
-                #endif
-                NavigationLink {
-                    RawCapturesScreen()
-                } label: {
-                    HStack {
-                        Label("Raw captures", systemImage: "shippingbox")
-                        Spacer()
-                        Text(rawCaptureSummaryText)
-                            .font(ForestixType.dataSmall)
-                            .foregroundStyle(ForestixPalette.textSecondary)
-                    }
-                }
-                .accessibilityIdentifier("settings.rawCaptures")
-
-                // GROUND-TRUTH RECOVERY. A truth typed for a CAPTURE (on a
-                // scan screen before the truth moved onto the reading, or in
-                // the raw-captures console at any time since) lives only in
-                // that capture's manifest, so the field log shows a blank True
-                // field for a tree the cruiser taped. This attaches those to
-                // the readings they belong to.
-                //
-                // DELIBERATELY NOT A LAUNCH MIGRATION. It reads every manifest
-                // on disk — a few hundred after two field days, each one a
-                // whole JSON document with pose trails in it — and a blocking
-                // pass on a cold morning is its own bug. It also has no end
-                // date: the console can strand a new truth today, so a
-                // run-once-at-version-N flag would be wrong by design. It is
-                // idempotent, so running it again is free and changes nothing.
-                Button {
-                    runTruthBackfill()
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Label("Recover ground truths", systemImage: "arrow.uturn.down")
-                        Text("Attach truths typed for a raw capture to the reading they belong to. Never overwrites a truth already on a reading.")
-                            .font(ForestixType.caption)
-                            .foregroundStyle(ForestixPalette.textSecondary)
-                    }
-                }
-                .disabled(truthBackfillRunning)
-                .accessibilityIdentifier("settings.recoverGroundTruths")
-                if let result = truthBackfillResult {
-                    // The corpus was just rewritten — say by how much, so the
-                    // cruiser can check it against their own backup. A silent
-                    // repair of research data is the wrong shape even when the
-                    // arithmetic is right.
-                    Text(result)
-                        .font(ForestixType.caption)
-                        .foregroundStyle(ForestixPalette.textSecondary)
-                        .accessibilityIdentifier("settings.recoverGroundTruthsResult")
-                }
-
+            Button { runTruthBackfill() } label: {
+                DeveloperSettingsLabel(title: "Recover ground truths", icon: "arrow.uturn.down",
+                                       detail: "Fills missing references from raw captures.")
+            }
+            .disabled(truthBackfillRunning)
+            .accessibilityIdentifier("settings.recoverGroundTruths")
+            if let result = truthBackfillResult {
+                developerResult(result).accessibilityIdentifier("settings.recoverGroundTruthsResult")
             }
         } header: {
-            Text("Developer & research")
+            ForestixSectionHeading(title: "Exports & recovery")
         }
+        .id(storeRefresh)
+    }
+
+    private func developerResult(_ message: String) -> some View {
+        Text(message).font(ForestixType.caption).foregroundStyle(ForestixPalette.textSecondary)
     }
 
     /// Classify the research log against the field log and hand the archive to
@@ -579,23 +480,19 @@ public struct SettingsScreen: View {
         }
     }
 
-    /// "N · X MB · Y GB free" summary for the raw-captures row. Free space is
-    /// shown here because a phone that runs out mid-plot stops recording, and
-    /// there is no recovering the trees already walked past.
-    ///
-    /// The count is READABLE bundles. When the folder holds bundles whose
-    /// manifest won't decode, the gap is called out here too ("N · 2 unreadable
-    /// · …") — that class used to be missing from this number with nothing on
-    /// screen to say so.
-    private var rawCaptureSummaryText: String {
+    /// Keep unreadable bundles and the available disk space visible before recording.
+    private var rawCaptureSummary: (text: String, needsAttention: Bool) {
         let inv = RawCaptureStore.inventory()
         let bytes = RawCaptureStore.totalSizeBytes()
         let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        var bits = ["\(inv.parsed)"]
+        let free = RawCaptureStore.freeSpaceBytes()
+        let isLow = free.map { $0 < RawCaptureStore.minimumFreeBytes } == true
+        var bits = [inv.parsed == 1 ? "1 capture" : "\(inv.parsed) captures"]
         if inv.unparseable > 0 { bits.append("\(inv.unparseable) unreadable") }
         bits.append(size)
-        bits.append(RawCaptureStore.freeSpaceText())
-        return bits.joined(separator: " · ")
+        bits.append(free.map { (isLow ? "Low storage: " : "") + ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) + " free" }
+                    ?? "Free space unknown")
+        return (bits.joined(separator: " · "), inv.unparseable > 0 || isLow)
     }
 
     // MARK: - 7. Clear developer data (gated)
@@ -606,8 +503,8 @@ public struct SettingsScreen: View {
     private var clearDeveloperDataSection: some View {
         if settings.developerMode {
             Section(
-                header: Text("Clear developer data"),
-                footer: Text("Clearing is permanent. Export first — the exported file is the only copy once these are cleared.")
+                header: ForestixSectionHeading(title: "Clear developer data"),
+                footer: Text("Deletion is permanent. Export a copy first.")
             ) {
                 Button(role: .destructive) {
                     isPresentingClearResearch = true
@@ -624,6 +521,7 @@ public struct SettingsScreen: View {
                 }
                 .accessibilityIdentifier("settings.clearLog")
             }
+            .listRowBackground(ForestixPalette.surface)
             .id(storeRefresh)
         }
     }
@@ -633,9 +531,10 @@ public struct SettingsScreen: View {
     // overlay controls sit behind a navigation row here rather than on the
     // main list. Ordinary field setup, so it sits ABOVE the developer group.
     private var advancedSection: some View {
-        Section(header: Text("Advanced")) {
+        Section(header: ForestixSectionHeading(title: "Advanced")) {
             NavigationLink {
                 Form { basemapSection }
+                    .forestixGroupedSurface()
                     .navigationTitle("Basemap tiles")
                     #if os(iOS)
                     .navigationBarTitleDisplayMode(.inline)
@@ -721,6 +620,33 @@ public struct SettingsScreen: View {
         } catch {
             resetError = "Reset failed: \(error.localizedDescription). Some data may remain; try again or reinstall the app."
         }
+    }
+}
+
+private struct DeveloperSettingsLabel: View {
+    let title: String
+    let icon: String
+    var detail: String? = nil
+    var caution = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        HStack(spacing: ForestixSpace.xs) {
+            Image(systemName: icon)
+                .frame(width: 22)
+                .foregroundStyle(isEnabled ? ForestixPalette.confidenceOk : ForestixPalette.textTertiary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: ForestixSpace.xxs) {
+                Text(title)
+                    .foregroundStyle(isEnabled ? ForestixPalette.textPrimary : ForestixPalette.textTertiary)
+                if let detail {
+                    Text(detail)
+                        .font(ForestixType.caption)
+                        .foregroundStyle(caution ? ForestixPalette.confidenceWarn : ForestixPalette.textSecondary)
+                }
+            }
+        }
+        .padding(.vertical, ForestixSpace.xxs)
     }
 }
 

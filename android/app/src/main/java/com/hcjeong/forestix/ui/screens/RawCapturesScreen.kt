@@ -8,13 +8,17 @@
 
 package com.hcjeong.forestix.ui.screens
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,11 +26,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Error
-import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -43,6 +49,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -58,27 +67,27 @@ import com.hcjeong.forestix.sensors.RawCaptureStore
 import com.hcjeong.forestix.sensors.RawCapturePresentation
 import com.hcjeong.forestix.sensors.RawCaptureExportAvailability
 import com.hcjeong.forestix.data.fieldstudy.FieldStudyExportApplication
-import com.hcjeong.forestix.ui.clickableNoRipple
+import com.hcjeong.forestix.ui.PreparedZip
+import com.hcjeong.forestix.ui.rememberZipDocumentSave
 import com.hcjeong.forestix.ui.screens.project.FormDivider
 import com.hcjeong.forestix.ui.screens.project.FormSection
-import com.hcjeong.forestix.ui.shareFile
 import com.hcjeong.forestix.ui.theme.Forestix
+import com.hcjeong.forestix.ui.theme.ForestixFormActionRow
 import com.hcjeong.forestix.ui.theme.ForestixSpace
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.sqrt
 
 private const val REL_TOL = 1e-3
 
-/// The ZIP holds every bundle, including ones the field log has moved on from.
-/// Byte-identical to the iOS sibling (RawCapturesScreen.corpusCompletenessNotice).
+/// Both ZIP choices retain the raw corpus even when Field Log has moved on.
 private const val CORPUS_COMPLETENESS_NOTICE =
-    "Raw ZIP contains every raw bundle, including retaken or deleted readings. " +
-        "Complete field-study ZIP also includes measurement UUIDs, reference observations, " +
-        "elapsed times, protocol snapshots, application results and an integrity audit."
+    "Raw ZIP includes every stored bundle, even for retaken or deleted readings. " +
+        "Complete field-study ZIP also includes IDs, references, timings, settings, results and an integrity audit."
 
 /// Minimum scored captures before the ranking table dares to crown a winner
 /// (shared with the replay engine so both platforms use the same floor).
@@ -151,6 +160,11 @@ fun RawCapturesScreen(nav: NavController) {
     // to be absent from the total, from every skip counter and from the sweep
     // footer — whose arithmetic still balanced. It is now counted.
     val inventory = remember(refresh) { RawCaptureStore.inventory(context) }
+    var heightTrackingCount by remember(refresh) { mutableIntStateOf(RawCaptureStore.heightTrackingCount(context)) }
+    androidx.compose.runtime.LaunchedEffect(env.fieldStudy) {
+        env.fieldStudy.awaitCaptureEvidence()
+        heightTrackingCount = RawCaptureStore.heightTrackingCount(context)
+    }
     val totalBytes = remember(refresh) { RawCaptureStore.totalSizeBytes(context) }
     // Free space next to the corpus size: the recorder refuses to start a
     // bundle below 2 GB, so the cruiser must be able to see the margin
@@ -159,6 +173,8 @@ fun RawCapturesScreen(nav: NavController) {
     val lowSpace = freeBytes < RawCaptureStore.MIN_FREE_BYTES
 
     var detailId by remember { mutableStateOf<String?>(null) }
+    var diagnosticsExpanded by remember { mutableStateOf(false) }
+    var maintenanceExpanded by remember { mutableStateOf(false) }
     var rerunSummary by remember { mutableStateOf<RerunSummary?>(null) }
     var rerunning by remember { mutableStateOf(false) }
     var sweepReport by remember { mutableStateOf<SweepReport?>(null) }
@@ -166,9 +182,8 @@ fun RawCapturesScreen(nav: NavController) {
     var sweepReportHeight by remember { mutableStateOf<SweepReport?>(null) }
     var sweepingHeight by remember { mutableStateOf(false) }
     var clearConfirm by remember { mutableStateOf(false) }
-    var exporting by remember { mutableStateOf(false) }
-    var exportError by remember { mutableStateOf<String?>(null) }
-    var exportNotice by remember { mutableStateOf<String?>(null) }
+    val zipSave=rememberZipDocumentSave()
+    val exporting=zipSave.busy
 
     // PREVIEW-THEN-COMMIT over the cruise diameters. Nothing here decides
     // anything — the rule, the tolerance and the skip reasons are
@@ -201,150 +216,113 @@ fun RawCapturesScreen(nav: NavController) {
                 .padding(ForestixSpace.md),
             verticalArrangement = Arrangement.spacedBy(ForestixSpace.md),
         ) {
-            // Summary + actions.
-            FormSection(
-                header = "Stored captures",
-                footer = "Raw depth + poses recorded on every DBH burst and Height " +
-                    "compute while “Record raw captures” is on. Re-run the current " +
-                    "estimators here against field ground truth.",
-            ) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Captures", style = type.body, color = colors.textPrimary,
-                        modifier = Modifier.weight(1f))
-                    Text(
-                        "${summaries.size} · ${formatBytes(totalBytes)}",
-                        style = type.body, color = colors.textSecondary,
-                    )
-                }
-                FormDivider()
+            FormSection(header = "Storage", rowSpacing = ForestixSpace.xs) {
+                SummaryLine("Readable captures", "${summaries.size}")
+                SummaryLine("On-device size", formatBytes(totalBytes))
+                if (heightTrackingCount > 0) SummaryLine("Height tracking traces", "$heightTrackingCount")
                 // Directories on disk minus manifests that parse. Anything
                 // here is a capture that EXISTS but appears in no list, no
                 // total and no sweep — the vanishing class.
-                SummaryLine(
-                    "Unreadable on disk",
-                    "${inventory.unparseable}",
-                    warn = inventory.unparseable > 0,
-                )
                 if (inventory.unparseable > 0) {
+                    SummaryLine("Unreadable captures", "${inventory.unparseable}", warn = true)
                     Text(
-                        "${inventory.unparseable} capture " +
-                            (if (inventory.unparseable == 1) "directory exists" else "directories exist") +
-                            " on disk but the manifest can't be read — those captures are in " +
-                            "NO count or comparison below. Export the ZIP before clearing.",
+                        "Missing or damaged manifests; excluded from reports and counts. Export the raw ZIP before clearing.",
                         style = type.caption, color = colors.confidenceWarn,
                     )
                 }
                 FormDivider()
                 SummaryLine(
                     "Free space",
-                    if (lowSpace) "${formatBytes(freeBytes)} — recording blocked"
+                    if (lowSpace) "${formatBytes(freeBytes)} · raw recording blocked"
                     else formatBytes(freeBytes),
                     warn = lowSpace,
                 )
-                FormDivider()
-                SettingsActionRowLocal(
-                    title = if (rerunning) "Re-running…" else "Re-run all (current estimators)",
-                    icon = Icons.Filled.Replay,
-                    enabled = summaries.isNotEmpty() && !rerunning,
-                    tint = colors.primary,
-                ) {
-                    rerunning = true
-                    scope.launch {
-                        val s = withContext(Dispatchers.Default) { runReRunAll(context) }
-                        rerunSummary = s
-                        rerunning = false
-                    }
-                }
-                FormDivider()
-                SettingsActionRowLocal(
-                    title = if (sweeping) "Comparing…" else "Compare algorithms (DBH)",
-                    icon = Icons.Filled.Replay,
-                    enabled = summaries.any { it.kind == "dbh" } && !sweeping,
-                    tint = colors.primary,
-                ) {
-                    sweeping = true
-                    scope.launch {
-                        val s = withContext(Dispatchers.Default) { runSweep(context) }
-                        sweepReport = s
-                        sweeping = false
-                    }
-                }
-                FormDivider()
-                SettingsActionRowLocal(
-                    title = if (sweepingHeight) "Comparing…" else "Compare algorithms (height)",
-                    icon = Icons.Filled.Replay,
-                    enabled = summaries.any { it.kind == "height" } && !sweepingHeight,
-                    tint = colors.primary,
-                ) {
-                    sweepingHeight = true
-                    scope.launch {
-                        val s = withContext(Dispatchers.Default) { runSweepHeight(context) }
-                        sweepReportHeight = s
-                        sweepingHeight = false
-                    }
-                }
-                FormDivider()
-                // WHAT THE ZIP IS, said where the ZIP is exported. The research
-                // CSV export splits itself against the field log; this one
-                // deliberately does not, because a complete capture archive is
-                // the thing worth having and a bundle whose reading was retaken
-                // is exactly what an accuracy study wants to see. Nothing is
-                // left out — so the honest notice is the inverse one: what is
-                // IN it that the field log no longer shows. Byte-identical to
-                // the iOS sibling.
-                Text(
-                    CORPUS_COMPLETENESS_NOTICE,
-                    style = type.caption, color = colors.textSecondary,
-                )
-                SettingsActionRowLocal(title=if(exporting)"Exporting…"else"Complete field-study ZIP",icon=Icons.Filled.IosShare,
-                    enabled=!exporting,tint=colors.primary){
-                    if(!env.fieldStudy.state.value.loaded)exportError="Field-study archive is still loading. Retry shortly."
-                    else{
-                        exporting=true;exportError=null;exportNotice=null
-                        scope.launch{try{
-                            val artifact=FieldStudyExportApplication.build(context,env)
-                            exportNotice=artifact.report.distanceWarning ?: "Exported ${artifact.report.measurementCount} attempts and ${artifact.report.rawBundleCount} raw bundles. Integrity issues: ${artifact.report.issues.size}. See audit.json."
-                            shareFile(context,FieldStudyExportApplication.uri(context,artifact),"application/zip")
-                        }catch(e:Exception){exportError=e.message?:"Export failed."}finally{exporting=false}}
-                    }
-                }
-                SettingsActionRowLocal(
-                    title = if (exporting) "Exporting…" else "Raw ZIP (sensor files only)",
-                    icon = Icons.Filled.IosShare,
-                    // Unreadable bundles are still on disk and still exportable
-                    // — the ZIP is the only way to get their bytes off the
-                    // phone, so it must not be greyed out when they are all
-                    // that is left.
-                    enabled = RawCaptureExportAvailability.canExportRaw(inventory,exporting),
-                    tint = colors.primary,
-                ) {
-                    exporting = true
-                    exportError = null;exportNotice = null
-                    scope.launch {
-                        // A failed export used to be a silent no-op — the
-                        // corpus looked exportable and simply never left the
-                        // phone. Now the reason is shown.
-                        val res = RawCaptureStore.exportZip(context)
-                        exporting = false
-                        val uri = res.uri
-                        if (uri != null) shareFile(context, uri, "application/zip")
-                        else exportError = res.error ?: "Export failed."
-                    }
-                }
-                FormDivider()
-                SettingsActionRowLocal(
-                    title = "Clear all",
-                    icon = Icons.Filled.Delete,
-                    enabled = (summaries.isNotEmpty() || inventory.unparseable > 0) && !exporting,
-                    tint = colors.confidenceBad,
-                ) { clearConfirm = true }
             }
 
-            exportNotice?.let{notice->Text(notice,style=type.caption,color=colors.textSecondary)}
+            RawActionsSection(header = "Export", footer = CORPUS_COMPLETENESS_NOTICE) {
+                RawActionRow(title = "Save complete field-study ZIP", icon = Icons.Filled.Download,
+                    enabled = !exporting) {
+                    zipSave.prepare {
+                        check(env.fieldStudy.state.value.loaded){"Field-study archive is still loading. Retry shortly."}
+                        val artifact=FieldStudyExportApplication.build(context,env)
+                        val details=artifact.report.distanceWarning ?: "${artifact.report.measurementCount} attempts and ${artifact.report.rawBundleCount} raw bundles. Integrity issues: ${artifact.report.issues.size}. See audit.json."
+                        PreparedZip(artifact.file,"forestix-field-study.zip",details)
+                    }
+                }
+                FormDivider(startIndent = ForestixSpace.md)
+                RawActionRow(
+                    title = "Save raw ZIP (sensor files only)",
+                    icon = Icons.Filled.Download,
+                    // Unreadable bundles still count here: this is the only
+                    // way to get their bytes off the phone.
+                    enabled = RawCaptureExportAvailability.canExportRaw(inventory,exporting,heightTrackingCount),
+                ) {
+                    zipSave.prepare {
+                        env.fieldStudy.awaitCaptureEvidence()
+                        val res = RawCaptureStore.exportZip(context)
+                        val zip=res.file?:throw IOException(res.error?:"Raw archive unavailable.")
+                        PreparedZip(zip,zip.name)
+                    }
+                }
+                if (zipSave.hasLastZip) {
+                    FormDivider(startIndent = ForestixSpace.md)
+                    RawActionRow(title = "Save last ZIP", icon = Icons.Filled.Download,
+                        enabled = !exporting, onClick = zipSave::saveLastZip)
+                }
+                listOfNotNull(zipSave.activityLabel, zipSave.notice, zipSave.details).forEach {
+                    Text(it, style = type.caption, color = colors.textSecondary,
+                        modifier = Modifier.padding(horizontal = ForestixSpace.md, vertical = ForestixSpace.xxs))
+                }
+            }
+
+            RawActionsSection {
+                RawDisclosureRow("Diagnostics", diagnosticsExpanded) { diagnosticsExpanded = !diagnosticsExpanded }
+                if (diagnosticsExpanded) {
+                    FormDivider(startIndent = ForestixSpace.md)
+                    RawActionRow(
+                        title = if (rerunning) "Replaying captures…" else "Replay all captures",
+                        icon = Icons.Filled.Replay,
+                        enabled = summaries.isNotEmpty() && !rerunning,
+                    ) {
+                        rerunning = true
+                        scope.launch {
+                            val s = withContext(Dispatchers.Default) { runReRunAll(context) }
+                            rerunSummary = s
+                            rerunning = false
+                        }
+                    }
+                    FormDivider(startIndent = ForestixSpace.md)
+                    RawActionRow(
+                        title = if (sweeping) "Comparing…" else "Compare algorithms (DBH)",
+                        icon = Icons.Filled.Replay,
+                        enabled = summaries.any { it.kind == "dbh" } && !sweeping,
+                    ) {
+                        sweeping = true
+                        scope.launch {
+                            val s = withContext(Dispatchers.Default) { runSweep(context) }
+                            sweepReport = s
+                            sweeping = false
+                        }
+                    }
+                    FormDivider(startIndent = ForestixSpace.md)
+                    RawActionRow(
+                        title = if (sweepingHeight) "Comparing…" else "Compare algorithms (height)",
+                        icon = Icons.Filled.Replay,
+                        enabled = summaries.any { it.kind == "height" } && !sweepingHeight,
+                    ) {
+                        sweepingHeight = true
+                        scope.launch {
+                            val s = withContext(Dispatchers.Default) { runSweepHeight(context) }
+                            sweepReportHeight = s
+                            sweepingHeight = false
+                        }
+                    }
+                }
+            }
 
             // Re-run-all error summary.
-            rerunSummary?.let { s ->
-                FormSection(header = "Re-run summary") {
+            if (diagnosticsExpanded) rerunSummary?.let { s ->
+                FormSection(header = "Replay summary") {
                     SummaryLine("Bundles replayed", "${s.replayed}/${s.total}")
                     SummaryLine("Changed vs live", "${s.changedVsLive}")
                     SummaryLine("With ground truth", "${s.withTruth}")
@@ -355,6 +333,11 @@ fun RawCapturesScreen(nav: NavController) {
                 }
             }
 
+            if (diagnosticsExpanded) {
+                sweepReport?.let { SweepView(it) }
+                sweepReportHeight?.let { SweepView(it) }
+            }
+
             // RECOMPUTE DIAMETERS — preview, then commit. It lives in this
             // console because that is where the evidence is: a tree only HAS a
             // bundle when raw capture was on, and this rewrites measured field
@@ -362,40 +345,50 @@ fun RawCapturesScreen(nav: NavController) {
             // move and every per-tree before/after are on screen BEFORE the
             // confirm, because "47 diameters changed" is a thing the cruiser
             // should get to read before it happens rather than after.
-            FormSection(
-                header = "Estimator epoch ${DBHEstimator.ESTIMATOR_EPOCH}",
-                footer = DBHEpochRecompute.EXPLANATION,
-            ) {
-                SettingsActionRowLocal(
-                    title = if (recomputePlanning) "Checking…" else "Check stored diameters",
-                    icon = Icons.Filled.Replay,
-                    enabled = !recomputePlanning,
-                    tint = colors.primary,
-                ) {
-                    recomputePlanning = true
-                    recomputeResult = null
-                    scope.launch {
-                        // Read the trees off the store first, then replay the
-                        // depth bundles — the second is the slow half and it
-                        // touches no repository.
-                        val projects = DBHEpochRecompute.loadProjects(
-                            env.projectRepository, env.plotRepository, env.treeRepository)
-                        val bundles = DBHEpochRecompute.indexBundles(context)
-                        var merged = DBHEpochRecompute.Plan()
-                        for (p in projects) {
-                            merged = merged.merged(DBHEpochRecompute.plan(bundles, p))
+            RawActionsSection {
+                RawDisclosureRow("Maintenance", maintenanceExpanded) { maintenanceExpanded = !maintenanceExpanded }
+                if (maintenanceExpanded) {
+                    FormDivider(startIndent = ForestixSpace.md)
+                    RawActionRow(
+                        title = if (recomputePlanning) "Checking diameters…" else "Check stored diameters",
+                        icon = Icons.Filled.Replay,
+                        enabled = !recomputePlanning,
+                    ) {
+                        recomputePlanning = true
+                        recomputeResult = null
+                        scope.launch {
+                            // Read the trees off the store first, then replay the
+                            // depth bundles — the second is the slow half and it
+                            // touches no repository.
+                            val projects = DBHEpochRecompute.loadProjects(
+                                env.projectRepository, env.plotRepository, env.treeRepository)
+                            val bundles = DBHEpochRecompute.indexBundles(context)
+                            var merged = DBHEpochRecompute.Plan()
+                            for (p in projects) {
+                                merged = merged.merged(DBHEpochRecompute.plan(bundles, p))
+                            }
+                            recomputePlan = merged
+                            recomputePlanning = false
                         }
-                        recomputePlan = merged
-                        recomputePlanning = false
                     }
-                }
-                recomputeResult?.let {
-                    FormDivider()
-                    Text(it, style = type.caption, color = colors.textSecondary)
+                    Text("Estimator epoch ${DBHEstimator.ESTIMATOR_EPOCH} · ${DBHEpochRecompute.EXPLANATION}",
+                        style = type.caption, color = colors.textSecondary,
+                        modifier = Modifier.padding(horizontal = ForestixSpace.md, vertical = ForestixSpace.xs))
+                    recomputeResult?.let {
+                        Text(it, style = type.caption, color = colors.textSecondary,
+                            modifier = Modifier.padding(horizontal = ForestixSpace.md, vertical = ForestixSpace.xs))
+                    }
+                    FormDivider(startIndent = ForestixSpace.md)
+                    RawActionRow(
+                        title = "Clear all raw captures",
+                        icon = Icons.Filled.Delete,
+                        enabled = RawCaptureExportAvailability.canExportRaw(inventory,exporting,heightTrackingCount),
+                        destructive = true,
+                    ) { clearConfirm = true }
                 }
             }
 
-            recomputePlan?.let { plan ->
+            if (maintenanceExpanded) recomputePlan?.let { plan ->
                 FormSection(
                     header = "What would change",
                     footer = "${plan.treesSeen} trees checked · ${plan.skips.size} left alone.",
@@ -420,11 +413,10 @@ fun RawCapturesScreen(nav: NavController) {
                             )
                         }
                         FormDivider()
-                        SettingsActionRowLocal(
+                        ForestixFormActionRow(
                             title = "Rewrite ${plan.changes.size} diameters",
                             icon = Icons.Filled.Replay,
-                            enabled = true,
-                            tint = colors.confidenceBad,
+                            destructive = true,
                         ) { recomputeConfirming = true }
                     }
                 }
@@ -456,31 +448,19 @@ fun RawCapturesScreen(nav: NavController) {
                 }
             }
 
-            // Algorithm sweep: ranked table + per-capture value-vs-truth.
-            sweepReport?.let { rep -> SweepView(rep) }
-            sweepReportHeight?.let { rep -> SweepView(rep) }
-
             // The list.
-            if (summaries.isEmpty()) {
-                // "No captures yet" would be a lie while unreadable bundles
-                // sit on disk — the count above already says how many.
-                Text(
-                    if (inventory.unparseable > 0) {
-                        "No READABLE captures. ${inventory.unparseable} bundle" +
-                            (if (inventory.unparseable == 1) " is" else "s are") +
-                            " on disk but cannot be parsed — export the ZIP to keep the bytes."
-                    } else {
-                        "No captures yet. Turn on Settings › Developer › Record raw captures, " +
-                            "then measure a tree."
-                    },
-                    style = type.caption,
-                    color = if (inventory.unparseable > 0) colors.confidenceWarn else colors.textSecondary,
-                    modifier = Modifier.padding(horizontal = ForestixSpace.xs),
-                )
-            } else {
-                FormSection(header = "Captures") {
+            RawActionsSection(header = "Captures") {
+                if (summaries.isEmpty()) {
+                    Text(
+                        if (inventory.unparseable > 0) "No readable captures. Export the raw ZIP to keep those files."
+                        else "No captures yet. Turn on “Record raw captures” and measure a tree.",
+                        style = type.body,
+                        color = if (inventory.unparseable > 0) colors.confidenceWarn else colors.textSecondary,
+                        modifier = Modifier.padding(ForestixSpace.md),
+                    )
+                } else {
                     summaries.forEachIndexed { i, s ->
-                        if (i > 0) FormDivider()
+                        if (i > 0) FormDivider(startIndent = ForestixSpace.md)
                         CaptureRow(s) { detailId = s.id }
                     }
                 }
@@ -490,12 +470,12 @@ fun RawCapturesScreen(nav: NavController) {
         }
     }
 
-    exportError?.let { msg ->
+    zipSave.error?.let { msg ->
         AlertDialog(
-            onDismissRequest = { exportError = null },
-            title = { Text("Export failed") },
+            onDismissRequest = zipSave::dismissError,
+            title = { Text("ZIP not saved") },
             text = { Text(msg) },
-            confirmButton = { TextButton(onClick = { exportError = null }) { Text("OK") } },
+            confirmButton = { TextButton(onClick = zipSave::dismissError) { Text("OK") } },
         )
     }
 
@@ -533,15 +513,18 @@ fun RawCapturesScreen(nav: NavController) {
         AlertDialog(
             onDismissRequest = { clearConfirm = false },
             title = { Text("Clear all raw captures?") },
-            text = { Text("Deletes every stored bundle (depth, poses, images). This cannot be undone.") },
+            text = { Text("Deletes all raw bundles and height tracking traces. This cannot be undone.") },
             confirmButton = {
                 TextButton(onClick = {
                     clearConfirm = false
-                    RawCaptureStore.clearAll(context)
-                    rerunSummary = null
-                    sweepReport = null
-                    sweepReportHeight = null
-                    refresh++
+                    scope.launch {
+                        env.fieldStudy.awaitCaptureEvidence()
+                        RawCaptureStore.clearAll(context)
+                        rerunSummary = null
+                        sweepReport = null
+                        sweepReportHeight = null
+                        refresh++
+                    }
                 }) { Text("Delete all", color = colors.confidenceBad) }
             },
             dismissButton = { TextButton(onClick = { clearConfirm = false }) { Text("Cancel") } },
@@ -554,26 +537,31 @@ private fun CaptureRow(s: RawCaptureStore.Summary, onClick: () -> Unit) {
     val colors = Forestix.colors
     val type = Forestix.type
     Row(
-        Modifier.fillMaxWidth().clickableNoRipple(onClick),
+        Modifier.fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = ForestixSpace.md, vertical = ForestixSpace.xs),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs),
     ) {
-        SelfCheckBadge(s.selfCheckStatus)
         Column(Modifier.weight(1f)) {
             val head = buildString {
-                append(s.kind.uppercase(Locale.US))
-                s.liveValue?.let { append("  ").append(fmt(it)).append(" ").append(s.unit) }
-                    ?: append(" · No valid measurement")
-                s.treeNumber?.let { append("  · Tree ").append(it) }
+                append(if (s.kind == "height") "Height" else s.kind.uppercase(Locale.US))
+                s.treeNumber?.let { append(" · Tree ").append(it) }
             }
-            Text(head, style = type.body, color = colors.textPrimary)
+            val reading = s.liveValue?.let { "${fmt(it)} ${s.unit}" } ?: "No valid measurement"
+            Text("$head · $reading", style = type.bodyBold, color = colors.textPrimary)
             val sub = buildString {
                 append(shortDate(s.createdAt))
                 append(" · ").append(s.mode)
                 s.tier?.let { append(" · ").append(it) }
-                s.truthValue?.let { append(" · truth ").append(fmt(it)).append(" ").append(s.unit) }
+                s.truthValue?.let { append(" · Reference ").append(fmt(it)).append(" ").append(s.unit) }
             }
-            Text(sub, style = type.caption, color = colors.textSecondary, fontFamily = FontFamily.Monospace)
+            Text(sub, style = type.caption, color = colors.textSecondary)
+        }
+        if (s.selfCheckStatus == "fail") {
+            Icon(Icons.Filled.Error, contentDescription = "Replay check failed",
+                tint = colors.confidenceBad, modifier = Modifier.size(18.dp))
         }
         Icon(
             Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
@@ -583,54 +571,47 @@ private fun CaptureRow(s: RawCaptureStore.Summary, onClick: () -> Unit) {
 }
 
 @Composable
-private fun SelfCheckBadge(status: String?) {
-    val colors = Forestix.colors
-    when (status) {
-        "pass" -> Icon(Icons.Filled.CheckCircle, contentDescription = "self-check pass",
-            tint = colors.confidenceOk, modifier = Modifier.size(18.dp))
-        "fail" -> Icon(Icons.Filled.Error, contentDescription = "self-check fail",
-            tint = colors.confidenceBad, modifier = Modifier.size(18.dp))
-        else -> Icon(Icons.Filled.Error, contentDescription = "self-check unknown",
-            tint = colors.textTertiary, modifier = Modifier.size(18.dp))
-    }
-}
-
-@Composable
 private fun SummaryLine(label: String, value: String, warn: Boolean = false) {
     val colors = Forestix.colors
     val type = Forestix.type
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs)) {
         Text(label, style = type.body, color = colors.textPrimary, modifier = Modifier.weight(1f))
         Text(
             value, style = type.body,
             color = if (warn) colors.confidenceWarn else colors.textSecondary,
-            fontFamily = FontFamily.Monospace,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f),
         )
     }
 }
 
-/// Local copy of the Settings action-row idiom (icon + tinted label) so this
-/// screen doesn't depend on SettingsScreen's private one.
 @Composable
-private fun SettingsActionRowLocal(
+private fun RawActionsSection(
+    header: String? = null,
+    footer: String? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) = FormSection(header = header, footer = footer, contentPadding = PaddingValues(0.dp),
+    rowSpacing = 0.dp, content = content)
+
+/** Raw lists use the same action buttons as Settings and Map Settings. */
+@Composable
+private fun RawActionRow(
     title: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
-    enabled: Boolean,
-    tint: androidx.compose.ui.graphics.Color,
+    enabled: Boolean = true,
+    destructive: Boolean = false,
     onClick: () -> Unit,
-) {
-    val colors = Forestix.colors
-    val type = Forestix.type
-    val actualTint = if (enabled) tint else colors.textTertiary
-    Row(
-        Modifier.fillMaxWidth().clickableNoRipple { if (enabled) onClick() },
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs),
-    ) {
-        Icon(icon, contentDescription = null, tint = actualTint, modifier = Modifier.size(18.dp))
-        Text(title, style = type.body, color = actualTint)
-    }
-}
+) = ForestixFormActionRow(title, icon, enabled = enabled, destructive = destructive,
+    horizontalPadding = ForestixSpace.md, onClick = onClick)
+
+@Composable
+private fun RawDisclosureRow(title: String, expanded: Boolean, onClick: () -> Unit) =
+    ForestixFormActionRow(
+        title, if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+        modifier = Modifier.semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
+        horizontalPadding = ForestixSpace.md, onClick = onClick,
+    )
 
 // MARK: - Detail
 
@@ -655,6 +636,7 @@ private fun RawCaptureDetail(
     // truth without saying what it did.
     var truthStatus by remember(id) { mutableStateOf<String?>(null) }
     var clearTruthConfirm by remember(id) { mutableStateOf(false) }
+    var informationExpanded by remember(id) { mutableStateOf(false) }
 
     ForestixScaffold(nav, title = "Capture detail") { padding ->
         Column(
@@ -666,32 +648,19 @@ private fun RawCaptureDetail(
             verticalArrangement = Arrangement.spacedBy(ForestixSpace.md),
         ) {
             if (data == null) {
-                Text("Bundle unavailable.", style = type.body, color = colors.textSecondary)
-                SettingsActionRowLocal("Back", Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    enabled = true, tint = colors.primary) { onBack() }
+                FormSection {
+                    Text("Capture unavailable.", style = type.body, color = colors.textSecondary)
+                }
+                RawActionsSection {
+                    RawActionRow("Back to captures", Icons.AutoMirrored.Filled.ArrowBack, onClick = onBack)
+                }
                 return@Column
             }
 
-            FormSection(header = "${data.kind.uppercase(Locale.US)} · ${data.unit}") {
-                SummaryLine("Recorded", shortDate(data.createdAt))
-                SummaryLine("Device", data.device)
-                SummaryLine("Mode", data.mode)
-                data.treeNumber?.let { SummaryLine("Tree", "$it") }
-                data.frameCount?.let {
-                    // A thin burst (dusk / canopy / tracking loss) is recorded
-                    // rather than dropped — make the count visible so it can
-                    // be weighed in analysis. Height bundles carry 0–2 aim
-                    // frames; a chained height that lost the recorder arm
-                    // shows up here as 0.
-                    if (data.kind == "height") SummaryLine("Aim depth frames", "$it", warn = it < 2)
-                    else SummaryLine("Depth frames", "$it", warn = it < 5)
-                }
-                SummaryLine("Self-check", data.selfStatus ?: "—")
-                SummaryLine("Fit tier OK (record time)", if (data.tierOk) "yes" else "no")
-                SummaryLine("Operator accepted", if (data.operatorAccepted) "yes" else "no")
-            }
-
-            FormSection(header = "Original vs re-run vs truth") {
+            FormSection(header = "Results (${data.unit})", rowSpacing = ForestixSpace.xs) {
+                val kind = if (data.kind == "height") "Height" else data.kind.uppercase(Locale.US)
+                SummaryLine("Measurement", data.treeNumber?.let { "$kind · Tree $it" } ?: kind)
+                FormDivider()
                 SummaryLine(if(data.usesExactEvidence)"Displayed measurement"else"Legacy recorded result",
                     data.liveValue?.let { "${fmt(it)} ${data.unit}" } ?: "No valid measurement")
                 if(data.usesExactEvidence)SummaryLine("Canonical fit (separate)",data.canonicalValue?.let{"${fmt(it)} ${data.unit}"}?:"—")
@@ -735,9 +704,7 @@ private fun RawCaptureDetail(
             val consoleUnit = TruthInput.defaultUnit(consoleQuantity, imperial = false)
             if(settings.developerMode&&data.allowsTruth)FormSection(
                 header = "Ground truth (${data.unit})",
-                footer = "Persists into the bundle manifest; used as the reference in " +
-                    "Re-run comparisons. Blank or unreadable input is never saved — " +
-                    "use Clear to remove a stored value.",
+                footer = "Used as the replay reference. Blank or invalid input leaves the saved value unchanged.",
             ) {
                 Row(
                     Modifier.fillMaxWidth(),
@@ -806,11 +773,10 @@ private fun RawCaptureDetail(
                 }
                 // Clearing a stored truth is EXPLICIT.
                 if (data.truthValue != null) {
-                    SettingsActionRowLocal(
+                    ForestixFormActionRow(
                         title = "Clear stored truth",
                         icon = Icons.Filled.Delete,
-                        enabled = true,
-                        tint = colors.confidenceBad,
+                        destructive = true,
                     ) { clearTruthConfirm = true }
                 }
                 truthStatus?.let { st ->
@@ -818,10 +784,33 @@ private fun RawCaptureDetail(
                 }
             }
 
-            SettingsActionRowLocal("Re-run this capture", Icons.Filled.Replay,
-                enabled = true, tint = colors.primary) { reloadKey++ }
-            SettingsActionRowLocal("Back to list", Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                enabled = true, tint = colors.primary) { onBack() }
+            RawActionsSection(header = "Replay") {
+                RawActionRow("Replay this capture", Icons.Filled.Replay) { reloadKey++ }
+            }
+
+            RawActionsSection {
+                RawDisclosureRow("Capture information", informationExpanded) { informationExpanded = !informationExpanded }
+                if (informationExpanded) {
+                    FormDivider(startIndent = ForestixSpace.md)
+                    Column(Modifier.padding(ForestixSpace.md), verticalArrangement = Arrangement.spacedBy(ForestixSpace.xs)) {
+                        SummaryLine("Recorded", shortDate(data.createdAt))
+                        SummaryLine("Device", data.device)
+                        SummaryLine("Mode", data.mode)
+                        data.frameCount?.let {
+                            // Keep visible the thin bursts saved in dusk/canopy or while tracking is lost.
+                            if (data.kind == "height") SummaryLine("Aim depth frames", "$it", warn = it < 2)
+                            else SummaryLine("Depth frames", "$it", warn = it < 5)
+                        }
+                        SummaryLine("Self-check", data.selfStatus ?: "—")
+                        SummaryLine("Fit tier OK (at capture)", if (data.tierOk) "Yes" else "No")
+                        SummaryLine("Operator accepted", if (data.operatorAccepted) "Yes" else "No")
+                    }
+                }
+            }
+
+            RawActionsSection {
+                RawActionRow("Back to captures", Icons.AutoMirrored.Filled.ArrowBack, onClick = onBack)
+            }
 
             Spacer(Modifier.height(ForestixSpace.lg))
         }

@@ -11,6 +11,8 @@
 
 package com.hcjeong.forestix.ui
 
+import com.hcjeong.forestix.data.MeasureKind
+import com.hcjeong.forestix.data.QuickMeasureEntry
 import com.hcjeong.forestix.data.fieldstudy.FieldStudyTarget
 import com.hcjeong.forestix.data.fieldstudy.FieldUIFlowClock
 
@@ -53,7 +55,18 @@ object PendingTreeNumber {
         val fieldTargetLocked: Boolean = false,
         val uiFlow:FieldUIFlowClock? = null,
         val fieldScope:com.hcjeong.forestix.data.fieldstudy.FieldMeasurementScope? = null,
+        // Prefilled only for a replaced Quick reading of the same kind.
+        // Keep these as drafts, not Save-time fallbacks: an explicit clear must stick.
+        val initialNote: String? = null,
+        val initialDamageCodes: List<String> = emptyList(),
     )
+
+    internal fun withQuickRemeasureDraft(lock: Lock, kind: MeasureKind, siblings: List<QuickMeasureEntry>): Lock {
+        val old = if (lock.replaceExisting && lock.number != null) siblings.firstOrNull {
+            it.kind == kind && it.treeNumber == lock.number && it.plotID == lock.plotID
+        } else null
+        return lock.copy(initialNote = old?.note, initialDamageCodes = old?.damageCodes?.toList().orEmpty())
+    }
 
     @Volatile
     private var lock: Lock? = null

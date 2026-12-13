@@ -333,6 +333,8 @@ public struct DBHScanScreen: View {
                 allowsFieldTargetSelection: Bool = true,
                 onSelectFieldTarget: ((String) async throws -> Void)? = nil,
                 initialSpeciesCode: String? = nil,
+                initialDamageCodes: [String] = [],
+                initialNote: String = "",
                 onEditPlot: (() -> Void)? = nil,
                 ownsCamera: Bool = true, sharedRaycaster: ARCenterRaycaster? = nil,
                 stationBusy: Bool = false, stationControls: (() -> AnyView)? = nil) {
@@ -345,6 +347,8 @@ public struct DBHScanScreen: View {
         // so the details chip already reads the species the cruiser picked at
         // the tree instead of asking for it a second time.
         _metaSpecies = State(initialValue: initialSpeciesCode)
+        _metaDamage = State(initialValue: initialDamageCodes)
+        _metaNote = State(initialValue: initialNote)
         self.onResult = onResult
         self.onAccept = onAccept
         self.cruisePlotInfo = cruisePlotInfo

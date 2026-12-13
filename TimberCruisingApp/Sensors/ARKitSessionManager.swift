@@ -33,6 +33,7 @@ import Foundation
 import CoreVideo
 import Combine
 import simd
+import Common
 
 #if canImport(ARKit) && os(iOS)
 import ARKit
@@ -214,6 +215,51 @@ public enum TrackingStatus: Sendable, Equatable {
     case notAvailable
     case limited
     case normal
+}
+
+/// One height shutter frame. Angle and marker use the same world ray;
+/// neither requires a depth return from the sky behind a treetop.
+public struct HeightReticleSighting: Sendable {
+    public let timestamp: TimeInterval
+    public let cameraPoseWorld: simd_float4x4
+    public let position: SIMD3<Float>
+    public let trackedTrunk: SIMD3<Float>?
+    public let elevationRad: Float
+    public let depth: ARDepthFrame?
+    public let jpeg: RawCameraJPEG?
+    private let direction: SIMD3<Float>
+
+    public init?(timestamp: TimeInterval, cameraPoseWorld: simd_float4x4,
+                 imagePixel: SIMD2<Double>, intrinsics: simd_float3x3,
+                 trackedTrunk: SIMD3<Float>? = nil, depth: ARDepthFrame? = nil,
+                 jpeg: RawCameraJPEG? = nil) {
+        let fx = Double(intrinsics.columns.0.x), fy = Double(intrinsics.columns.1.y)
+        let cx = Double(intrinsics.columns.2.x), cy = Double(intrinsics.columns.2.y)
+        guard timestamp.isFinite, fx.isFinite, fy.isFinite, fx > 0, fy > 0,
+              cx.isFinite, cy.isFinite, imagePixel.x.isFinite, imagePixel.y.isFinite else { return nil }
+        // Native image pixels are y-down; the AR camera is y-up looking along -Z.
+        // w=0 excludes camera translation from the camera-to-world rotation.
+        let ray = cameraPoseWorld * SIMD4(Float((imagePixel.x - cx) / fx),
+                                          Float((cy - imagePixel.y) / fy), -1, 0)
+        let translation = cameraPoseWorld.columns.3
+        let position = SIMD3(translation.x, translation.y, translation.z)
+        let horizontal = hypot(ray.x, ray.z)
+        guard ray.y.isFinite, horizontal.isFinite, horizontal > 0 || ray.y != 0,
+              position.x.isFinite, position.y.isFinite, position.z.isFinite else { return nil }
+        self.timestamp = timestamp; self.cameraPoseWorld = cameraPoseWorld
+        self.position = position; self.trackedTrunk = trackedTrunk
+        self.elevationRad = atan2(ray.y, horizontal)
+        self.direction = SIMD3(ray.x, ray.y, ray.z)
+        self.depth = depth; self.jpeg = jpeg
+    }
+
+    public func markerAtHorizontalDistance(_ metres: Float) -> SIMD3<Float>? {
+        let horizontal = hypot(direction.x, direction.z)
+        let length = hypot(horizontal, direction.y)
+        guard metres.isFinite, metres >= 0, horizontal >= 1e-4 * length else { return nil }
+        let point = position + direction * (metres / horizontal)
+        return point.x.isFinite && point.y.isFinite && point.z.isFinite ? point : nil
+    }
 }
 
 // MARK: - Session manager
@@ -822,6 +868,44 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
         return Self.pairedDBHSnapshot(frame: frame, depth: depth)
     }
 
+    /// Read the camera pose, viewport projection and trunk from one fresh frame.
+    /// Raw evidence, when requested, is copied from that frame only.
+    public func captureHeightReticleSighting(anchorID: UUID?, recordEvidence: Bool) -> HeightReticleSighting? {
+        guard hasLiveFrame, let frame = session.currentFrame,
+              Self.mapTrackingState(frame.camera.trackingState) != .notAvailable,
+              !Self.isRelocalizingState(frame.camera.trackingState),
+              HeightSampleFreshness.isRecent(ageSeconds: ProcessInfo.processInfo.systemUptime - frame.timestamp)
+        else { return nil }
+        let trackedTrunk: SIMD3<Float>?
+        if let anchorID {
+            // Preserve the standing reference's existing tracked-anchor requirement.
+            guard case .normal = frame.camera.trackingState,
+                  let anchor = frame.anchors.first(where: { $0.identifier == anchorID }) else { return nil }
+            let t = anchor.transform.columns.3
+            guard t.x.isFinite, t.y.isFinite, t.z.isFinite else { return nil }
+            trackedTrunk = SIMD3(t.x, t.y, t.z)
+        } else {
+            trackedTrunk = nil
+        }
+        let vp = viewport.withLock { $0 }
+        let buffer = frame.capturedImage
+        guard let mapping = Self.viewMapping(frame: frame, viewportSize: vp.size, orientation: vp.orientation,
+                  depthWidth: CVPixelBufferGetWidth(buffer), depthHeight: CVPixelBufferGetHeight(buffer))
+        else { return nil }
+        let pixel = mapping.viewToDepth(x: Double(vp.size.width / 2), y: Double(vp.size.height / 2))
+        let depth: ARDepthFrame?
+        if !recordEvidence { depth = nil }
+        else if let cached = latestDepthFrame, cached.timestamp == frame.timestamp, cached.viewportRevision == vp.revision {
+            depth = cached
+        } else {
+            depth = Self.convert(frame: frame, viewportSize: vp.size, orientation: vp.orientation, viewportRevision: vp.revision)
+        }
+        let jpeg = recordEvidence ? Self.jpegSnapshot(of: frame, quality: 0.8, viewToImage: mapping.flattened) : nil
+        guard vp.revision == currentViewportRevision else { return nil }
+        return HeightReticleSighting(timestamp: frame.timestamp, cameraPoseWorld: frame.camera.transform,
+            imagePixel: pixel, intrinsics: frame.camera.intrinsics, trackedTrunk: trackedTrunk, depth: depth, jpeg: jpeg)
+    }
+
     private static func pairedDBHSnapshot(frame: ARFrame, depth: ARDepthFrame) -> DBHCameraSnapshot? {
         let buffer = frame.capturedImage, k = frame.camera.intrinsics
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
@@ -845,6 +929,10 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
         // a photograph of wherever the cruiser was standing before the
         // pause, and it would be filed as this capture's reference RGB.
         guard hasLiveFrame,let frame = session.currentFrame else { return nil }
+        return Self.jpegSnapshot(of: frame, quality: quality)
+    }
+
+    private static func jpegSnapshot(of frame: ARFrame, quality: Double, viewToImage: [Double]? = nil) -> RawCameraJPEG? {
         let pixelBuffer = frame.capturedImage
         let ci = CIImage(cvPixelBuffer: pixelBuffer)
         let qualityKey = CIImageRepresentationOption(
@@ -858,7 +946,7 @@ public final class ARKitSessionManager: NSObject, ObservableObject, ARSessionDel
             width: CVPixelBufferGetWidth(pixelBuffer),height: CVPixelBufferGetHeight(pixelBuffer),
             cameraFrameSeconds: frame.timestamp,imageSensorSeconds: nil,timeSource: "ar_frame_image_association",
             intrinsics: (0..<3).flatMap { c in (0..<3).map { r in Double(k[c,r]) } },
-            cameraPose: RawCaptureMatrix.flat(frame.camera.transform),viewToImage: nil,coordinateSpace: "camera_pixels_native",
+            cameraPose: RawCaptureMatrix.flat(frame.camera.transform),viewToImage: viewToImage,coordinateSpace: "camera_pixels_native",
             sourceFrameId: "ar_frame_time_bits:"+String(frame.timestamp.bitPattern,radix: 16)))
     }
 
@@ -1151,6 +1239,7 @@ public final class ARKitSessionManager: ObservableObject {
     public func currentCameraInputSnapshot() -> RawCameraInput? { nil }
     public func captureLiveDBHSnapshot(after lastSubmitted: TimeInterval?) -> DBHCameraSnapshot? { nil }
     public func captureDBHSnapshot(requireSceneDepth: Bool = false) -> DBHCameraSnapshot? { nil }
+    public func captureHeightReticleSighting(anchorID: UUID?, recordEvidence: Bool) -> HeightReticleSighting? { nil }
     public func currentCameraImageJPEG(quality: Double = 0.8) -> Data? { nil }
     public func currentCameraImageJPEGSnapshot(quality: Double = 0.8) -> RawCameraJPEG? { nil }
     public var trackingStayedNormal: Bool { false }

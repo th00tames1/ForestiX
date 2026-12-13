@@ -167,7 +167,8 @@ public struct MapHomeScreen: View {
     @State private var inspectingRow: MapDetailTarget?
     /// A "measure again" raised inside that sheet, held until the sheet is
     /// actually gone. nil = none pending.
-    @State private var pendingRescanTree: Int?
+    @State private var pendingRescan: FieldLogRescan?
+    @State private var mapRescan: ReadyMapRescan?
     /// Chooser row picked — launched from the sheet's onDismiss so the
     /// fullScreenCover doesn't fight the sheet dismissal animation.
     @State private var pendingChoice: MeasureChoice?
@@ -203,6 +204,8 @@ public struct MapHomeScreen: View {
     @State var plotMenuPlotID: UUID?
     @State var confirmingPlotRemovalID: UUID?
     @State private var pendingTreeNumber: Int?
+    @State private var pendingQuickTree: QuickTreeKey?
+    @State private var pendingQuickTreeIsExisting = false
     /// The name and species the cruiser typed above the chooser's Full
     /// measurement row, carried into the reading the scan writes. Both nil
     /// for a flow that never went through the chooser's tree rows.
@@ -219,7 +222,7 @@ public struct MapHomeScreen: View {
     /// Peek-card scoping — "Measure this tree" opens the chooser locked
     /// to that pin's tree number instead of the next free one. Cleared
     /// whenever the chooser dismisses so the plain (+) stays unscoped.
-    @State private var chooserTreeOverride: Int?
+    @State private var chooserTreeOverride: QuickTreeKey?
     /// The chooser's tree-name field and species control, live while the
     /// sheet is up. Seeded on every presentation from the log (see
     /// `suggestedTreeName`) and read into the pending slots when a tree row
@@ -514,14 +517,19 @@ public struct MapHomeScreen: View {
         let rowID: String
         var id: String { rowID }
     }
+    private struct ReadyMapRescan: Identifiable {
+        let request: FieldLogRescan
+        let target: FieldStudyTarget?
+        var id: UUID { request.id }
+    }
 
     /// Payload for the far-GPS confirmation alert. The distance is carried in
     /// METRES and rounded at the point of display, because how it rounds
     /// depends on the unit it is shown in.
     private struct FarTreeWarning: Identifiable {
-        let treeNumber: Int
+        let tree: QuickTreeKey
         let distanceM: Double
-        var id: Int { treeNumber }
+        var id: QuickTreeKey { tree }
     }
 
     /// Peek "Measure this tree" beyond this distance from the pin asks
@@ -697,6 +705,9 @@ public struct MapHomeScreen: View {
             .portraitFullScreenCover(item: $photoViewer) { context in
                 MeasurePhotoDetailView(context: context)
             }
+            .portraitFullScreenCover(item: $mapRescan) { prepared in
+                QuickTreeRescanCover(request: prepared.request, target: prepared.target, onAccepted: { mapRescan = nil })
+            }
             #else
             mapLifecycle
             #endif
@@ -719,7 +730,7 @@ public struct MapHomeScreen: View {
             // Quick-peek "Edit this tree" — the compact per-entry editor
             // (value / species / note + confirmed delete).
             .sheet(item: $editingEntry) { entry in
-                QuickEntryEditSheet(entry: entry, history: history)
+                QuickEntryEditSheet(entry: entry, species: history.speciesCode(forTreeOf: entry) ?? "", history: history)
                     // The value box is read and typed in the cruiser's units.
                     .environmentObject(settings)
             }
@@ -729,23 +740,18 @@ public struct MapHomeScreen: View {
             .sheet(item: $explainingTier) { kind in
                 TierExplainer(kind: kind)
             }
-            // Quick-peek "Details" — the SAME sheet the field log opens, not
-            // a second copy of it. "Measure again" from inside it lands on
-            // the map's own route: close the sheet, then open the measure
-            // chooser scoped to that tree, which is what the peek's primary
-            // button does. Nothing else on the map can present a scan while
-            // a sheet is up, so the chooser is raised from onDismiss.
+            // The map and Field Log use the same detail and rescan screens.
             .sheet(item: $inspectingRow, onDismiss: {
-                if let tree = pendingRescanTree {
-                    pendingRescanTree = nil
-                    openChooser(scopedTo: tree)
+                if let request = pendingRescan {
+                    pendingRescan = nil
+                    prepareMapRescan(request)
                 }
             }) { target in
                 FieldLogDetailSheet(
                     rowID: target.rowID,
                     unitSystem: settings.unitSystem,
                     onRemeasure: { request in
-                        pendingRescanTree = request.treeNumber
+                        pendingRescan = request
                         inspectingRow = nil
                     })
                     .environmentObject(history)
@@ -765,8 +771,8 @@ public struct MapHomeScreen: View {
             // is quoted in the unit they are working in — a pacing number, so
             // through `navDistance` rather than the measurement formatter.
             .alert(farTreeWarning.map {
-                       TreeLabel.title(name: farTreeName($0.treeNumber),
-                                       number: $0.treeNumber)
+                       TreeLabel.title(name: scopedTreeName($0.tree),
+                                       number: $0.tree.number)
                            + " is "
                            + MeasurementFormatter.navDistance(m: $0.distanceM,
                                                               in: settings.unitSystem)
@@ -777,7 +783,7 @@ public struct MapHomeScreen: View {
                        set: { if !$0 { farTreeWarning = nil } }),
                    presenting: farTreeWarning) { warning in
                 Button("Measure anyway") {
-                    openChooser(scopedTo: warning.treeNumber)
+                    openChooser(scopedTo: warning.tree)
                 }
                 .keyboardShortcut(.defaultAction)
                 Button("Cancel", role: .cancel) {}
@@ -1007,13 +1013,14 @@ public struct MapHomeScreen: View {
         }
     }
 
-    /// One pin per tree number with at least one located reading —
+    /// One pin per (plot, tree number) with at least one located reading —
     /// anchored by DBH first, then height, but carrying ALL of the
     /// tree's entries (including no-fix readings); tree-less located
     /// entries stand alone, titled by their kind letter.
     private struct MapPin: Identifiable {
         let id: String
-        let treeNumber: Int?
+        let tree: QuickTreeKey?
+        var treeNumber: Int? { tree?.number }
         let title: String
         /// Newest-first, mirroring `history.entries` order.
         let entries: [QuickMeasureEntry]
@@ -1022,38 +1029,35 @@ public struct MapHomeScreen: View {
     }
 
     private var pins: [MapPin] {
-        var byTree: [Int: [QuickMeasureEntry]] = [:]
+        var byTree: [QuickTreeKey: [QuickMeasureEntry]] = [:]
         var singles: [QuickMeasureEntry] = []
         for entry in history.entries {
-            guard entry.latitude != nil, entry.longitude != nil else { continue }
-            if let n = entry.treeNumber {
-                byTree[n, default: []].append(entry)
-            } else {
+            if let tree = entry.quickTreeKey {
+                byTree[tree, default: []].append(entry)
+            } else if entry.latitude != nil, entry.longitude != nil {
                 singles.append(entry)
             }
         }
-        var out: [MapPin] = byTree.keys.sorted().map { number in
-            // DBH is closest to the stem, especially for historical height
-            // readings that stored the observer's walk-off location.
-            let located = byTree[number]!
-            let anchor = located.first { $0.kind == .dbh }
-                ?? located.first { $0.kind == .height } ?? located[0]
-            let all = history.entries.filter { $0.treeNumber == number }
-            return MapPin(id: "tree-\(number)",
-                          treeNumber: number,
+        var out: [MapPin] = byTree.keys.sorted {
+            $0.number == $1.number ? $0.rowID < $1.rowID : $0.number < $1.number
+        }.compactMap { tree in
+            guard let all = byTree[tree], let anchor = QuickMeasureEntry.preferredTreePosition(in: all),
+                  let latitude = anchor.latitude, let longitude = anchor.longitude else { return nil }
+            return MapPin(id: tree.rowID,
+                          tree: tree,
                           // The pin says what the cruiser called this tree,
                           // shortened to what a 30 pt drop holds — one rule,
                           // shared with the cruise pins and both mini-maps.
                           title: TreeLabel.pinTitle(
                               name: all.compactMap(\.treeName).first,
-                              number: number),
+                              number: tree.number),
                           entries: all,
-                          latitude: anchor.latitude ?? 0,
-                          longitude: anchor.longitude ?? 0)
+                          latitude: latitude,
+                          longitude: longitude)
         }
         out += singles.map { entry in
             MapPin(id: "entry-\(entry.id.uuidString)",
-                   treeNumber: nil,
+                   tree: nil,
                    title: kindLetter(entry.kind),
                    entries: [entry],
                    latitude: entry.latitude ?? 0,
@@ -1489,16 +1493,8 @@ public struct MapHomeScreen: View {
                 inspectingRow = MapDetailTarget(rowID: detailRowID(for: pin))
             } label: {
                 Text("Details")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(ForestixPalette.textPrimary)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(
-                        RoundedRectangle(cornerRadius: ForestixRadius.control,
-                                         style: .continuous)
-                            .stroke(ForestixPalette.divider, lineWidth: 1))
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(MapPressableStyle())
+            .buttonStyle(ForestixPanelActionStyle())
             .padding(.top, ForestixSpace.sm)
             .accessibilityIdentifier("mapHome.peek.details")
 
@@ -1507,16 +1503,8 @@ public struct MapHomeScreen: View {
                     editingEntry = primaryEntry(for: pin)
                 } label: {
                     Text("Edit this tree")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(ForestixPalette.textPrimary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(
-                            RoundedRectangle(cornerRadius: ForestixRadius.control,
-                                             style: .continuous)
-                                .stroke(ForestixPalette.divider, lineWidth: 1))
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(MapPressableStyle())
+                .buttonStyle(ForestixPanelActionStyle())
                 .accessibilityIdentifier("mapHome.peek.edit")
 
                 Button {
@@ -1524,28 +1512,13 @@ public struct MapHomeScreen: View {
                 } label: {
                     Text(pin.treeNumber != nil ? "Measure this tree"
                                                : "New measurement")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(ForestixPalette.primaryInk)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(
-                            RoundedRectangle(cornerRadius: ForestixRadius.control,
-                                             style: .continuous)
-                                .fill(ForestixPalette.primary))
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(MapPressableStyle())
+                .buttonStyle(ForestixPanelActionStyle(primary: true))
                 .accessibilityIdentifier("mapHome.peek.measureAgain")
             }
             .padding(.top, ForestixSpace.sm)
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(ForestixPalette.surface))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(ForestixPalette.divider, lineWidth: 1))
-        .shadow(color: Color.black.opacity(0.22), radius: 14, y: -4)
+        .forestixMapPanel()
         .padding(.horizontal, ForestixSpace.sm)
         .padding(.bottom, 20)
         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -1560,7 +1533,8 @@ public struct MapHomeScreen: View {
     }()
 
     private func peekTitle(_ pin: MapPin) -> String {
-        let species = pin.entries.compactMap(\.speciesCode).first
+        // Match the representative tree that Edit and Details both open.
+        let species = history.speciesCode(forTreeOf: primaryEntry(for: pin))
         let base: String
         // The cruiser's name if this tree has one — same rule as the field
         // log's TREE column, so the two surfaces call the tree one thing.
@@ -1728,20 +1702,9 @@ public struct MapHomeScreen: View {
 
     /// Which field-log row the peek's "Details" opens.
     ///
-    /// The log groups by (plot, tree number) because tree numbering restarts
-    /// on each plot; the map groups by tree number ALONE, so one pin can in
-    /// principle span two plots' trees. The row picked is the one the pin's
-    /// REPRESENTATIVE reading belongs to — the same reading "Edit this tree"
-    /// edits — so the two peek buttons can never be about different trees.
-    /// The key is built by `FieldLogRowModel.rows`, and this reads it from
-    /// there rather than spelling the format a second time.
+    /// Map and log share one exact plot/number key, or one ID for a loose reading.
     private func detailRowID(for pin: MapPin) -> String {
-        let entry = primaryEntry(for: pin)
-        guard let number = entry.treeNumber else {
-            return FieldLogRowModel.looseRowID(entryID: entry.id)
-        }
-        return FieldLogRowModel.treeRowID(plotID: entry.plotID,
-                                          treeNumber: number)
+        pin.tree?.rowID ?? FieldLogRowModel.looseRowID(entryID: primaryEntry(for: pin).id)
     }
 
     /// The pin's representative reading for "Edit this tree" — DBH first,
@@ -1764,7 +1727,7 @@ public struct MapHomeScreen: View {
     /// fix at all skips the check). A tree-less pin ("New measurement")
     /// gets the plain chooser, same as the big (+).
     private func measureAgain(_ pin: MapPin) {
-        guard let tree = pin.treeNumber else {
+        guard let tree = pin.tree else {
             chooserTreeOverride = nil
             presentingChooser = true
             return
@@ -1776,7 +1739,7 @@ public struct MapHomeScreen: View {
                 CoordinateConversions.LatLon(latitude: pin.latitude,
                                              longitude: pin.longitude))
             if distanceM > Self.farTreeWarnDistanceM(settings.unitSystem) {
-                farTreeWarning = FarTreeWarning(treeNumber: tree,
+                farTreeWarning = FarTreeWarning(tree: tree,
                                                 distanceM: distanceM)
                 return
             }
@@ -1784,17 +1747,14 @@ public struct MapHomeScreen: View {
         openChooser(scopedTo: tree)
     }
 
-    /// The cruiser's name for a tree number, from any reading that carries
-    /// one. Used only to NAME the tree in the far-GPS alert; nil falls the
-    /// title back to "Tree #n".
-    private func farTreeName(_ number: Int) -> String? {
-        history.entries.first { $0.treeNumber == number && $0.treeName != nil }?
+    private func scopedTreeName(_ tree: QuickTreeKey) -> String? {
+        history.entries.first { $0.quickTreeKey == tree && $0.treeName != nil }?
             .treeName
     }
 
     /// Present the measure chooser locked to `tree` — the Full / DBH /
     /// Height rows record against it instead of the next free number.
-    private func openChooser(scopedTo tree: Int) {
+    private func openChooser(scopedTo tree: QuickTreeKey) {
         chooserTreeOverride = tree
         presentingChooser = true
     }
@@ -1804,18 +1764,14 @@ public struct MapHomeScreen: View {
     /// Tree number the chooser's tree rows lock the reading to — the
     /// peek-card override when set, else the next free number.
     private var chooserTargetTree: Int {
-        chooserTreeOverride ?? history.suggestedNextTreeNumber
+        chooserTreeOverride?.number ?? history.suggestedNextTreeNumber
     }
 
     /// Name the chooser's field opens on: the tree's existing name when the
     /// peek card scoped this sheet, else the auto-incremented successor of the
     /// last name in the log. Empty starts the field blank.
     private var suggestedTreeName: String {
-        if let tree = chooserTreeOverride,
-           let existing = history.treeName(forTreeNumber: tree,
-                                           plotID: history.activePlotID) {
-            return existing
-        }
+        if let tree = chooserTreeOverride { return scopedTreeName(tree) ?? "" }
         return history.suggestedNextTreeName ?? ""
     }
 
@@ -1844,10 +1800,9 @@ public struct MapHomeScreen: View {
     /// `PositionSource`, so the export could say "carried over, never
     /// confirmed". That is a schema change and is not in this job.
     private var suggestedSpecies: (code: String?, confirmed: Bool) {
-        if let tree = chooserTreeOverride,
-           let recorded = history.speciesCode(forTreeNumber: tree,
-                                              plotID: history.activePlotID) {
-            return (recorded, true)
+        if let tree = chooserTreeOverride {
+            let code = history.entries.first { $0.quickTreeKey == tree }.flatMap { history.speciesCode(forTreeOf: $0) }
+            return (code, code != nil)
         }
         return (history.suggestedNextSpeciesCode, false)
     }
@@ -1857,7 +1812,11 @@ public struct MapHomeScreen: View {
     /// belong to no tree and never call this.
     private func lockChooserTree() {
         clearFieldMeasurementScope()
-        pendingTreeNumber = chooserTargetTree
+        let tree = QuickTreeKey.captureTarget(scopedTo: chooserTreeOverride, nextNumber: chooserTargetTree,
+                                             activePlotID: history.activePlotID)
+        pendingTreeNumber = tree.number
+        pendingQuickTree = tree
+        pendingQuickTreeIsExisting = chooserTreeOverride != nil
         // `.whitespacesAndNewlines`, not `.whitespaces`: Kotlin's `trim()` in
         // the Android sibling (ui/PendingTreeNumber.set) strips newlines too,
         // and a pasted "Plot3-T07\n" must persist the same bytes on both
@@ -2130,10 +2089,29 @@ public struct MapHomeScreen: View {
 
     // MARK: Measurement covers
 
-    private var measurementPlotID: UUID? { fieldMeasurementPlotID ?? history.activePlotID }
+    private var measurementPlotID: UUID? {
+        if let fieldMeasurementPlotID { return fieldMeasurementPlotID }
+        if let pendingQuickTree { return pendingQuickTree.plotID }
+        return history.activePlotID
+    }
     private func clearFieldMeasurementScope() {
         if let id = fieldMeasurementTarget?.id,environment.fieldStudy.selectedTargetId == id { try? environment.fieldStudy.selectTarget(nil) }
         fieldMeasurementPlotID = nil; fieldMeasurementTarget = nil; fieldQuickUIFlow = nil; fieldMeasurementScope = nil
+        pendingQuickTree = nil; pendingQuickTreeIsExisting = false
+    }
+
+    private func prepareMapRescan(_ request: FieldLogRescan) {
+        guard !fieldLaunchBusy else { return }
+        fieldLaunchBusy = true
+        fieldRoutePreparation?.cancel()
+        fieldRoutePreparation = Task { @MainActor in
+            defer { fieldLaunchBusy = false }
+            do {
+                let target = try await request.resolveFieldTarget(in: environment.fieldStudy)
+                mapRescan = ReadyMapRescan(request: request, target: target)
+            } catch is CancellationError { }
+            catch { fieldLaunchError = error.localizedDescription }
+        }
     }
     private func launchPendingFieldMeasurement() {
         guard let request = pendingFieldMeasurement,!fieldLaunchBusy else { return }
@@ -2227,7 +2205,10 @@ public struct MapHomeScreen: View {
                     // Full-measurement chain: an accepted DBH arms the
                     // Height cover; onDismiss presents it for the same
                     // tree number.
-                    if fullMeasurementChain { chainHeightPending = true }
+                    if fullMeasurementChain {
+                        pendingSpeciesCode = reading.speciesCode
+                        chainHeightPending = true
+                    }
                     fieldMeasurementScope = meta.fieldScope
                     presentingDBHScan = false
                     // The durable journal write completed before dismissal.
@@ -2242,10 +2223,10 @@ public struct MapHomeScreen: View {
                 fieldTargetLocked: true,
                 fieldScope: fieldMeasurementScope,
                 uiFlow: fieldQuickUIFlow,
-                allowsFieldTargetSelection: true,
-                onSelectFieldTarget: retargetFieldQuickMeasurement,
+                allowsFieldTargetSelection: !pendingQuickTreeIsExisting,
+                onSelectFieldTarget: pendingQuickTreeIsExisting ? nil : retargetFieldQuickMeasurement,
                 initialSpeciesCode: pendingSpeciesCode,
-                onEditPlot: fieldMeasurementTarget == nil ? { scanPlotSetup = true } : nil)
+                onEditPlot: fieldMeasurementTarget == nil && !pendingQuickTreeIsExisting ? { scanPlotSetup = true } : nil)
             .id(fieldQuickRevision)
             .portraitFullScreenCover(isPresented: $scanPlotSetup) { scanPlotSetupCover }
         }
@@ -2296,10 +2277,9 @@ public struct MapHomeScreen: View {
                     } catch { return false }
                     meta.fieldReceipt?.confirm(recordId: reading.id,store: "quick_history")
                     if let target = meta.fieldTarget { fieldMeasurementTarget = target }
-                    presentingHeightScan = false
-                    // The durable journal write completed before dismissal.
                     return true
                 },
+                onAccepted: { presentingHeightScan = false },
                 onCrown: { widthM, heightM in
                     // Crown is measured inside the Height session — it
                     // reuses the walk-off distance d_h so the canopy points
@@ -2325,10 +2305,10 @@ public struct MapHomeScreen: View {
                 fieldTargetLocked: true,
                 fieldScope: fieldMeasurementScope,
                 uiFlow: fieldQuickUIFlow,
-                allowsFieldTargetSelection: !fullMeasurementChain,
-                onSelectFieldTarget: fullMeasurementChain ? nil : retargetFieldQuickMeasurement,
+                allowsFieldTargetSelection: !fullMeasurementChain && !pendingQuickTreeIsExisting,
+                onSelectFieldTarget: fullMeasurementChain || pendingQuickTreeIsExisting ? nil : retargetFieldQuickMeasurement,
                 initialSpeciesCode: pendingSpeciesCode,
-                onEditPlot: fieldMeasurementTarget == nil ? { scanPlotSetup = true } : nil)
+                onEditPlot: fieldMeasurementTarget == nil && !pendingQuickTreeIsExisting ? { scanPlotSetup = true } : nil)
             .id(fieldQuickRevision)
             .environmentObject(history)
             .environmentObject(settings)
@@ -2400,6 +2380,7 @@ private struct MeasurePhotoThumbnail: View {
 /// and everything else still metres.
 private struct QuickEntryEditSheet: View {
     let entry: QuickMeasureEntry
+    private let initialSpecies: String
     @ObservedObject var history: QuickMeasureHistory
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
@@ -2408,16 +2389,18 @@ private struct QuickEntryEditSheet: View {
     @State private var speciesText: String
     @State private var noteText: String
     @State private var confirmingDelete = false
+    @State private var saveFailed = false
     /// The value field is seeded on appear, not in `init`: the prefill has to
     /// be in the cruiser's unit and `settings` does not exist yet at init.
     /// Once seeded it is the cruiser's text and nothing re-writes it.
     @State private var seededValue = false
 
-    init(entry: QuickMeasureEntry, history: QuickMeasureHistory) {
+    init(entry: QuickMeasureEntry, species: String, history: QuickMeasureHistory) {
         self.entry = entry
+        initialSpecies = species
         _history = ObservedObject(wrappedValue: history)
         _valueText = State(initialValue: "")
-        _speciesText = State(initialValue: entry.speciesCode ?? "")
+        _speciesText = State(initialValue: species)
         _noteText = State(initialValue: entry.note ?? "")
     }
 
@@ -2551,6 +2534,11 @@ private struct QuickEntryEditSheet: View {
         } message: {
             Text("This removes the \(kindTitle) reading and its photo. This can't be undone.")
         }
+        .alert("Changes not saved", isPresented: $saveFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Close and reopen this record, then try again.")
+        }
     }
 
     /// Common name for the currently-typed code, or nil when the field is
@@ -2565,6 +2553,8 @@ private struct QuickEntryEditSheet: View {
     private func save() {
         let trimmedSpecies = speciesText
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let changeSpecies = trimmedSpecies.caseInsensitiveCompare(
+            initialSpecies.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame
         let trimmedNote = noteText
             .trimmingCharacters(in: .whitespacesAndNewlines)
         // A value the cruiser retyped is a TYPED reading from here on: it
@@ -2583,18 +2573,15 @@ private struct QuickEntryEditSheet: View {
         // The typed number is converted back to the app's metric base before
         // it is stored — `parsePositiveBase`, not `parsePositive`. Storing the
         // raw text is what wrote a 14 cm stem when the cruiser typed 14 inches.
-        let base = valueText == valuePrefill
-            ? entry
-            : (TruthInput.parsePositiveBase(valueText, unit: valueUnit)
-                .map { entry.typedValue($0) } ?? entry)
-        // Only the two fields this sheet edits are named. Rebuilding the whole
-        // entry from an argument list here is what dropped `positionSource`
-        // off the end and re-labelled a typed coordinate a device fix — see
-        // `settingDetails`.
-        history.update(base.settingDetails(
-            speciesCode: trimmedSpecies.isEmpty ? nil : trimmedSpecies.uppercased(),
-            note: trimmedNote.isEmpty ? nil : trimmedNote))
-        dismiss()
+        let value = valueText == valuePrefill ? nil : TruthInput.parsePositiveBase(valueText, unit: valueUnit)
+        let note = noteText == (entry.note ?? "") ? entry.note : (trimmedNote.isEmpty ? nil : trimmedNote)
+        do {
+            try history.saveTreeReadingEdit(entry, typedValue: value, note: note, changeSpecies: changeSpecies,
+                                            speciesCode: trimmedSpecies.isEmpty ? nil : trimmedSpecies.uppercased())
+            dismiss()
+        } catch {
+            saveFailed = true
+        }
     }
 
     private var headerText: String {

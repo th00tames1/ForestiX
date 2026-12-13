@@ -1,9 +1,9 @@
 // Tree Height — Android, now using the SAME VIO walk-off tangent method as
 // iOS (HeightEstimator, spec §7.2): anchor the trunk, walk back (live d_h),
 // then capture the top + base aim angles; H = d_h·(tanα_top − tanα_base)
-// with the identical guard rails, σ_H, and green/yellow/red tiers. α comes
-// from the ARCore camera-forward elevation (the same elevation iOS reads
-// from its ARKit camera pose). Crown is folded in afterwards, reusing the measured d_h.
+// with the identical guard rails, σ_H, and green/yellow/red tiers. Each α
+// comes from the ray through the visible crosshair on the sighting frame.
+// Crown is folded in afterwards, reusing the measured d_h.
 
 package com.hcjeong.forestix.ui.screens.height
 
@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.rememberCoroutineScope
 import com.hcjeong.forestix.ui.MeasurePhotoStore
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
 import androidx.navigation.NavController
 import com.hcjeong.forestix.LocalAppEnvironment
 import com.hcjeong.forestix.ar.ArCameraView
@@ -78,6 +79,8 @@ import com.hcjeong.forestix.ar.ArSessionHub
 import com.hcjeong.forestix.ar.MarkerShape
 import com.hcjeong.forestix.ar.Vec3
 import com.hcjeong.forestix.common.CameraPoseSpeedGuard
+import com.hcjeong.forestix.common.HeightTrackingFrame
+import com.hcjeong.forestix.common.HeightTrackingTrace
 import com.hcjeong.forestix.common.HeightCaptureTapGate
 import com.hcjeong.forestix.common.CameraPoseSpeedGuard.Verdict
 import com.hcjeong.forestix.common.MeasurementFormatter
@@ -144,6 +147,9 @@ import kotlin.math.abs
 // untouched — it still travels with the reading.
 private enum class Stage { ANCHOR, WALKING, AIM_BASE, AIM_TOP, COMPUTED, REJECTED }
 private enum class CrownStep { NONE, LEFT, RIGHT, TOP, BOTTOM, DONE }
+// An identity per tap resets the timer even for repeated identical advice.
+private class HeightTapNotice(val message: String)
+private const val HEIGHT_TAP_NOTICE_MS = 1_600L
 
 /// Anchor range gate (locked spec, iOS applies the same): the trunk anchor
 /// may only be captured from a hit ≤ 5 m away. Field round 8: with no
@@ -340,18 +346,6 @@ fun HeightScanScreen(
     // Use the same trunk-relative origin as iOS, including for the walking readout.
     var initialStandingOffset by remember { mutableStateOf<Vec3?>(null) }
     var walkedLive by remember { mutableStateOf(0f) }
-    // Live anchor-aim validity (gated hit available?) — drives the locked
-    // "Move closer" status line and keeps the anchor "+" inert.
-    var anchorAimOk by remember { mutableStateOf(false) }
-    var anchorTooClose by remember { mutableStateOf(false) }
-    // Preview and tap use the same raycast. On tap read the current frame,
-    // never a cached preview hit or a run of earlier depth frames.
-    fun currentAnchorHit(): ArController.HeightAnchorHit? {
-        val hit = controller.screenCenterAnchorHit(ANCHOR_MAX_M)
-        anchorAimOk = hit != null
-        anchorTooClose = controller.lastPlacementRangeRejection == MeasurementTargetRange.Rejection.TOO_CLOSE
-        return hit
-    }
     // Walk-off integrity. `trackingLive` is the CURRENT camera state (drives
     // the live paused-distance line); `trackingDropped` latches for the whole
     // measurement, because a dropout that has since recovered still means the
@@ -363,21 +357,43 @@ fun HeightScanScreen(
     var anchorLost by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<HeightResult?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
+    var tapNotice by remember { mutableStateOf<HeightTapNotice?>(null) }
+    fun showTapNotice(message: String) {
+        failure = null
+        tapNotice = HeightTapNotice(message)
+    }
+    fun reportRangeRejection(rejection: MeasurementTargetRange.Rejection) {
+        when (rejection) {
+            MeasurementTargetRange.Rejection.TOO_CLOSE ->
+                showTapNotice(MeasurementTargetRange.tooCloseMessage(settings.unitSystem == UnitSystem.IMPERIAL))
+            MeasurementTargetRange.Rejection.TOO_FAR ->
+                showTapNotice("Move closer — stand within " +
+                    MeasurementFormatter.guidanceDistance(ANCHOR_MAX_M.toDouble(), settings.unitSystem) + " of the trunk, then tap +.")
+            MeasurementTargetRange.Rejection.UNAVAILABLE -> failure = CAMERA_NOT_READY
+        }
+    }
+    LaunchedEffect(tapNotice) {
+        val shown = tapNotice ?: return@LaunchedEffect
+        delay(HEIGHT_TAP_NOTICE_MS)
+        if (tapNotice === shown) tapNotice = null
+    }
     val rawCaptureArmed = settings.developerMode && settings.rawCaptureEnabled
+    val heightTracking = remember(rawCaptureArmed) { if (rawCaptureArmed) HeightTrackingTrace() else null }
     val rawIMU = remember(rawCaptureArmed) { if (rawCaptureArmed) com.hcjeong.forestix.sensors.RawIMUCapture(context) else null }
     // Raw diagnostics still record tracking transitions, but never drive the UI or a capture.
     val poseDiagnostics = remember(rawCaptureArmed) { if (rawCaptureArmed) CameraPoseSpeedGuard() else null }
-    fun recordPoseDiagnostics(s: ArController.HeightCameraSnapshot?) {
-        val diagnostics = poseDiagnostics ?: return
+    fun recordPoseDiagnostics(s: ArController.HeightCameraSnapshot?): Verdict {
+        val diagnostics = poseDiagnostics ?: return Verdict.IGNORED
         val prior = diagnostics.state
         val verdict = if (s == null) diagnostics.interrupt()
-            else diagnostics.observe(s.position, s.timestampNanos / 1e9, s.trackedTrunk)
+            else diagnostics.observe(s.position, s.timestampNanos / 1e9, s.trackedTrunk, s.elevationRad)
         if (verdict != prior) {
             val timestamp = s?.timestampNanos
             if (verdict == Verdict.CHECKING) rawIMU?.mark("walk_pose_checking", timestamp)
             if (prior == Verdict.CHECKING && verdict == Verdict.USABLE) rawIMU?.mark("walk_pose_recovered", timestamp)
             if (verdict == Verdict.RETAKE) rawIMU?.mark("walk_pose_retake", timestamp)
         }
+        return verdict
     }
 
     // Manual height entry (typed metres) — iOS .manualEntry state.
@@ -413,8 +429,8 @@ fun HeightScanScreen(
     // Seeded from the chooser's species control when it was used, so the
     // details chip already reads the species the cruiser picked at the tree.
     var metaSpecies by remember { mutableStateOf(pendingLock?.speciesCode) }
-    var metaDamage by remember { mutableStateOf<List<String>>(emptyList()) }
-    var metaNote by remember { mutableStateOf("") }
+    var metaDamage by remember { mutableStateOf(pendingLock?.initialDamageCodes.orEmpty()) }
+    var metaNote by remember { mutableStateOf(pendingLock?.initialNote.orEmpty()) }
     var showMetadata by remember { mutableStateOf(false) }
 
     // Raw-capture recorder arm (developer mode + tc.rawCaptureEnabled) +
@@ -427,9 +443,17 @@ fun HeightScanScreen(
     }
     val monitoringWalk = rawCaptureArmed && rawResumed &&
         (stage == Stage.WALKING || stage == Stage.AIM_BASE || stage == Stage.AIM_TOP)
-    DisposableEffect(controller, monitoringWalk, rawIMU) {
+    DisposableEffect(controller, monitoringWalk, rawIMU, heightTracking) {
         val listener: (ArController.HeightCameraSnapshot?) -> Unit = { s ->
-            recordPoseDiagnostics(s?.takeIf { it.trackingNormal })
+            val verdict = recordPoseDiagnostics(s?.takeIf { it.trackingNormal })
+            if (heightTracking != null && s != null) {
+                heightTracking.observe(HeightTrackingFrame(
+                    s.timestampNanos, SystemClock.elapsedRealtimeNanos(),
+                    s.position.takeIf { s.trackingNormal }, s.trackedTrunk.takeIf { s.trackingNormal },
+                    s.elevationRad.takeIf { s.trackingNormal }, s.trackingNormal, s.trackingFailure,
+                    poseDiagnostics?.trustedRangeM, verdict,
+                ))
+            }
         }
         if (monitoringWalk) controller.heightPoseObserver = listener
         onDispose { if (controller.heightPoseObserver === listener) controller.heightPoseObserver = null }
@@ -438,7 +462,7 @@ fun HeightScanScreen(
         val observer = androidx.lifecycle.LifecycleEventObserver { _, _ ->
             rawResumed = rawLifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
             if (!rawResumed) {
-                anchorAimOk = false
+                tapNotice = null
                 poseDiagnostics?.interrupt()
             }
         }
@@ -511,7 +535,6 @@ fun HeightScanScreen(
     // reach the JPEG anyway — the blackout is belt and braces, and keeps the
     // screen honest about what is being photographed.)
     suspend fun captureHeldPhoto() {
-        val activity = context as? android.app.Activity ?: return
         // A fresh compute supersedes whatever was held — never leave the
         // previous measurement's file behind on disk.
         discardHeldPhoto()
@@ -530,9 +553,17 @@ fun HeightScanScreen(
         // The suspension is no longer main-thread time: everything after the
         // surface copy — the emptiness check, the JPEG encode, the write —
         // runs on Dispatchers.IO. The screen stays live throughout.
-        delay(80)
-        heldPhoto = MeasurePhotoStore.captureScene(activity)
-        hidingChromeForCapture = false
+        try {
+            val activity = context as? android.app.Activity ?: return
+            delay(80)
+            heldPhoto = MeasurePhotoStore.captureScene(activity)
+        } catch (_: OutOfMemoryError) {
+            // An optional annotated photo must not kill the result screen or
+            // cancel the raw JPEG/depth write, which owns different inputs.
+            heldPhoto = null
+        } finally {
+            hidingChromeForCapture = false
+        }
     }
     // Leaving without accepting: the held frame belongs to a measurement that
     // was never stored, so the file goes with it. Anything already handed to a
@@ -620,6 +651,17 @@ fun HeightScanScreen(
         rawStatusEpoch += 1
     }
 
+    fun storeHeightTracking(id: String, retake: Boolean, reason: String? = null) {
+        val trace = heightTracking?.finish(id) ?: return
+        if (!retake && trace.windows.isEmpty()) return
+        env.fieldStudy.launchCaptureEvidence {
+            val error = RawCaptureStore.recordHeightTracking(context, trace, retake, reason)
+            if (error != null && fieldCapture.currentId == id) {
+                postRawStatus(RawCaptureStatus("Height tracking trace not saved · $error", false))
+            }
+        }
+    }
+
     var crownStep by remember { mutableStateOf(CrownStep.NONE) }
     // CROWN CORNERS, HELD AGAINST THE ANCHOR. Stored as offsets from the
     // trunk anchor's pose at the moment of each tap, never as bare world
@@ -656,6 +698,7 @@ fun HeightScanScreen(
             val anchorNow = ArSessionHub.heightAnchorWorld()
             if (anchorNow == null) {
                 anchorLost = true
+                tapNotice = null
                 // THE HONEST VANISH. Dropping the point takes the red sphere
                 // out of markers() with it. Keeping the last `anchorPt` — as
                 // this did — left a marker drawn on the bark at a pose nothing
@@ -690,6 +733,12 @@ fun HeightScanScreen(
             // Don't hold a previous range because the phone moved or tilted.
             val poseSample = if (tracking) controller.heightCameraSnapshot() else null
             if (poseSample?.trackedTrunk != null && failure == CAMERA_NOT_READY) failure = null
+            if (tapNotice != null && poseSample != null && poseSample.trackedTrunk != null) {
+                val camera = poseSample.position
+                val trunk = poseSample.trackedTrunk
+                if (MeasurementTargetRange.rejection(MeasurementTargetRange.distance(
+                        camera.x, camera.y, camera.z, trunk.x, trunk.y, trunk.z)) == null) tapNotice = null
+            }
             if (stage == Stage.WALKING) {
                 val offset = poseSample?.let { pose -> pose.trackedTrunk?.let { pose.position - it } }
                 if (offset != null) {
@@ -725,17 +774,16 @@ fun HeightScanScreen(
 
     var devHitInfo by remember { mutableStateOf<String?>(null) }
 
-    // Anchor-stage aim gate poll (always on): a valid gated hit must exist
-    // for the "+" to do anything, and the status line shows the locked
-    // "Move closer" copy otherwise. Also feeds the dev HUD's hit line with
-    // accept/reject readouts ("plane 31.2m rejected").
-    LaunchedEffect(stage, rawResumed, manualOpen) {
-        if (stage != Stage.ANCHOR || !rawResumed || manualOpen) {
-            anchorAimOk = false
+    // Clear stale guidance as soon as the same range gate used by the tap
+    // sees a usable hit again. Poll only for a notice or the developer HUD.
+    val pollAnchorAim = tapNotice != null || settings.developerMode
+    LaunchedEffect(stage, rawResumed, manualOpen, pollAnchorAim) {
+        if (stage != Stage.ANCHOR || !rawResumed || manualOpen || !pollAnchorAim) {
             return@LaunchedEffect
         }
         while (true) {
-            currentAnchorHit()
+            val hit = controller.screenCenterAnchorHit(ANCHOR_MAX_M)
+            if (tapNotice != null && hit != null && hit.rangeRejection(ANCHOR_MAX_M) == null) tapNotice = null
             devHitInfo = controller.lastCenterHitInfo
             delay(180)
         }
@@ -846,7 +894,7 @@ fun HeightScanScreen(
     // main thread). Records anchor / base / top geometry, d_h, calibration,
     // and the 5 Hz pose trail; the store re-runs HeightEstimator.estimate
     // from disk for the reproducibility self-check.
-    fun recordRawHeight(id: String, r: HeightResult, anchor: Vec3, aBase: Float, aTop: Float) {
+    fun recordRawHeight(id: String, r: HeightResult, anchor: Vec3, aBase: Float, aTop: Float, photoJob: Job?) {
         if (!rawCaptureArmed) return
         // A missing pose used to abort recording in silence. Say which piece
         // is absent — the operator can retake immediately instead of
@@ -904,7 +952,12 @@ fun HeightScanScreen(
         // disarmed mid-session (or ARCore gave no depth) they are absent and
         // the bundle silently degrades to schema-1 — flag that, it is exactly
         // the failure the DBH→Height chain used to produce.
-        val aimsMissing = baseAimFrame?.rawDepthMm == null || topAimFrame?.rawDepthMm == null
+        val aimsMissing = baseAim.frame?.rawDepthMm == null || topAim.frame?.rawDepthMm == null
+        // Transfer ownership of the frozen inputs to this attempt's writer.
+        // The Accept panel no longer holds the same full depth/JPEG payload.
+        baseAimFrame = null; baseAimRgb = null
+        topAimFrame = null; topAimRgb = null
+        anchorAimFrame = null; anchorAimRgb = null
         val evidence = RawCaptureEvidence(id,resultSeconds = SystemClock.elapsedRealtimeNanos()/1e9,
             displayedResult = RawCapturedResult(r.heightM.toDouble().takeIf { it.isFinite() },
                 r.sigmaHm?.toDouble()?.takeIf { it.isFinite() && it >= 0 },r.confidence.raw,r.method.raw,HeightEstimator.canAccept(r)),
@@ -912,6 +965,10 @@ fun HeightScanScreen(
                 "anchor_x" to anchor.x.toDouble(),"anchor_y" to anchor.y.toDouble(),"anchor_z" to anchor.z.toDouble(),
                 "standing_x" to standing.x.toDouble(),"standing_y" to standing.y.toDouble(),"standing_z" to standing.z.toDouble()))
         env.fieldStudy.launchCaptureEvidence {
+            // Let the AR photo release its bitmap before raw serialization
+            // allocates work buffers. Joining doesn't propagate photo failure
+            // or cancellation to this application-owned evidence write.
+            photoJob?.join()
             val outcome = RawCaptureStore.recordHeight(
                 context = context,
                 id = id,
@@ -1001,17 +1058,26 @@ fun HeightScanScreen(
 
     fun captureHeight() {
         if (stage != Stage.ANCHOR && !fieldCapture.continueCapture()) return
+        tapNotice = null
         when (stage) {
             Stage.ANCHOR -> {
                 val id = if(distanceSeries!=null)fieldCapture.beginDistanceHeight(rawCaptureArmed)
                     else fieldCapture.tryBegin(rawCaptureArmed, aiEnabled = false) ?: return
-                // Gated anchor (locked spec): DepthPoint or ray-facing Plane
-                // within 5 m only. No valid hit → the "+" is INERT — the
-                // status line already shows the locked "Move closer" copy.
-                val candidate = currentAnchorHit()
+                // Use this tap's frame, never the live preview's prior hit.
+                val candidate = controller.screenCenterAnchorHit(ANCHOR_MAX_M)
                 if (candidate == null) {
-                    if (anchorTooClose) failure = MeasurementTargetRange.tooCloseMessage(settings.unitSystem == UnitSystem.IMPERIAL)
-                    fieldCapture.refuse(id, if (anchorTooClose) "target_too_close" else "no_anchor_hit"); return
+                    val reason = controller.lastPlacementRangeRejection
+                    val code = when (reason) {
+                        MeasurementTargetRange.Rejection.TOO_CLOSE, MeasurementTargetRange.Rejection.TOO_FAR -> {
+                            reportRangeRejection(reason)
+                            if (reason == MeasurementTargetRange.Rejection.TOO_CLOSE) "target_too_close" else "target_too_far"
+                        }
+                        else -> {
+                            showTapNotice("Aim at the trunk, then tap + again.")
+                            "no_anchor_hit"
+                        }
+                    }
+                    fieldCapture.refuse(id, code); return
                 }
                 // First accepted raycast + camera pose are from one frame.
                 val hit = candidate.point
@@ -1019,12 +1085,7 @@ fun HeightScanScreen(
                 val standing = placement.position
                 val anchorRangeFailure = candidate.rangeRejection(ANCHOR_MAX_M)
                 if (anchorRangeFailure != null) {
-                    failure = when (anchorRangeFailure) {
-                        MeasurementTargetRange.Rejection.TOO_CLOSE -> MeasurementTargetRange.tooCloseMessage(settings.unitSystem == UnitSystem.IMPERIAL)
-                        MeasurementTargetRange.Rejection.TOO_FAR -> "Move closer — stand within " +
-                            MeasurementFormatter.guidanceDistance(ANCHOR_MAX_M.toDouble(),settings.unitSystem) + " of the trunk, then tap +."
-                        MeasurementTargetRange.Rejection.UNAVAILABLE -> CAMERA_NOT_READY
-                    }
+                    reportRangeRejection(anchorRangeFailure)
                     fieldCapture.refuse(id,"target_range_changed"); return
                 }
                 // Pin the trunk with a REAL ARCore anchor rather than keeping
@@ -1047,10 +1108,11 @@ fun HeightScanScreen(
                 // tree's runaway says nothing about this one, and the previous
                 // sample is in a world frame this walk does not share.
                 poseDiagnostics?.reset()
-                poseDiagnostics?.observe(standing, placement.timestampNanos/1e9, hit)
+                poseDiagnostics?.observe(standing, placement.timestampNanos/1e9, hit, placement.elevationRad)
                 initialStandingOffset = standing - hit
                 val d0 = candidate.horizontalRangeM
                 anchorInitialDistM = d0
+                heightTracking?.begin(id, d0)
                 dhLive = d0
                 walkedLive = 0f
                 // Raw-capture: latch the anchor pose + hit provenance and
@@ -1085,8 +1147,9 @@ fun HeightScanScreen(
                 if (aim == null || s == null || anchor == null) {
                     failure = CAMERA_NOT_READY; fieldCapture.stageRefused(id, "base", "no_camera_pose"); return
                 }
-                if (MeasurementTargetRange.rejection(MeasurementTargetRange.distance(s.x,s.y,s.z,anchor.x,anchor.y,anchor.z)) != null) {
-                    failure = MeasurementTargetRange.tooCloseMessage(settings.unitSystem == UnitSystem.IMPERIAL)
+                val rangeRejection = MeasurementTargetRange.rejection(MeasurementTargetRange.distance(s.x,s.y,s.z,anchor.x,anchor.y,anchor.z))
+                if (rangeRejection != null) {
+                    reportRangeRejection(rangeRejection)
                     fieldCapture.stageRefused(id,"base","target_too_close"); return
                 }
                 // Lock the standing pose on the first aim; both angles must
@@ -1124,8 +1187,9 @@ fun HeightScanScreen(
                 }
                 val aTop = aim.elevationRad
                 val currentPosition = aim.camera.position
-                if (MeasurementTargetRange.rejection(MeasurementTargetRange.distance(currentPosition.x,currentPosition.y,currentPosition.z,anchor.x,anchor.y,anchor.z)) != null) {
-                    failure = MeasurementTargetRange.tooCloseMessage(settings.unitSystem == UnitSystem.IMPERIAL)
+                val rangeRejection = MeasurementTargetRange.rejection(MeasurementTargetRange.distance(currentPosition.x,currentPosition.y,currentPosition.z,anchor.x,anchor.y,anchor.z))
+                if (rangeRejection != null) {
+                    reportRangeRejection(rangeRejection)
                     fieldCapture.stageRefused(id,"top","target_too_close"); return
                 }
                 failure = null; alphaTop = aTop
@@ -1189,7 +1253,7 @@ fun HeightScanScreen(
                 // crown, NOT at Accept (see `heldPhoto`). A height that is not
                 // a measurement at all can never be accepted, so it gets no
                 // file; a RED height is acceptable and does.
-                if (HeightEstimator.canAccept(r)) {
+                val photoJob = if (HeightEstimator.canAccept(r)) {
                     // Raised HERE, synchronously with the stage flip below,
                     // so the result panel is never composed un-blacked-out:
                     // the first frame Compose commits after the sighting is
@@ -1198,10 +1262,12 @@ fun HeightScanScreen(
                     scope.launch { captureHeldPhoto() }
                 } else {
                     discardHeldPhoto()
+                    null
                 }
                 // Raw-capture: serialize this compute for offline replay
                 // (every compute, accepted or rejected). Off the main thread.
-                recordRawHeight(id, r, anchor, aBase, aTop)
+                recordRawHeight(id, r, anchor, aBase, aTop, photoJob)
+                storeHeightTracking(id, retake = false)
                 stage = if (r.confidence == ConfidenceTier.RED) Stage.REJECTED else Stage.COMPUTED
             }
             else -> {}
@@ -1210,9 +1276,13 @@ fun HeightScanScreen(
 
     fun resetCrown() { crownStep = CrownStep.NONE; cL = null; cR = null; cT = null; cB = null; crownW = null; crownH = null }
     fun resetAll() {
-        rawIMU?.finish()
         if (accepting) return
-        fieldCapture.currentId?.let { fieldCapture.abandon(it, "retake") }
+        rawIMU?.finish()
+        fieldCapture.currentId?.let { id ->
+            val reason = if (anchorLost) "anchor_lost" else "operator_retake"
+            storeHeightTracking(id, retake = true, reason = reason)
+            fieldCapture.abandon(id, "retake")
+        }
         // The held frame captions the measurement being thrown away — keeping
         // it would put the OLD aim on the NEW height.
         discardHeldPhoto()
@@ -1221,7 +1291,7 @@ fun HeightScanScreen(
         alphaBase = null; alphaTop = null; topOffset = null; baseOffset = null
         aimDriftM = null
         dhLive = 0f; anchorInitialDistM = null; initialStandingOffset = null
-        walkedLive = 0f; anchorAimOk = false
+        walkedLive = 0f; tapNotice = null
         // Release the ARCore trunk anchor with the rest of the geometry — a
         // new measurement must pin its own trunk, never inherit the last one.
         ArSessionHub.clearHeightAnchor()
@@ -1654,7 +1724,7 @@ fun HeightScanScreen(
 
     val scanHintKey = when {
         manualOpen -> null
-        stage == Stage.ANCHOR && anchorAimOk -> "height.anchor"
+        stage == Stage.ANCHOR -> "height.anchor"
         stage == Stage.WALKING -> "height.walk"
         stage == Stage.AIM_BASE -> "height.base"
         stage == Stage.AIM_TOP -> "height.top"
@@ -1671,7 +1741,7 @@ fun HeightScanScreen(
             // the defaults are `enableDepth = true, planeRenderer = true`.
             //
             // The height measurement reads NOTHING from depth: both angles
-            // come from the camera pose and d_h from pose translation. Depth
+            // come from the camera's crosshair ray and d_h from pose translation. Depth
             // is used in exactly two places — the anchor stage's gated hit
             // test, and the aim frames a recording run keeps — so outside
             // those it was a per-frame cost with no consumer.
@@ -1811,7 +1881,7 @@ fun HeightScanScreen(
             left = if (distanceSeries==null && stage == Stage.ANCHOR && !crownActive) {
                 {
                     MeasureCircleButton(icon = Icons.Filled.Keyboard, caption = "Manual") {
-                        manualOpen = true; manualText = ""
+                        tapNotice = null; manualOpen = true; manualText = ""
                     }
                 }
             } else {
@@ -1917,19 +1987,7 @@ fun HeightScanScreen(
                 !trackingLive && stage in listOf(
                     Stage.WALKING, Stage.AIM_BASE, Stage.AIM_TOP,
                 ) -> TRACKING_LOST_NOW
-                // Locked spec: while no gated hit exists the "+" is
-                // inert and this exact copy explains why.
-                stage == Stage.ANCHOR && !anchorAimOk ->
-                    // The gate stays the metric <= 5 m the hit test applies —
-                    // it is a property of how far a plane can be reliably
-                    // anchored, not a preference. The SENTENCE follows the
-                    // cruiser's units, and reads the same constant the gate
-                    // does.
-                    if (anchorTooClose) MeasurementTargetRange.tooCloseMessage(settings.unitSystem == UnitSystem.IMPERIAL)
-                    else "Aim at the trunk from within " +
-                        MeasurementFormatter.guidanceDistance(
-                            ANCHOR_MAX_M.toDouble(), settings.unitSystem) +
-                        " and tap +."
+                tapNotice != null -> null
                 scanHintKey != null && !showScanHint -> null
                 stage == Stage.ANCHOR -> "Aim at the trunk at eye level, then tap +."
                 stage == Stage.WALKING -> "Walk away, then turn back to aim at the base and tap +."
@@ -1938,8 +1996,8 @@ fun HeightScanScreen(
                 stage == Stage.REJECTED -> result?.rejectionReason ?: "Rejected."
                 else -> null
             },
-            failure = failure,
-            onDismissFailure = { failure = null },
+            failure = failure ?: tapNotice?.message,
+            onDismissFailure = { failure = null; tapNotice = null },
             // FIELD REPORT 14 × 17 — a plot is being tallied but no AR
             // anchor marks its centre, so there is no ring to draw. Same
             // card, same words, same act as the DBH twin.

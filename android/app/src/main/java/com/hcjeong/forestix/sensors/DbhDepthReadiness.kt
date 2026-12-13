@@ -13,6 +13,9 @@ class DbhDepthReadiness {
         const val WAIT_MESSAGE = "Depth is updating. Keep the trunk in view, then retry."
         const val MIN_STABLE_SPAN_NANOS = 100_000_000L
         const val MAX_OBSERVATION_GAP_NANOS = 2_000_000_000L
+        const val SINGLE_AUTO_POLICY = "single_frame_spatial_only_v1"
+
+        fun requiresTemporalGate(isAuto: Boolean, frameCount: Int): Boolean = !isAuto || frameCount != 1
     }
     data class Assessment(val status:String, val ready:Boolean, val newInformation:Boolean=false,
         val independentSamples:Int=0, val residualM:Double?=null,
@@ -44,6 +47,25 @@ class DbhDepthReadiness {
     private var ready=false
 
     @Synchronized fun reset(){anchor=null;lastCamera=0;lastInformation=0;lastIndependentCamera=0;samples=0;ready=false}
+
+    /** Temporal admission only. All captures still go through the same estimator's
+     * freshness, spatial support, range and diameter checks on these frames. */
+    fun admitCaptureWindow(frames: MutableList<ArDepthFrame>, axis: GuideAxis,
+                           left: Double, right: Double, isAuto: Boolean): Boolean {
+        if (frames.isEmpty()) return false
+        if (!requiresTemporalGate(isAuto, frames.size)) {
+            frames[0] = frames[0].withDepthDiagnostics(mapOf(
+                "readiness_policy" to SINGLE_AUTO_POLICY, "readiness_status" to "not_required"))
+            return true
+        }
+        var ready = true
+        for (i in frames.indices) {
+            val decision = observe(frames[i], axis, left, right)
+            frames[i] = frames[i].withDepthReadiness(decision)
+            if (!decision.ready) ready = false
+        }
+        return ready
+    }
 
     /** Fractions are in the frame's native GUIDE axis, never screen width. */
     @Synchronized fun observe(frame:ArDepthFrame,axis:GuideAxis,leftFraction:Double,rightFraction:Double):Assessment {

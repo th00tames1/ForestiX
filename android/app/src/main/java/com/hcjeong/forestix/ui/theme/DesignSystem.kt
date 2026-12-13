@@ -21,13 +21,19 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -243,6 +249,67 @@ private fun capitalizedWords(raw: String): String =
     Regex("\\p{L}+").replace(raw.lowercase(java.util.Locale.US)) { match ->
         match.value.replaceFirstChar { it.titlecase(java.util.Locale.US) }
     }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun forestixSegmentedButtonColors() = SegmentedButtonDefaults.colors(
+    activeContainerColor = Forestix.colors.primaryMuted,
+    activeContentColor = Forestix.colors.textPrimary,
+    activeBorderColor = Forestix.colors.primary,
+    inactiveContainerColor = Forestix.colors.surface,
+    inactiveContentColor = Forestix.colors.textSecondary,
+    inactiveBorderColor = Forestix.colors.divider,
+)
+
+/// Standard icon + label action for Settings and map forms. The full row
+/// remains a button, and a disabled action is also disabled for TalkBack.
+@Composable
+fun ForestixFormActionRow(
+    title: String,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    destructive: Boolean = false,
+    horizontalPadding: Dp = 0.dp,
+    detail: String? = null,
+    detailAttention: Boolean = false,
+    showChevron: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val colors = Forestix.colors
+    val iconColor = when {
+        !enabled -> colors.textTertiary
+        destructive -> colors.confidenceBad
+        else -> colors.primary
+    }
+    val labelColor = when {
+        !enabled -> colors.textTertiary
+        destructive -> colors.confidenceBad
+        else -> colors.textPrimary
+    }
+    Row(
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = horizontalPadding, vertical = ForestixSpace.xxs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(ForestixSpace.xs),
+    ) {
+        Icon(icon, contentDescription = null, tint = iconColor, modifier = Modifier.size(20.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(ForestixSpace.xxs)) {
+            Text(title, style = Forestix.type.body, color = labelColor)
+            if (detail != null) {
+                Text(detail, style = Forestix.type.caption,
+                    color = if (detailAttention) colors.confidenceWarn else colors.textSecondary)
+            }
+        }
+        if (showChevron) {
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
+                tint = colors.textTertiary, modifier = Modifier.size(16.dp))
+        }
+    }
+}
 
 // MARK: - Primary button (Direction B) ------------------------------------
 

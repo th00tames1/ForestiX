@@ -1,9 +1,7 @@
 package com.hcjeong.forestix.ui.screens.dbh
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -19,7 +17,8 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -35,11 +34,11 @@ internal const val DEPTH_MOTION_HINT = "Move phone slowly left and right, then u
 /** Compact replacement for the top no-lock banner; no touch handlers. */
 @Composable
 internal fun DepthMotionHint(modifier: Modifier = Modifier) {
-    val motion = rememberInfiniteTransition(label = "depthMotionHint")
-    val phase by motion.animateFloat(0f, 2f,
-        animationSpec = infiniteRepeatable(tween(6400, easing = LinearEasing)),
-        label = "phoneSway")
-    val shift = depthMotionHintOffset(phase)
+    val phase = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        phase.animateTo(2f, tween(durationMillis = DEPTH_MOTION_HINT_DURATION_MS, easing = LinearEasing))
+    }
+    val shift = depthMotionHintOffset(phase.value)
     Box(modifier
         .testTag("dbhScan.depthMotionHint")
         .clearAndSetSemantics {

@@ -76,7 +76,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -110,6 +109,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -140,6 +140,9 @@ import com.hcjeong.forestix.common.TruthInput
 import com.hcjeong.forestix.common.UnitSystem
 import com.hcjeong.forestix.data.MeasureKind
 import com.hcjeong.forestix.data.QuickMeasureEntry
+import com.hcjeong.forestix.data.QuickTreeAddress
+import com.hcjeong.forestix.data.preferredQuickTreeFix
+import com.hcjeong.forestix.data.treeAddress
 import com.hcjeong.forestix.data.fieldstudy.*
 import com.hcjeong.forestix.data.SettingsSnapshot
 import com.hcjeong.forestix.data.cruise.CrashRecoveryService
@@ -360,12 +363,12 @@ fun MapHomeScreen(nav: NavController) {
     // Peek-card "Measure this tree" scopes the chooser to that pin's tree
     // (header "MEASURE · TREE N", no "(NEXT)"); null = plain chooser on the
     // next free number. Cleared whenever the chooser dismisses.
-    var chooserTreeOverride by remember { mutableStateOf<Int?>(null) }
+    var chooserTreeOverride by remember { mutableStateOf<QuickTreeAddress?>(null) }
     // Far-GPS confirmation before the scoped chooser: (tree, distance in
     // METRES) when the current fix sits past the far-tree threshold. The
     // distance is carried raw and rounded at the point of display, because how
     // it rounds depends on the unit it is shown in.
-    var farTreeConfirm by remember { mutableStateOf<Pair<Int, Double>?>(null) }
+    var farTreeConfirm by remember { mutableStateOf<Pair<QuickTreeAddress, Double>?>(null) }
     var mapSettingsOpen by remember { mutableStateOf(false) }
     // "Draw an area" — the boundary editor, raised full-screen over the
     // home. Not a nav destination: it is a modal edit of one map object,
@@ -374,8 +377,10 @@ fun MapHomeScreen(nav: NavController) {
     // The photos the viewer is open on — every frame the tapped tree has,
     // in capture order. Empty = closed.
     var photoPages by remember { mutableStateOf<List<PhotoPage>>(emptyList()) }
-    // Quick peek "Edit this tree" → compact edit sheet for one reading.
+    // Quick peek "Edit this tree" → value/note of one reading and the tree's species.
     var editEntry by remember { mutableStateOf<QuickMeasureEntry?>(null) }
+    var quickEditSaving by remember { mutableStateOf(false) }
+    var quickEditError by remember { mutableStateOf<String?>(null) }
     // Quick peek "Details" → the field log's own per-tree record sheet,
     // opened on the row behind the tapped pin. Null = closed.
     var inspectingRowId by remember { mutableStateOf<String?>(null) }
@@ -794,7 +799,7 @@ fun MapHomeScreen(nav: NavController) {
                         lastPin = lastPin,
                         settings = settings,
                         plotNameFor = { pin ->
-                            pin.entries.firstOrNull()?.plotID
+                            (pin.address?.plotID ?: pin.entries.firstOrNull()?.plotID)
                                 ?.let { env.history.plot(it) }
                                 ?.takeIf { !it.isDefault }?.name
                         },
@@ -802,29 +807,18 @@ fun MapHomeScreen(nav: NavController) {
                         onMeasure = { chooserOpen = true },
                         onLog = { nav.navigate(Routes.FIELD_LOG) },
                         onViewPhoto = { pages -> photoPages = pages },
-                        onEditEntry = { editEntry = it },
-                        // Which field-log row the peek's "Details" opens.
-                        //
-                        // The log groups by (plot, tree number) because tree
-                        // numbering restarts on each plot; the map groups by
-                        // tree number ALONE, so one pin can in principle span
-                        // two plots' trees. The row picked is the one the
-                        // pin's REPRESENTATIVE reading belongs to — the same
-                        // reading "Edit this tree" edits — so the two peek
-                        // buttons can never be about different trees. The key
-                        // is built by `fieldLogRows`, and this reads it from
-                        // there rather than spelling the format a second time.
+                        onEditEntry = { quickEditError = null; editEntry = it },
+                        // Map and Field Log use the same exact plot + tree key.
                         onDetails = { pin ->
-                            val entry = pin.entries.first()
-                            inspectingRowId = entry.treeNumber
-                                ?.let { fieldLogTreeRowId(entry.plotID, it) }
-                                ?: fieldLogLooseRowId(entry.id)
+                            inspectingRowId = pin.address?.let { fieldLogTreeRowId(it.plotID, it.number) }
+                                ?: fieldLogLooseRowId(pin.entries.first().id)
                         },
                         onMeasureAgain = { pin ->
-                            val tree = pin.treeNumber
+                            val tree = pin.address
                             if (tree == null) {
                                 // Tree-less pin ("New measurement") — plain
                                 // chooser on the next free number.
+                                chooserTreeOverride = null
                                 chooserOpen = true
                             } else {
                                 // Field fix: opening a measurement on a pin
@@ -882,17 +876,16 @@ fun MapHomeScreen(nav: NavController) {
         // The species already recorded against the tree the peek card scoped
         // to. Read once so the sheet and its provisional flag cannot disagree
         // about where the value came from.
-        val scopedSpecies = chooserTreeOverride
-            ?.let { env.history.speciesCode(it, env.history.activePlotID.value) }
+        val scopedEntries = chooserTreeOverride?.let { address -> entries.filter(address::contains) }.orEmpty()
+        val scopedSpecies = scopedEntries.firstNotNullOfOrNull { it.speciesCode?.takeIf(String::isNotBlank) }
         MeasureChooserSheet(
             developer=settings.developerMode,
             nextTree = env.history.suggestedNextTreeNumber,
-            treeOverride = chooserTreeOverride,
+            treeOverride = chooserTreeOverride?.number,
             // A tree the peek card scoped to already has its name; only a NEW
             // tree gets the incremented suggestion.
-            suggestedName = chooserTreeOverride
-                ?.let { env.history.treeName(it, env.history.activePlotID.value) }
-                ?: env.history.suggestedNextTreeName,
+            suggestedName = if (chooserTreeOverride != null) scopedEntries.lastOrNull { !it.treeName.isNullOrBlank() }?.treeName
+                else env.history.suggestedNextTreeName,
             suggestedSpecies = scopedSpecies ?: env.history.suggestedNextSpeciesCode,
             suggestedSpeciesConfirmed = scopedSpecies != null,
             onDismiss = {
@@ -913,27 +906,32 @@ fun MapHomeScreen(nav: NavController) {
                 // the sheet header promised (iOS chooserRow actions) — the
                 // peek card's override tree when set, else the next free —
                 // and to the name and species typed above them.
-                val existingRequested=chooserTreeOverride!=null
-                val number=chooserTreeOverride?:env.history.suggestedNextTreeNumber
+                val requestedTree=chooserTreeOverride
+                val number=requestedTree?.number?:env.history.suggestedNextTreeNumber
                 chooserTreeOverride = null
                 if(!lockTree){nav.navigate(route)}else{
                     fieldLaunchBusy=true;val origin=nav.currentBackStackEntry
                     scope.launch{
                         var staged:PendingTreeNumber.Lock?=null
                         try{
-                            var payload=PendingTreeNumber.Lock(number=number,name=name,speciesCode=speciesCode,
-                                plotID=env.history.activePlotID.value?:env.history.defaultPlotID())
+                            val targetPlot=if(requestedTree==null) env.history.activePlotID.value?:env.history.defaultPlotID()
+                                else requestedTree.plotID
+                            if(requestedTree!=null && (targetPlot==null || env.history.plot(targetPlot)==null ||
+                                    env.history.entries.value.none(requestedTree::contains)))
+                                throw FieldStudyException("missing","The selected tree or its plot is no longer available.")
+                            var payload=PendingTreeNumber.Lock(number=number,name=name,speciesCode=speciesCode,plotID=targetPlot)
                             if(env.fieldStudy.state.value.configuration.enabled){
                                 env.fieldStudy.awaitPendingWrites();kotlinx.coroutines.currentCoroutineContext().ensureActive()
                                 val study=env.fieldStudy.state.value
                                 if(!study.loaded||study.error!=null)throw FieldStudyException("missing","Field-study archive unavailable")
                                 val fallback=env.history.defaultPlotID();val plot=payload.plotID
                                     ?:throw FieldStudyException("missing","Measure log plot unavailable")
-                                val source=env.history.entries.value.filter{it.treeNumber==number&&(it.plotID?:fallback)==plot}
+                                val source=env.history.entries.value.filter { if(requestedTree!=null) requestedTree.contains(it)
+                                    else it.treeNumber==number&&(it.plotID?:fallback)==plot }
                                 payload=if(source.isNotEmpty()){
                                     payload.copy(fieldTarget=FieldResultTargetBinding.resolve(source.map{it.id.toString()},"quick_history",
-                                        study.configuration.studyId,study.measurements,study.activeTargets))
-                                }else if(existingRequested){throw FieldStudyException("missing","Original Measure log tree unavailable")}
+                                        study.configuration.studyId,study.measurements,study.activeTargets),fieldTargetLocked=requestedTree!=null)
+                                }else if(requestedTree!=null){throw FieldStudyException("missing","Original Measure log tree unavailable")}
                                 else study.selectedTargetId?.let{prepareFieldQuickTarget(env,it,plot)}?:payload
                             }
                             kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -953,8 +951,8 @@ fun MapHomeScreen(nav: NavController) {
         // The alert names the tree the way every other surface does — the
         // cruiser's name when it has one, else "Tree #n".
         val farTreeTitle = TreeLabel.title(
-            entries.firstOrNull { it.treeNumber == tree && it.treeName != null }?.treeName,
-            tree,
+            entries.firstOrNull { tree.contains(it) && it.treeName != null }?.treeName,
+            tree.number,
         )
         // The distance is what the cruiser is being asked to judge, so it is
         // quoted in the unit they are working in — a pacing number, so through
@@ -1010,23 +1008,41 @@ fun MapHomeScreen(nav: NavController) {
             onDismiss = { photoPages = emptyList() },
         )
     }
-    // Quick-edit sheet (map-peek spec item 2): value / species / note +
-    // destructive Delete on the tapped reading. Save persists through the
-    // history store's update mutator; Delete removes the row + its photo.
+    // Quick-edit: the species is tree-wide; value, note and deletion apply to one reading.
     editEntry?.let { entry ->
+        val originalSpecies = remember(entry.id) {
+            val address = entry.treeAddress()
+            entries.firstNotNullOfOrNull { reading ->
+                reading.speciesCode?.takeIf { it.isNotBlank() && (reading.id == entry.id || address?.contains(reading) == true) }
+            } ?: ""
+        }
         QuickEntryEditSheet(
             entry = entry,
-            onDismiss = { editEntry = null },
-            onSave = { updated ->
-                env.history.update(updated)
-                editEntry = null
+            originalSpecies = originalSpecies,
+            saving = quickEditSaving,
+            error = quickEditError,
+            onDismiss = { if (!quickEditSaving) editEntry = null },
+            onSave = save@{ value, note, changeSpecies, species ->
+                if (quickEditSaving) return@save
+                quickEditSaving = true; quickEditError = null
+                scope.launch {
+                    try {
+                        env.history.saveTreeReadingEdit(entry, value, note, changeSpecies, species)
+                        editEntry = null
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        quickEditError = "Changes not saved. Close and reopen this reading, then try again."
+                    } finally { quickEditSaving = false }
+                }
             },
             onDelete = {
-                env.history.delete(entry.id)
-                editEntry = null
-                // The pin may vanish (last reading gone) — drop any selection
-                // so a stale peek can't linger over the deleted tree.
-                selectedPinId = null
+                if (!quickEditSaving) {
+                    env.history.delete(entry.id)
+                    editEntry = null
+                    // The pin can vanish if this was the last reading.
+                    selectedPinId = null
+                }
             },
         )
     }
@@ -1062,15 +1078,26 @@ fun MapHomeScreen(nav: NavController) {
                     onSave = { env.history.update(it) },
                     onAdd = { env.history.append(it) },
                     onRowMoved = { inspectingRowId = it },
-                    onRemeasure = { kind, tree, name, species, truth, truthSource, truthUnit ->
-                        inspectingRowId = null
-                        PendingTreeNumber.set(
-                            number = tree, name = name, speciesCode = species,
-                            replaceExisting = true, truth = truth,
-                            truthSource = truthSource, truthUnit = truthUnit,
-                            plotID = live.entries.firstOrNull()?.plotID)
-                        nav.navigate(
-                            if (kind == MeasureKind.DBH) Routes.DBH else Routes.HEIGHT)
+                    onRemeasure = remeasure@{ kind, tree, name, species, truth, truthSource, truthUnit ->
+                        if (fieldLaunchBusy) return@remeasure
+                        fieldLaunchBusy = true
+                        val origin = nav.currentBackStackEntry
+                        scope.launch {
+                            var staged: PendingTreeNumber.Lock? = null
+                            try {
+                                val capture = prepareQuickLogRemeasure(env, live.entries, kind, tree, name, species, truth, truthSource, truthUnit)
+                                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                if (nav.currentBackStackEntry != origin || inspectingRowId != id) return@launch
+                                staged = PendingTreeNumber.stage(capture)
+                                inspectingRowId = null
+                                nav.navigate(if (kind == MeasureKind.DBH) Routes.DBH else Routes.HEIGHT)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                staged?.let(PendingTreeNumber::clearStaged)
+                                fieldLaunchError = e.message ?: "Measurement target unavailable"
+                            } finally { fieldLaunchBusy = false }
+                        }
                     },
                 )
             }
@@ -1256,15 +1283,17 @@ private fun MeasureBottomContent(
 
 /// One map pin: a tree (all readings sharing its number, badges D/H/C) or a
 /// single tree-less located reading. `entries` stays newest-first.
-private data class TreePin(
+internal data class TreePin(
     val id: String,
     val coordinate: CoordinateConversions.LatLon,
     val title: String,
     val warn: Boolean,
     val badges: List<String>,
     val entries: List<QuickMeasureEntry>,
-    val treeNumber: Int?,
-)
+    val address: QuickTreeAddress?,
+) {
+    val treeNumber: Int? get() = address?.number
+}
 
 private val badgeKinds = listOf(MeasureKind.DBH, MeasureKind.HEIGHT, MeasureKind.CROWN)
 
@@ -1278,25 +1307,18 @@ private fun kindLetter(kind: MeasureKind): String = when (kind) {
 
 private fun isWarnTier(raw: String) = raw == "yellow" || raw == "red"
 
-/// Entries WITH coords, grouped by treeNumber. Anchor each tree's pin at a
+/// Entries with coords, grouped by exact plot + tree number. Anchor the pin at a
 /// near-tree DBH reading when there is one, then at the height's trunk fix.
 /// Entries without a tree number still pin individually.
-private fun buildTreePins(entries: List<QuickMeasureEntry>): List<TreePin> {
-    val located = entries.filter { it.latitude != null && it.longitude != null }
+internal fun buildTreePins(entries: List<QuickMeasureEntry>): List<TreePin> {
     val pins = mutableListOf<TreePin>()
-    located
-        .filter { it.treeNumber != null }
-        .groupBy { it.treeNumber!! }
-        .toSortedMap()
-        .forEach { (number, group) ->
-            // The peek card shows the whole tree, including readings that
-            // were captured without a fix.
-            val all = entries.filter { it.treeNumber == number }
-            val anchor = group.firstOrNull { it.kind == MeasureKind.DBH }
-                ?: group.firstOrNull { it.kind == MeasureKind.HEIGHT }
-                ?: group.first() // newest located within each kind
+    entries.filter { it.treeNumber != null }.groupBy { it.treeAddress()!! }.entries
+        .sortedWith(compareBy({ it.key.number }, { it.key.plotID?.toString().orEmpty() }))
+        .forEach { (address, all) ->
+            // The peek includes unlocated readings, but only for this tree.
+            val anchor = preferredQuickTreeFix(all) ?: return@forEach
             pins += TreePin(
-                id = "tree-$number",
+                id = "tree-${address.plotID ?: "-"}-${address.number}",
                 coordinate = CoordinateConversions.LatLon(
                     latitude = anchor.latitude!!, longitude = anchor.longitude!!),
                 // The pin says what the cruiser called this tree, shortened
@@ -1304,15 +1326,15 @@ private fun buildTreePins(entries: List<QuickMeasureEntry>): List<TreePin> {
                 // cruise pins and both mini-maps.
                 title = TreeLabel.pinTitle(
                     name = all.firstNotNullOfOrNull { it.treeName },
-                    number = number,
+                    number = address.number,
                 ),
                 warn = all.any { isWarnTier(it.confidenceRaw) },
                 badges = badgeKinds.filter { k -> all.any { it.kind == k } }.map(::kindLetter),
                 entries = all,
-                treeNumber = number,
+                address = address,
             )
         }
-    located.filter { it.treeNumber == null }.forEach { e ->
+    entries.filter { it.treeNumber == null && it.latitude != null && it.longitude != null }.forEach { e ->
         pins += TreePin(
             id = "entry-${e.id}",
             coordinate = CoordinateConversions.LatLon(
@@ -1321,7 +1343,7 @@ private fun buildTreePins(entries: List<QuickMeasureEntry>): List<TreePin> {
             warn = isWarnTier(e.confidenceRaw),
             badges = emptyList(),
             entries = listOf(e),
-            treeNumber = null,
+            address = null,
         )
     }
     return pins
@@ -1396,15 +1418,23 @@ private fun ActionCluster(
         // — tree icon + "MEASURE" here; plot-centre target + "CRUISE" in
         // cruise mode (CruiseModeContent's cluster). Tap flips the map in
         // place.
-        SideCircleButton("Measure", Icons.Filled.Park, onClick = onToggleMode)
+        SideCircleButton(
+            "Measure", Icons.Filled.Park,
+            accessibilityLabel = "Switch to Cruise mode",
+            onClick = onToggleMode,
+        )
         CaptureColumn(
             caption = "Measure",
             contentDescription = "New measurement",
             fill = colors.primary,
-            ink = MaterialTheme.colorScheme.onPrimary,
+            ink = colors.primaryInk,
             onClick = onMeasure,
         )
-        SideCircleButton("Log", Icons.AutoMirrored.Filled.List, onClick = onLog)
+        SideCircleButton(
+            "Log", Icons.AutoMirrored.Filled.List,
+            accessibilityLabel = "Field Log",
+            onClick = onLog,
+        )
     }
 }
 
@@ -1479,6 +1509,7 @@ internal fun SideCircleButton(
     label: String,
     icon: ImageVector,
     tint: Color? = null,
+    accessibilityLabel: String = label,
     onClick: () -> Unit,
 ) {
     val colors = Forestix.colors
@@ -1500,7 +1531,7 @@ internal fun SideCircleButton(
         ) {
             Icon(
                 icon,
-                contentDescription = label,
+                contentDescription = accessibilityLabel,
                 tint = tint ?: colors.textPrimary,
                 modifier = Modifier.size(22.dp),
             )
@@ -1530,7 +1561,8 @@ internal fun ClusterLabel(label: String, gap: Dp) {
             // caption text NEVER affects the cluster's geometry (v3.1
             // mode-invariance).
             .wrapContentWidth(unbounded = true)
-            .clip(RoundedCornerShape(5.dp))
+            .clearAndSetSemantics { } // The button already describes the action.
+            .clip(ForestixRadius.chip)
             .background(Color(0xA606090A))
             .padding(horizontal = 8.dp, vertical = 3.dp),
     )
@@ -1553,7 +1585,7 @@ private fun PeekCard(
     val type = Forestix.type
     val shape = RoundedCornerShape(14.dp)
     val newest = pin.entries.first()
-    val species = pin.entries.firstNotNullOfOrNull { it.speciesCode }
+    val species = pin.entries.firstNotNullOfOrNull { it.speciesCode?.takeIf(String::isNotBlank) }
     // The cruiser's name if this tree has one — same rule as the field log's
     // TREE column, so the two surfaces call the tree one thing.
     val title = (pin.entries.firstNotNullOfOrNull { it.treeName }
@@ -1835,7 +1867,7 @@ internal fun PeekActionButton(
         Text(
             label,
             style = Forestix.type.bodyBold.copy(fontSize = 14.sp),
-            color = if (primary) MaterialTheme.colorScheme.onPrimary else colors.textPrimary,
+            color = if (primary) colors.primaryInk else colors.textPrimary,
             modifier = Modifier.padding(horizontal = ForestixSpace.xs),
         )
     }
@@ -1967,7 +1999,7 @@ private fun MeasureChooserSheet(
                     OutlinedTextField(laser,{laser=it;entryError=null},Modifier.weight(1f),singleLine=true,
                         label={Text("Laser ($heightUnit)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
                 }
-                Text("Reference measurements are optional.",style=MaterialTheme.typography.bodySmall)
+                Text("Reference measurements are optional.", style = type.caption, color = colors.textSecondary)
                 entryError?.let{Text(it,color=colors.textPrimary)}
             }
             fun chooseDiameter(full:Boolean){
@@ -2034,14 +2066,14 @@ private fun ChoiceRow(
         Box(
             Modifier
                 .size(44.dp)
-                .clip(RoundedCornerShape(9.dp))
+                .clip(ForestixRadius.control)
                 .background(if (emphasized) colors.primary else colors.primaryMuted),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 icon,
                 contentDescription = null,
-                tint = if (emphasized) MaterialTheme.colorScheme.onPrimary else colors.primary,
+                tint = if (emphasized) colors.primaryInk else colors.textPrimary,
                 modifier = Modifier.size(22.dp),
             )
         }
@@ -2407,8 +2439,11 @@ private fun MetaCell(label: String, value: String) {
 @Composable
 private fun QuickEntryEditSheet(
     entry: QuickMeasureEntry,
+    originalSpecies: String,
+    saving: Boolean,
+    error: String?,
     onDismiss: () -> Unit,
-    onSave: (QuickMeasureEntry) -> Unit,
+    onSave: (Double?, String?, Boolean, String?) -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = Forestix.colors
@@ -2441,7 +2476,7 @@ private fun QuickEntryEditSheet(
     // keeping the old number and closing.
     val valueEntryValid =
         valueField == valuePrefill || TruthInput.parsePositive(valueField) != null
-    var species by remember(entry.id) { mutableStateOf(entry.speciesCode ?: "") }
+    var species by remember(entry.id) { mutableStateOf(originalSpecies) }
     var note by remember(entry.id) { mutableStateOf(entry.note ?: "") }
     var confirmDelete by remember(entry.id) { mutableStateOf(false) }
 
@@ -2524,10 +2559,11 @@ private fun QuickEntryEditSheet(
                 maxLines = 4,
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (error != null) Text(error, style = type.caption, color = colors.confidenceBad)
             PeekActionButton(
-                "Save changes",
+                if (saving) "Saving…" else "Save changes",
                 primary = true,
-                enabled = valueEntryValid,
+                enabled = valueEntryValid && !saving,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 // A value the cruiser retyped is a TYPED reading from here on:
@@ -2548,23 +2584,18 @@ private fun QuickEntryEditSheet(
                 // before it is stored — `parsePositiveBase`, not
                 // `parsePositive`. Storing the raw text is what wrote a 14 cm
                 // stem when the cruiser typed 14 inches.
-                val base =
-                    if (valueField == valuePrefill) entry
-                    else TruthInput.parsePositiveBase(valueField, valueUnit)
-                        ?.let { entry.typedValue(it) } ?: entry
-                onSave(
-                    base.copy(
-                        speciesCode = species.trim().ifEmpty { null },
-                        note = note.trim().ifEmpty { null },
-                    ),
-                )
+                val value = if (valueField == valuePrefill) null else TruthInput.parsePositiveBase(valueField, valueUnit)
+                val code = species.trim()
+                val changeSpecies = !code.equals(originalSpecies.trim(), ignoreCase = true)
+                val savedNote = if (note == (entry.note ?: "")) entry.note else note.trim().ifEmpty { null }
+                onSave(value, savedNote, changeSpecies, code.uppercase(java.util.Locale.ROOT).ifEmpty { null })
             }
             // Destructive Delete — red-outlined, confirmed before it fires.
             Box(
                 Modifier
                     .fillMaxWidth()
                     .heightIn(min = 44.dp)
-                    .pressableNoRipple(onClick = { confirmDelete = true })
+                    .pressableNoRipple(onClick = { if (!saving) confirmDelete = true })
                     .clip(ForestixRadius.control)
                     .border(1.dp, colors.confidenceBad.copy(alpha = 0.5f), ForestixRadius.control),
                 contentAlignment = Alignment.Center,

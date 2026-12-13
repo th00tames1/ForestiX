@@ -53,7 +53,7 @@ enum class Region(val raw: String) {
 
     val subtitle: String
         get() = when (this) {
-            PNW_WEST -> "Coastal OR/WA — DF, WH, RC, RA"
+            PNW_WEST -> "Coastal OR/WA — DF, WH, RC, RA, GF"
             PNW_EAST -> "Cascades east — PP, LP, GF, ES"
             N_ROCKIES -> "ID, MT — DF, LP, ES, GF, AS"
             N_SIERRA -> "Northern CA Sierra — PP, RF, IC, DF"
@@ -72,9 +72,25 @@ enum class Region(val raw: String) {
     }
 }
 
-/// Pre-loaded species list for a region. Pair = (FIA code, common
-/// name). Codes are USDA / FVS standard.
+/// Pre-loaded species for a region: (app storage code, common name).
+/// Keep unambiguous short codes unchanged. The US-* IDs below are ForestiX
+/// identifiers for different species that the old picker stored under one code.
 object RegionalSpecies {
+
+    private val legacyAmbiguousCodes = setOf("BG", "BO", "LP", "SP", "WO")
+    private val shortAliases = mapOf(
+        "US-BG-BALDCYPRESS" to "BG", "US-BG-BLACKGUM" to "BG",
+        "US-BO-BUR" to "BO", "US-BO-CA-BLACK" to "BO",
+        "US-LP-LOBLOLLY" to "LP", "US-LP-LODGEPOLE" to "LP",
+        "US-SP-SHORTLEAF" to "SP", "US-SP-SLASH" to "SP", "US-SP-SUGAR" to "SP",
+        "US-WO-WATER" to "WO", "US-WO-WHITE" to "WO",
+    )
+
+    fun isAmbiguousLegacyCode(code: String): Boolean = code.trim().uppercase(Locale.US) in legacyAmbiguousCodes
+
+    /// The suffix in a named picker option is a familiar field alias, not
+    /// the identity that the picker writes or an official taxonomy code.
+    fun pickerCode(storageCode: String): String = shortAliases[storageCode.uppercase(Locale.US)] ?: storageCode
 
     fun defaultSpecies(region: Region): List<Pair<String, String>> = when (region) {
         Region.PNW_WEST -> listOf(
@@ -83,13 +99,14 @@ object RegionalSpecies {
             "RC" to "Western redcedar",
             "SS" to "Sitka spruce",
             "RA" to "Red alder",
+            "GF" to "Grand fir",
             "BM" to "Bigleaf maple",
             "WW" to "Western white pine",
             "PSF" to "Pacific silver fir",
         )
         Region.PNW_EAST -> listOf(
             "PP" to "Ponderosa pine",
-            "LP" to "Lodgepole pine",
+            "US-LP-LODGEPOLE" to "Lodgepole pine",
             "GF" to "Grand fir",
             "ES" to "Engelmann spruce",
             "DF" to "Douglas-fir",
@@ -98,7 +115,7 @@ object RegionalSpecies {
         )
         Region.N_ROCKIES -> listOf(
             "DF" to "Douglas-fir",
-            "LP" to "Lodgepole pine",
+            "US-LP-LODGEPOLE" to "Lodgepole pine",
             "PP" to "Ponderosa pine",
             "ES" to "Engelmann spruce",
             "SAF" to "Subalpine fir",
@@ -112,8 +129,8 @@ object RegionalSpecies {
             "IC" to "Incense cedar",
             "WF" to "White fir",
             "DF" to "Douglas-fir",
-            "SP" to "Sugar pine",
-            "BO" to "California black oak",
+            "US-SP-SUGAR" to "Sugar pine",
+            "US-BO-CA-BLACK" to "California black oak",
         )
         Region.S_SIERRA -> listOf(
             "JP" to "Jeffrey pine",
@@ -122,14 +139,14 @@ object RegionalSpecies {
             "WF" to "White fir",
             "GS" to "Giant sequoia",
             "PP" to "Ponderosa pine",
-            "SP" to "Sugar pine",
+            "US-SP-SUGAR" to "Sugar pine",
         )
         Region.CA_COAST -> listOf(
             "CR" to "Coast redwood",
             "DF" to "Douglas-fir",
             "TO" to "Tanoak",
             "MA" to "Pacific madrone",
-            "BO" to "California black oak",
+            "US-BO-CA-BLACK" to "California black oak",
             "LO" to "Live oak",
         )
         Region.SOUTHWEST -> listOf(
@@ -143,26 +160,26 @@ object RegionalSpecies {
         )
         Region.COASTAL_PLAIN -> listOf(
             "LL" to "Longleaf pine",
-            "SP" to "Slash pine",
-            "LP" to "Loblolly pine",
+            "US-SP-SLASH" to "Slash pine",
+            "US-LP-LOBLOLLY" to "Loblolly pine",
             "SG" to "Sweetgum",
-            "BG" to "Blackgum",
+            "US-BG-BLACKGUM" to "Blackgum",
             "RB" to "River birch",
-            "WO" to "Water oak",
+            "US-WO-WATER" to "Water oak",
         )
         Region.PIEDMONT -> listOf(
-            "LP" to "Loblolly pine",
-            "SP" to "Shortleaf pine",
+            "US-LP-LOBLOLLY" to "Loblolly pine",
+            "US-SP-SHORTLEAF" to "Shortleaf pine",
             "VP" to "Virginia pine",
             "RO" to "Red oak",
-            "WO" to "White oak",
+            "US-WO-WHITE" to "White oak",
             "YP" to "Yellow-poplar",
             "HI" to "Hickory",
             "SG" to "Sweetgum",
         )
         Region.APPALACHIAN -> listOf(
             "RO" to "Red oak",
-            "WO" to "White oak",
+            "US-WO-WHITE" to "White oak",
             "YP" to "Yellow-poplar",
             "RM" to "Red maple",
             "SM" to "Sugar maple",
@@ -172,32 +189,33 @@ object RegionalSpecies {
             "WP" to "Eastern white pine",
         )
         Region.BOTTOMLAND -> listOf(
-            "BG" to "Baldcypress",
+            "US-BG-BALDCYPRESS" to "Baldcypress",
             "RG" to "Red gum",
             "GA" to "Green ash",
             "SY" to "Sycamore",
             "OK" to "Overcup oak",
-            "BO" to "Bur oak",
+            "US-BO-BUR" to "Bur oak",
             "CO" to "Cherrybark oak",
         )
         Region.ALL -> emptyList()   // empty = no filter applied
     }
 
-    /// Resolves a stored FIA code to its human-readable common name,
+    /// Resolves a stored code to its human-readable common name,
     /// searching across every region's preset list so a code tallied in
     /// one region still reads correctly anywhere it's displayed. This is
     /// display-only: stored `speciesCode` values and CSV columns keep the
     /// code. Free-typed or otherwise unknown codes (not in any region,
-    /// e.g. "OT") fall back to the raw code so nothing is hidden.
+    /// e.g. "OT") fall back to the raw code so nothing is hidden. Old
+    /// ambiguous codes have no recorded region/name, so never infer one.
     fun nameForCode(code: String): String {
         val trimmed = code.trim()
         if (trimmed.isEmpty()) return code
+        if (isAmbiguousLegacyCode(trimmed)) return "${trimmed.uppercase(Locale.US)} (legacy code)"
         return SpeciesNameLookup.record(trimmed)?.commonName ?: canonicalNames[trimmed.uppercase(Locale.US)] ?: code
     }
 
     /// Code → common name, built once from all regional presets. First
-    /// occurrence wins when a code appears in several regions (a handful
-    /// of FIA codes collide across regions).
+    /// occurrence wins across identical entries for the same species.
     private val canonicalNames: Map<String, String> by lazy {
         val map = LinkedHashMap<String, String>()
         Region.entries.forEach { region ->
@@ -208,7 +226,7 @@ object RegionalSpecies {
         }
         // Also fold the metric per-country species (FI/DE/KR). Their codes are
         // country-prefixed (e.g. "FI-PISY") so they never collide with the US
-        // FIA codes above; without this a metric cruiser's tallied code renders
+        // codes above; without this a metric cruiser's tallied code renders
         // as the raw prefix everywhere nameForCode is called. iOS folds
         // Country.allNonUSSpecies the same way (RegionalSpecies.swift).
         Country.entries.forEach { country ->

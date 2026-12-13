@@ -136,7 +136,6 @@ public struct FieldLogScreen: View {
     /// the field log. Android has never had the hole: its scan screens build
     /// the destination themselves and fall back to the quick sampling
     /// screen, which is exactly where this one points.
-    @State private var rescanPlotSetup = false
     /// The "add a tree" the toolbar or the empty state raised. nil = closed.
     @State private var newTree: FieldLogNewTree?
 
@@ -237,7 +236,7 @@ public struct FieldLogScreen: View {
     }
 
     private var sourcePicker: some View {
-        Picker("Field log source", selection: Binding(
+        ForestixSegmentedPicker(title: "Field log source", selection: Binding(
             get: { scope.isQuick },
             set: { quick in
                 guard quick != scope.isQuick else { return }
@@ -245,11 +244,8 @@ public struct FieldLogScreen: View {
                 otherScope = scope
                 scope = next
                 selection = nil
-            })) {
-            Text(FieldLogWords.quick).tag(true)
-            Text(FieldLogWords.cruise).tag(false)
-        }
-        .pickerStyle(.segmented)
+            }), options: [(true, FieldLogWords.quick), (false, FieldLogWords.cruise)],
+                optionAccessibilityIDs: [true: "fieldLog.source.quick", false: "fieldLog.source.cruise"])
         .padding(.horizontal, ForestixSpace.md)
         .padding(.vertical, ForestixSpace.xs)
         .accessibilityIdentifier("fieldLog.source")
@@ -266,6 +262,7 @@ public struct FieldLogScreen: View {
             moveHost
         }
         .background(ForestixPalette.canvas.ignoresSafeArea())
+        .tint(ForestixPalette.confidenceOk)
         .task(id:"\(settings.developerMode)-\(validationRefresh)") {
             guard settings.developerMode else { validationTrees=[]; validationReadError=nil; return }
             do {
@@ -395,15 +392,7 @@ public struct FieldLogScreen: View {
         }
         #if os(iOS)
         .portraitFullScreenCover(item: $rescan) { request in
-            NavigationStack {
-                rescanCover(request)
-                    // Presented from INSIDE the rescan cover, the way the map
-                    // home presents its own: a cover raised on the field log
-                    // itself would be behind the scan screen it was asked for.
-                    .portraitFullScreenCover(isPresented: $rescanPlotSetup) {
-                        rescanPlotSetupCover
-                    }
-            }
+            QuickTreeRescanCover(request: request, target: rescanTarget, onAccepted: { rescan = nil })
         }
         #endif
         .modifier(FieldScopeFailureAlert(message: $rescanScopeFailure))
@@ -873,7 +862,7 @@ public struct FieldLogScreen: View {
                                     }
                                 },
                                 longPress: { longPressQuick(row.id) }))
-                            .listRowBackground(ForestixPalette.surface)
+                            .listRowBackground(FieldLogSelectionBackdrop(selected: quickSelection?.contains(row.id) == true))
                             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                 Button(role: .destructive) {
                                     requestDelete(row)
@@ -919,7 +908,7 @@ public struct FieldLogScreen: View {
                                     }
                                 },
                                 longPress: { longPressCruise(row.id) }))
-                            .listRowBackground(ForestixPalette.surface)
+                            .listRowBackground(FieldLogSelectionBackdrop(selected: cruiseSelection?.contains(row.id) == true))
                     }
                     if section.isEmpty {
                         Text(FieldLogWords.emptyScope)
@@ -961,7 +950,7 @@ public struct FieldLogScreen: View {
                                 .foregroundStyle(ForestixPalette.textSecondary)
                                 .lineLimit(2)
                         }
-                        FieldLogColumnHeader()
+                        FieldLogColumnHeader(selecting: quickSelection != nil || cruiseSelection != nil)
                     }
                     .textCase(nil)
                 }
@@ -1062,186 +1051,12 @@ public struct FieldLogScreen: View {
         rescanPreparation?.cancel()
         rescanPreparation = Task { @MainActor in
             do {
-                let study = environment.fieldStudy
-                await study.awaitPendingWrites(); try Task.checkCancellation()
-                let target: FieldStudyTarget?
-                if study.configuration.enabled {
-                    guard study.loaded,study.error == nil else { throw FieldStudyError.missing("field-study archive") }
-                    target = try FieldResultTargetBinding.resolve(resultIds: request.sourceEntryIds.map(\.uuidString),
-                        resultStore: "quick_history",studyId: study.configuration.studyId,records: study.measurements,targets: study.activeTargets)
-                } else { target = nil }
+                let target = try await request.resolveFieldTarget(in: environment.fieldStudy)
                 rescanTarget = target; rescan = request
             } catch is CancellationError { }
             catch { rescanScopeFailure = error.localizedDescription }
         }
     }
-
-    #if os(iOS)
-    /// The scan the cruiser asked to re-run, wired so the reading lands on
-    /// the tree it was launched from. Accept goes through
-    /// `replaceReading`, so the tree ends up with ONE diameter and ONE
-    /// height rather than a second copy the log would never show.
-    @ViewBuilder
-    private func rescanCover(_ request: FieldLogRescan) -> some View {
-        switch request.kind {
-        case .dbh:
-            DBHScanScreen(
-                viewModel: DBHScanViewModel(calibration: .identity),
-                onAccept: { result, meta in
-                    let reading = QuickMeasureEntry(
-                        id: meta.measurementId.flatMap(UUID.init(uuidString:)) ?? UUID(),
-                        kind: .dbh,
-                        value: Double(result.diameterCm),
-                        sigma: result.method == .manualVisual
-                            ? nil : Double(result.sigmaRmm),
-                        confidenceRaw: result.confidence.rawValue,
-                        method: result.method.rawValue,
-                        treeNumber: request.treeNumber,
-                        treeName: request.treeName,
-                        plotID: request.plotID,
-                        // The chip is SEEDED with the row's code now, so this
-                        // is the row's species until the cruiser changes it —
-                        // and a cruiser who CLEARS it means it, which the old
-                        // `?? request.speciesCode` fallback silently undid.
-                        // Android has always written the chip verbatim.
-                        speciesCode: meta.speciesCode,
-                        position: meta.position ?? .dbh,
-                        damageCodes: meta.damageCodes,
-                        note: meta.note.isEmpty ? nil : meta.note,
-                        latitude: meta.latitude,
-                        longitude: meta.longitude,
-                        photoPath: meta.photoPath,
-                        captureMode: meta.captureMode,
-                        // A truth typed on the scan screen is the cruiser's
-                        // newest word on this tree and wins; otherwise the
-                        // tape reading did not change because the scan did,
-                        // and a re-measure that dropped it would quietly cost
-                        // the validation study its comparison.
-                        truth: meta.truth ?? request.truth,
-                        // Provenance follows the value it belongs to: a truth
-                        // typed on the scan screen is typed (nil), while one
-                        // riding across from the reading being re-measured
-                        // keeps the source it already had.
-                        truthSource: meta.truth != nil ? nil : request.truthSource,
-                        // The unit rides with the same value, for the same
-                        // reason it is on the reading at all: dropping it on a
-                        // re-measure would take the mark off a truth
-                        // `TruthUnitRepair` had already re-based, and a mark
-                        // that a re-measure can erase is not a durable one.
-                        truthUnit: meta.truth != nil ? nil : request.truthUnit)
-                    do {
-                        let replacements = try history.captureReplacementSnapshots(reading,replacing: true)
-                        try meta.fieldReceipt?.prepare(recordId: reading.id,store: "quick_history",value: reading.value,replacements: replacements)
-                        let oldIds = try history.saveCapturedReading(reading,replacing: true,expectedReplacements: replacements)
-                        meta.fieldReceipt?.confirm(recordId: reading.id,store: "quick_history",superseded: oldIds)
-                    } catch { return false }
-                    rescan = nil
-                    return true
-                },
-                projectID: nil,
-                quickTreeNumber: request.treeNumber,
-                quickPlotID: request.plotID,
-                fieldTarget: rescanTarget,
-                fieldTargetLocked: true,
-                allowsFieldTargetSelection: false,
-                // Seed the species chip from the row being re-measured, as
-                // Android does — otherwise the cruiser retypes a code the
-                // accept handler would have restored behind their back.
-                initialSpeciesCode: request.speciesCode,
-                onEditPlot: nil)
-        case .height:
-            HeightScanScreen(
-                viewModel: HeightScanViewModel(calibration: .identity),
-                onAccept: { result, meta in
-                    let reading = QuickMeasureEntry(
-                        id: meta.measurementId.flatMap(UUID.init(uuidString:)) ?? UUID(),
-                        kind: .height,
-                        value: Double(result.heightM),
-                        sigma: result.sigmaHm.map(Double.init),
-                        confidenceRaw: result.confidence.rawValue,
-                        method: result.method.rawValue,
-                        treeNumber: request.treeNumber,
-                        treeName: request.treeName,
-                        plotID: request.plotID,
-                        // Seeded chip, written verbatim — see the diameter
-                        // cover.
-                        speciesCode: meta.speciesCode,
-                        damageCodes: meta.damageCodes,
-                        note: meta.note.isEmpty ? nil : meta.note,
-                        latitude: meta.latitude,
-                        longitude: meta.longitude,
-                        photoPath: meta.photoPath,
-                        // See the diameter cover: a truth typed on the scan
-                        // screen wins, else the row's own tape value rides
-                        // across the re-measure.
-                        truth: meta.truth ?? request.truth,
-                        // Provenance follows the value it belongs to: a truth
-                        // typed on the scan screen is typed (nil), while one
-                        // riding across from the reading being re-measured
-                        // keeps the source it already had.
-                        truthSource: meta.truth != nil ? nil : request.truthSource,
-                        // The unit rides with the same value, for the same
-                        // reason it is on the reading at all: dropping it on a
-                        // re-measure would take the mark off a truth
-                        // `TruthUnitRepair` had already re-based, and a mark
-                        // that a re-measure can erase is not a durable one.
-                        truthUnit: meta.truth != nil ? nil : request.truthUnit)
-                    do {
-                        let replacements = try history.captureReplacementSnapshots(reading,replacing: true)
-                        try meta.fieldReceipt?.prepare(recordId: reading.id,store: "quick_history",value: reading.value,replacements: replacements)
-                        let oldIds = try history.saveCapturedReading(reading,replacing: true,expectedReplacements: replacements)
-                        meta.fieldReceipt?.confirm(recordId: reading.id,store: "quick_history",superseded: oldIds)
-                    } catch { return false }
-                    rescan = nil
-                    return true
-                },
-                onCrown: { widthM, heightM in
-                    // Crown is measured inside the Height session; it is a
-                    // separate reading of the same tree, so it is appended
-                    // rather than replacing the height.
-                    history.append(QuickMeasureEntry(
-                        kind: .crown,
-                        value: widthM,
-                        secondaryValue: heightM,
-                        sigma: nil,
-                        confidenceRaw: "green",
-                        method: "ar.crown.dh",
-                        treeNumber: request.treeNumber,
-                        // NAMED, like every other crown this app writes
-                        // (map home, Android height screen). A nameless crown
-                        // row exports a blank tree_name for a tree whose other
-                        // readings carry one.
-                        treeName: request.treeName,
-                        plotID: request.plotID))
-                },
-                projectID: nil,
-                treeNumber: request.treeNumber,
-                quickPlotID: request.plotID,
-                fieldTarget: rescanTarget,
-                fieldTargetLocked: true,
-                allowsFieldTargetSelection: false,
-                // Seed the species chip from the row being re-measured, as
-                // Android does.
-                initialSpeciesCode: request.speciesCode,
-                onEditPlot: nil)
-                .environmentObject(history)
-                .environmentObject(settings)
-        }
-    }
-
-    /// Plot setup re-opened from a re-measure's mini-map (FIELD REPORT 12).
-    /// The quick sampling screen, exactly as the measure chooser opens it —
-    /// a re-measure launched from the field log is a QUICK reading, so the
-    /// ring it is measuring into is the quick sampling ring. Same destination
-    /// Android's scan screens fall back to (`Routes.SAMPLING`).
-    private var rescanPlotSetupCover: some View {
-        NavigationStack {
-            SamplingPlotScreen()
-                .environmentObject(history)
-                .environmentObject(settings)
-        }
-    }
-    #endif
 
     // MARK: - A tree the sensors never read
 
@@ -1484,8 +1299,9 @@ public struct FieldLogScreen: View {
             // still a stem, and this is the door for it — repeated here
             // because an empty log is exactly where a cruiser looks for one.
             Button("Add a tree by hand") { startNewTree() }
-                .buttonStyle(.borderedProminent)
-                .tint(ForestixPalette.primary)
+                .buttonStyle(ForestixPanelActionStyle(primary: true))
+                .frame(maxWidth: 280)
+                .padding(.horizontal, ForestixSpace.md)
                 .accessibilityIdentifier("fieldLog.emptyNewTree")
             Spacer()
             Spacer()
@@ -1594,7 +1410,7 @@ public struct FieldLogRowModel: Identifiable, Equatable {
     /// is a fact about the entries rather than about the default plot at the
     /// time it was computed.
     public static func treeRowID(plotID: UUID?, treeNumber: Int) -> String {
-        "t|\(plotID?.uuidString ?? "-")|\(treeNumber)"
+        QuickTreeKey(plotID: plotID, number: treeNumber).rowID
     }
 
     /// The id of the row a LOOSE reading gets to itself.
@@ -1669,6 +1485,10 @@ public struct FieldLogRescan: Identifiable, Equatable {
     public let treeName: String?
     public let plotID: UUID?
     public let speciesCode: String?
+    /// Seed only the reading being replaced, not its DBH/height sibling.
+    /// The scan writes these controls verbatim, so clearing an old value works.
+    public let damageCodes: [String]
+    public let note: String?
     public let truth: Double?
     /// How that truth got onto the reading being superseded (a
     /// `QuickMeasureEntry.truthSource` raw, nil = typed against the reading).
@@ -1684,6 +1504,187 @@ public struct FieldLogRescan: Identifiable, Equatable {
     public let truthUnit: String?
     public var sourceEntryIds: [UUID] = []
 }
+
+extension FieldLogRescan {
+    @MainActor
+    func resolveFieldTarget(in study: FieldStudyStore) async throws -> FieldStudyTarget? {
+        await study.awaitPendingWrites()
+        try Task.checkCancellation()
+        guard study.configuration.enabled else { return nil }
+        guard study.loaded, study.error == nil else { throw FieldStudyError.missing("field-study archive") }
+        return try FieldResultTargetBinding.resolve(resultIds: sourceEntryIds.map(\.uuidString),
+            resultStore: "quick_history", studyId: study.configuration.studyId,
+            records: study.measurements, targets: study.activeTargets)
+    }
+}
+
+#if os(iOS)
+/// Used from the Field Log and the map's Details sheet. Both routes keep
+/// the original plot, target and reference values through the replacement.
+struct QuickTreeRescanCover: View {
+    let request: FieldLogRescan
+    let target: FieldStudyTarget?
+    let onAccepted: () -> Void
+    @EnvironmentObject private var history: QuickMeasureHistory
+    @EnvironmentObject private var settings: AppSettings
+
+    var body: some View {
+        NavigationStack { measurement }
+    }
+
+    @ViewBuilder
+    private var measurement: some View {
+        switch request.kind {
+        case .dbh:
+            DBHScanScreen(
+                viewModel: DBHScanViewModel(calibration: .identity),
+                onAccept: { result, meta in
+                    let reading = QuickMeasureEntry(
+                        id: meta.measurementId.flatMap(UUID.init(uuidString:)) ?? UUID(),
+                        kind: .dbh,
+                        value: Double(result.diameterCm),
+                        sigma: result.method == .manualVisual
+                            ? nil : Double(result.sigmaRmm),
+                        confidenceRaw: result.confidence.rawValue,
+                        method: result.method.rawValue,
+                        treeNumber: request.treeNumber,
+                        treeName: request.treeName,
+                        plotID: request.plotID,
+                        // The chip is SEEDED with the row's code now, so this
+                        // is the row's species until the cruiser changes it —
+                        // and a cruiser who CLEARS it means it, which the old
+                        // `?? request.speciesCode` fallback silently undid.
+                        // Android has always written the chip verbatim.
+                        speciesCode: meta.speciesCode,
+                        position: meta.position ?? .dbh,
+                        damageCodes: meta.damageCodes,
+                        note: meta.note.isEmpty ? nil : meta.note,
+                        latitude: meta.latitude,
+                        longitude: meta.longitude,
+                        photoPath: meta.photoPath,
+                        captureMode: meta.captureMode,
+                        // A truth typed on the scan screen is the cruiser's
+                        // newest word on this tree and wins; otherwise the
+                        // tape reading did not change because the scan did,
+                        // and a re-measure that dropped it would quietly cost
+                        // the validation study its comparison.
+                        truth: meta.truth ?? request.truth,
+                        // Provenance follows the value it belongs to: a truth
+                        // typed on the scan screen is typed (nil), while one
+                        // riding across from the reading being re-measured
+                        // keeps the source it already had.
+                        truthSource: meta.truth != nil ? nil : request.truthSource,
+                        // The unit rides with the same value, for the same
+                        // reason it is on the reading at all: dropping it on a
+                        // re-measure would take the mark off a truth
+                        // `TruthUnitRepair` had already re-based, and a mark
+                        // that a re-measure can erase is not a durable one.
+                        truthUnit: meta.truth != nil ? nil : request.truthUnit)
+                    do {
+                        let replacements = try history.captureReplacementSnapshots(reading,replacing: true)
+                        try meta.fieldReceipt?.prepare(recordId: reading.id,store: "quick_history",value: reading.value,replacements: replacements)
+                        let oldIds = try history.saveCapturedReading(reading,replacing: true,expectedReplacements: replacements)
+                        meta.fieldReceipt?.confirm(recordId: reading.id,store: "quick_history",superseded: oldIds)
+                    } catch { return false }
+                    onAccepted()
+                    return true
+                },
+                projectID: nil,
+                quickTreeNumber: request.treeNumber,
+                quickPlotID: request.plotID,
+                fieldTarget: target,
+                fieldTargetLocked: true,
+                allowsFieldTargetSelection: false,
+                // Seed the species chip from the row being re-measured, as
+                // Android does — otherwise the cruiser retypes a code the
+                // accept handler would have restored behind their back.
+                initialSpeciesCode: request.speciesCode,
+                initialDamageCodes: request.damageCodes,
+                initialNote: request.note ?? "",
+                onEditPlot: nil)
+        case .height:
+            HeightScanScreen(
+                viewModel: HeightScanViewModel(calibration: .identity),
+                onAccept: { result, meta in
+                    let reading = QuickMeasureEntry(
+                        id: meta.measurementId.flatMap(UUID.init(uuidString:)) ?? UUID(),
+                        kind: .height,
+                        value: Double(result.heightM),
+                        sigma: result.sigmaHm.map(Double.init),
+                        confidenceRaw: result.confidence.rawValue,
+                        method: result.method.rawValue,
+                        treeNumber: request.treeNumber,
+                        treeName: request.treeName,
+                        plotID: request.plotID,
+                        // Seeded chip, written verbatim — see the diameter
+                        // cover.
+                        speciesCode: meta.speciesCode,
+                        damageCodes: meta.damageCodes,
+                        note: meta.note.isEmpty ? nil : meta.note,
+                        latitude: meta.latitude,
+                        longitude: meta.longitude,
+                        photoPath: meta.photoPath,
+                        // See the diameter cover: a truth typed on the scan
+                        // screen wins, else the row's own tape value rides
+                        // across the re-measure.
+                        truth: meta.truth ?? request.truth,
+                        // Provenance follows the value it belongs to: a truth
+                        // typed on the scan screen is typed (nil), while one
+                        // riding across from the reading being re-measured
+                        // keeps the source it already had.
+                        truthSource: meta.truth != nil ? nil : request.truthSource,
+                        // The unit rides with the same value, for the same
+                        // reason it is on the reading at all: dropping it on a
+                        // re-measure would take the mark off a truth
+                        // `TruthUnitRepair` had already re-based, and a mark
+                        // that a re-measure can erase is not a durable one.
+                        truthUnit: meta.truth != nil ? nil : request.truthUnit)
+                    do {
+                        let replacements = try history.captureReplacementSnapshots(reading,replacing: true)
+                        try meta.fieldReceipt?.prepare(recordId: reading.id,store: "quick_history",value: reading.value,replacements: replacements)
+                        let oldIds = try history.saveCapturedReading(reading,replacing: true,expectedReplacements: replacements)
+                        meta.fieldReceipt?.confirm(recordId: reading.id,store: "quick_history",superseded: oldIds)
+                    } catch { return false }
+                    return true
+                },
+                onAccepted: { onAccepted() },
+                onCrown: { widthM, heightM in
+                    // Crown is measured inside the Height session; it is a
+                    // separate reading of the same tree, so it is appended
+                    // rather than replacing the height.
+                    history.append(QuickMeasureEntry(
+                        kind: .crown,
+                        value: widthM,
+                        secondaryValue: heightM,
+                        sigma: nil,
+                        confidenceRaw: "green",
+                        method: "ar.crown.dh",
+                        treeNumber: request.treeNumber,
+                        // NAMED, like every other crown this app writes
+                        // (map home, Android height screen). A nameless crown
+                        // row exports a blank tree_name for a tree whose other
+                        // readings carry one.
+                        treeName: request.treeName,
+                        plotID: request.plotID))
+                },
+                projectID: nil,
+                treeNumber: request.treeNumber,
+                quickPlotID: request.plotID,
+                fieldTarget: target,
+                fieldTargetLocked: true,
+                allowsFieldTargetSelection: false,
+                // Seed the species chip from the row being re-measured, as
+                // Android does.
+                initialSpeciesCode: request.speciesCode,
+                initialDamageCodes: request.damageCodes,
+                initialNote: request.note ?? "",
+                onEditPlot: nil)
+                .environmentObject(history)
+                .environmentObject(settings)
+        }
+    }
+}
+#endif
 
 // MARK: - New tree
 
@@ -1885,6 +1886,7 @@ private enum FieldLogTable {
     /// 8 pt, not the 12 pt row default: gaps are width the numbers could
     /// have had.
     static let gap: CGFloat = ForestixSpace.xs
+    static let selectionGlyphWidth: CGFloat = 18
     /// The font every value cell in a TREE ROW uses.
     ///
     /// FIELD REPORT — the rows were `data` (17 pt) and read as oversized
@@ -1943,20 +1945,18 @@ private struct FieldLogCell: View {
 /// column weights with the row below — update `FieldLogTable` or neither.
 /// Android uses the identical strings.
 private struct FieldLogColumnHeader: View {
+    let selecting: Bool
+
     var body: some View {
-        WeightedColumns(weights: FieldLogTable.weights,
-                        spacing: FieldLogTable.gap) {
-            // The ordinal column is headed by nothing. It is a display
-            // ordinal, not a field of the record, so there is no name for it
-            // that would be true — and a heading here would be one more
-            // user-visible string to keep byte-identical across two platforms
-            // for a column whose meaning is obvious the moment the rows below
-            // it read 1, 2, 3. The slot still has to EXIST, or the header's
-            // TREE would sit over the rows' ordinals.
-            cell("", alignment: .leading)
-            cell("TREE", alignment: .leading)
-            cell("DBH")
-            cell("HEIGHT")
+        HStack(spacing: ForestixSpace.xs) {
+            if selecting { Color.clear.frame(width: FieldLogTable.selectionGlyphWidth, height: 0) }
+            WeightedColumns(weights: FieldLogTable.weights, spacing: FieldLogTable.gap) {
+                // The unlabeled ordinal has the same slot as the data rows.
+                cell("", alignment: .leading)
+                cell("TREE", alignment: .leading)
+                cell("DBH")
+                cell("HEIGHT")
+            }
         }
     }
 
@@ -1971,6 +1971,26 @@ private struct FieldLogColumnHeader: View {
 }
 
 // MARK: - Row
+
+private struct FieldLogSelectionBackdrop: View {
+    let selected: Bool
+    var body: some View {
+        ForestixPalette.surface.overlay {
+            if selected { ForestixPalette.primaryMuted }
+        }
+    }
+}
+
+private struct FieldLogSelectionGlyph: View {
+    let selected: Bool
+    var body: some View {
+        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: FieldLogTable.selectionGlyphWidth))
+            .foregroundStyle(selected ? ForestixPalette.confidenceOk : ForestixPalette.textTertiary)
+            .frame(width: FieldLogTable.selectionGlyphWidth)
+            .accessibilityHidden(true)
+    }
+}
 
 private struct FieldLogRow: View {
     let row: FieldLogRowModel
@@ -1987,23 +2007,16 @@ private struct FieldLogRow: View {
 
     var body: some View {
         HStack(spacing: ForestixSpace.xs) {
-            if selecting {
-                Image(systemName: isSelected
-                      ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 18))
-                    .foregroundStyle(isSelected
-                                     ? ForestixPalette.primary
-                                     : ForestixPalette.textTertiary)
-                    .accessibilityHidden(true)
-            }
+            if selecting { FieldLogSelectionGlyph(selected: isSelected) }
             table
         }
-        .padding(.vertical, 2)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityText)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityHint(selecting
-                           ? "Selected for a move"
+                           ? "Toggles selection"
                            : "Opens the full record")
     }
 
@@ -2178,22 +2191,15 @@ private struct FieldLogCruiseRowView: View {
 
     var body: some View {
         HStack(spacing: ForestixSpace.xs) {
-            if selecting {
-                Image(systemName: isSelected
-                      ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 18))
-                    .foregroundStyle(isSelected
-                                     ? ForestixPalette.primary
-                                     : ForestixPalette.textTertiary)
-                    .accessibilityHidden(true)
-            }
+            if selecting { FieldLogSelectionGlyph(selected: isSelected) }
             table
         }
-        .padding(.vertical, 2)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityHint(selecting
-                           ? "Selected for a move"
+                           ? "Toggles selection"
                            : "Opens the full record")
     }
 
@@ -2304,6 +2310,7 @@ private struct FieldLogScopeSheet: View {
                     }
                 }
             }
+            .forestixGroupedSurface()
             .navigationTitle(FieldLogWords.filterTitle)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -2337,7 +2344,7 @@ private struct FieldLogScopeSheet: View {
                 Spacer(minLength: 0)
                 if scope == target {
                     Image(systemName: "checkmark")
-                        .foregroundStyle(ForestixPalette.primary)
+                        .foregroundStyle(ForestixPalette.confidenceOk)
                 }
             }
             .padding(.leading, indented ? ForestixSpace.md : 0)
@@ -2660,19 +2667,20 @@ private struct FieldLogDetailForm: View {
             // One form, one order, on both kinds of tree — see the header of
             // `TreeDetailScreen`, which draws the cruise side of it from the
             // same rows.
-            detailSection
-            measurementSection
-            computedSection
+            detailSection.listRowBackground(ForestixPalette.surface)
+            measurementSection.listRowBackground(ForestixPalette.surface)
+            computedSection.listRowBackground(ForestixPalette.surface)
             // Then what only a quick record has: the readings themselves, each
             // with its own time. A cruise tree is one stem with one instant,
             // so the cruise form has no counterpart and needs none.
-            readingsSection
-            contextSection
+            readingsSection.listRowBackground(ForestixPalette.surface)
+            contextSection.listRowBackground(ForestixPalette.surface)
             // There is no second ground-truth section here any more. The
             // truth field inside the Diameter and Height editors is the only
             // place a truth is shown or edited — see the note at the foot of
             // this file.
         }
+        .forestixGroupedSurface()
         .onAppear(perform: seedFields)
         // Editing is per TREE: the two named readings are what a tree has,
         // and a loose crown / distance / plot record has no tree to re-measure
@@ -2857,6 +2865,7 @@ private struct FieldLogDetailForm: View {
                                   treeNumber: tree,
                                   treeName: row.entries.compactMap(\.treeName).first,
                                   plotID: row.entries.first?.plotID,
+                                  speciesCode: row.entries.compactMap(\.speciesCode).first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
                                   truth: truth))
         }
     }
@@ -2945,6 +2954,7 @@ private struct FieldLogDetailForm: View {
                 // closes the record sheet to open the scan. Close this one
                 // first rather than leaving a dismissal to unwind two levels.
                 editingMeasurement = nil
+                let details = QuickRemeasureDetails(reading: current, kind: kind == .dbh ? .dbh : .height)
                 onRemeasure(FieldLogRescan(
                     kind: kind == .dbh ? .dbh : .height,
                     treeNumber: tree,
@@ -2952,6 +2962,8 @@ private struct FieldLogDetailForm: View {
                     plotID: row.entries.first?.plotID,
                     speciesCode: row.entries.compactMap(\.speciesCode)
                         .first(where: { !$0.isEmpty }),
+                    damageCodes: details.damageCodes,
+                    note: details.note,
                     // The tape value AND how it got onto the reading being
                     // superseded — a truth recovered from a raw capture must
                     // not come back stamped as one typed on the scan screen,
@@ -3438,10 +3450,9 @@ private struct FieldLogDetailForm: View {
 
     // MARK: The recorded coordinate
 
-    /// The reading whose coordinate this row shows and edits — the newest
-    /// one that HAS a coordinate. nil when nothing on the tree was located.
+    /// Show the same near-trunk position as the pin, not the latest walk-off fix.
     private var locatedEntry: QuickMeasureEntry? {
-        row.entries.first { $0.latitude != nil && $0.longitude != nil }
+        QuickMeasureEntry.preferredTreePosition(in: row.entries)
     }
 
     /// Said out loud rather than left blank: a reading with no fix is a

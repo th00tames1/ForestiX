@@ -20,6 +20,23 @@ data class RawCapturedFile(val file:String,val bytes:Int,val sha256:String){
         val f=checkedFile(directory);require(f.isFile&&f.length()==bytes.toLong()){"Evidence file length"}
         return f.readBytes().also{require(RawCaptureEvidenceIO.hash(it)==sha256){"Evidence checksum"}}
     }
+    /** Verify a saved attachment without forcing a second full payload into memory. */
+    internal fun verifyContents(directory:File) {
+        val f=checkedFile(directory);require(f.isFile&&f.length()==bytes.toLong()){"Evidence file length"}
+        val digest=MessageDigest.getInstance("SHA-256")
+        var total=0L
+        f.inputStream().use { input ->
+            val buffer=ByteArray(DEFAULT_BUFFER_SIZE)
+            while(true) {
+                val count=input.read(buffer)
+                if(count<0) break
+                total+=count
+                require(total<=bytes){"Evidence file length"}
+                digest.update(buffer,0,count)
+            }
+        }
+        require(total==bytes.toLong()&&RawCaptureEvidenceIO.hexDigest(digest.digest())==sha256){"Evidence checksum"}
+    }
 }
 data class RawCapturedAuxDepth(val width:Int,val height:Int,val depth:RawCapturedFile,val confidence:RawCapturedFile,
     val depthSensorNanos:String,val confidenceSensorNanos:String,val cameraSensorNanos:String)
@@ -129,11 +146,12 @@ object RawCaptureEvidenceIO {
         metadata?:return null
         val proof=bytes?.let{
             if(file==null)write(it,"image_$role.jpg",directory)
-            else RawCapturedFile(file,it.size,hash(it)).also{p->p.read(directory)}
+            else RawCapturedFile(file,it.size,hash(it)).also{it.verifyContents(directory)}
         }
         return metadata.copy(role=role,file=proof)
     }
-    internal fun hash(bytes:ByteArray)=MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it.toInt()and 255)}
+    internal fun hexDigest(bytes:ByteArray)=bytes.joinToString(""){"%02x".format(it.toInt()and 255)}
+    internal fun hash(bytes:ByteArray)=hexDigest(MessageDigest.getInstance("SHA-256").digest(bytes))
     internal fun write(bytes:ByteArray,name:String,directory:File):RawCapturedFile {
         val p=RawCapturedFile(name,bytes.size,hash(bytes));val f=p.checkedFile(directory)
         java.io.FileOutputStream(f).use{it.write(bytes);it.fd.sync()};return p

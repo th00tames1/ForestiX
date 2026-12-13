@@ -188,6 +188,18 @@ interface QuickMeasureDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertEntry(row: EntryRow)
 
+    /** Quick Edit may change the tree species and the primary reading together. A
+     * removed or independently edited primary must not be resurrected by upsert. */
+    @Transaction
+    suspend fun saveTreeReadingEdit(original: QuickMeasureEntry, typedValue: Double?, note: String?,
+                                    changeSpecies: Boolean, speciesCode: String?) {
+        val current = allEntries().map { it.toDomain() }
+        val next = editQuickTreeReadings(current, original, typedValue, note, changeSpecies, speciesCode)
+        current.zip(next).forEach { (before, after) ->
+            if (before != after) upsertEntry(EntryRow.from(after))
+        }
+    }
+
     @Query("DELETE FROM entries WHERE id = :id")
     suspend fun deleteEntry(id: String)
 

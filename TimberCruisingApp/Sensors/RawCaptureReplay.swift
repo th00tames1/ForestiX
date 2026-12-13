@@ -947,7 +947,8 @@ public enum RawCaptureRecorder {
         inertial: RawInertialRecording? = nil,
         anchorFrame: ARDepthFrame? = nil,
         anchorJPEG: Data? = nil,
-        anchorImageMetadata: RawCapturedImage? = nil
+        anchorImageMetadata: RawCapturedImage? = nil,
+        heightAngleSource: String = "camera_pose"
     ) -> RawCaptureOutcome {
         let dir = RawCaptureStore.bundleDirectory(id: id)
         do {
@@ -1019,6 +1020,7 @@ public enum RawCaptureRecorder {
             calibration: calibration,
             resultLive: resultLive,
             gps: gps)
+        manifest.settings.heightAngleSource = heightAngleSource
         manifest.height = .init(
             anchor: .init(
                 world: [Double(anchorWorld.x), Double(anchorWorld.y), Double(anchorWorld.z)],

@@ -119,8 +119,8 @@ public struct RawCaptureManifest: Codable, Sendable {
         public var units: String            // "metric" | "imperial"
         public var captureMode: String      // "auto" | "manual"
         public var calibration: Calibration
-        /// Where the height sighting angle comes from: "camera_pose", the
-        /// elevation of the AR camera's forward axis, on both platforms.
+        /// "view_center" for a shutter reticle ray, "camera_pose" for
+        /// historic camera-forward-axis captures.
         /// Optional so bundles written before the field existed still decode.
         public var heightAngleSource: String?
         public var dbhDepthInputPolicy: String? = nil
@@ -933,18 +933,26 @@ public enum RawCaptureStore {
         let fm = FileManager.default
         // Export partial/unreadable bundles too; never clean source evidence
         // as a side effect of exporting it.
-        let rootPath = rootDirectory.path
-        guard let en = fm.enumerator(at: rootDirectory, includingPropertiesForKeys: nil)
+        // Canonicalize the root before enumerating so an OS path alias
+        // (e.g. /var vs /private/var) cannot leak into the ZIP entry names.
+        let root = rootDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = root.path + "/"
+        let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: Array(resourceKeys))
         else { throw RawCaptureError.bundleMissing("raw-captures folder unreadable") }
 
         var files: [(name: String, url: URL)] = []
         for case let url as URL in en {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue
-            else { continue }
-            var rel = url.path
-            if rel.hasPrefix(rootPath) { rel.removeFirst(rootPath.count) }
-            rel = rel.drop(while: { $0 == "/" }).description
+            let kind = try url.resourceValues(forKeys: resourceKeys)
+            let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard kind.isSymbolicLink != true, path.hasPrefix(rootPrefix) else {
+                throw RawCaptureError.writeFailed("Unexpected path in raw captures")
+            }
+            if kind.isDirectory == true { continue }
+            guard kind.isRegularFile == true else {
+                throw RawCaptureError.writeFailed("Unreadable file in raw captures")
+            }
+            let rel = String(path.dropFirst(rootPrefix.count))
             files.append((name: "raw-captures/" + rel, url: url))
         }
         guard !files.isEmpty else {
@@ -952,7 +960,9 @@ public enum RawCaptureStore {
         }
 
         let out = fm.temporaryDirectory
-            .appendingPathComponent("forestix-raw-captures-\(Int(Date().timeIntervalSince1970)).zip")
+            // The save picker may still be reading a prior export. Always
+            // stage a new file, even if two export requests start together.
+            .appendingPathComponent("forestix-raw-captures-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString).zip")
         let writer = try ZipStreamWriter(url: out)
         do {
             for f in files { try writer.add(name: f.name, fileURL: f.url) }

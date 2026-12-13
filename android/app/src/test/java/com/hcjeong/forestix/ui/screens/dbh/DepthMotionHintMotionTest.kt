@@ -16,7 +16,7 @@ class DepthMotionHintMotionTest {
         assertOffset(1.75f, 0f, -4f)
     }
 
-    @Test fun axisSwitchAndLoopRestartAreCentred() {
+    @Test fun startAxisSwitchAndEndAreCentred() {
         for (phase in listOf(0f, 0.5f, 1f, 1.5f, 2f)) {
             assertOffset(phase, 0f, 0f)
         }
@@ -26,7 +26,7 @@ class DepthMotionHintMotionTest {
         }
     }
 
-    @Test fun entireLoopStaysInsideTheIconFootprintAndUsesOneAxisAtATime() {
+    @Test fun entireAnimationStaysInsideTheIconFootprintAndUsesOneAxisAtATime() {
         for (step in 0..2000) {
             val offset = depthMotionHintOffset(step / 1000f)
             assertTrue(abs(offset.xDp) <= 6f)

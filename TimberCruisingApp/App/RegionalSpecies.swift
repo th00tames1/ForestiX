@@ -50,7 +50,7 @@ public enum Region: String, CaseIterable, Identifiable, Sendable {
 
     public var subtitle: String {
         switch self {
-        case .pnwWest:       return "Coastal OR/WA — DF, WH, RC, RA"
+        case .pnwWest:       return "Coastal OR/WA — DF, WH, RC, RA, GF"
         case .pnwEast:       return "Cascades east — PP, LP, GF, ES"
         case .nRockies:      return "ID, MT — DF, LP, ES, GF, AS"
         case .nSierra:       return "Northern CA Sierra — PP, RF, IC, DF"
@@ -66,9 +66,29 @@ public enum Region: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Pre-loaded species list for a region. Tuple = (FIA code, common
-/// name). Codes are USDA / FVS standard.
+/// Pre-loaded species for a region: (app storage code, common name).
+/// Keep unambiguous short codes unchanged. The US-* IDs below are ForestiX
+/// identifiers for different species that the old picker stored under one code.
 public enum RegionalSpecies {
+
+    private static let legacyAmbiguousCodes: Set<String> = ["BG", "BO", "LP", "SP", "WO"]
+    private static let shortAliases: [String: String] = [
+        "US-BG-BALDCYPRESS": "BG", "US-BG-BLACKGUM": "BG",
+        "US-BO-BUR": "BO", "US-BO-CA-BLACK": "BO",
+        "US-LP-LOBLOLLY": "LP", "US-LP-LODGEPOLE": "LP",
+        "US-SP-SHORTLEAF": "SP", "US-SP-SLASH": "SP", "US-SP-SUGAR": "SP",
+        "US-WO-WATER": "WO", "US-WO-WHITE": "WO"
+    ]
+
+    public static func isAmbiguousLegacyCode(_ code: String) -> Bool {
+        legacyAmbiguousCodes.contains(code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+    }
+
+    /// The suffix in a named picker option is a familiar field alias, not
+    /// the identity that the picker writes or an official taxonomy code.
+    public static func pickerCode(for storageCode: String) -> String {
+        shortAliases[storageCode.uppercased()] ?? storageCode
+    }
 
     public static func defaultSpecies(for region: Region) -> [(String, String)] {
         switch region {
@@ -79,6 +99,7 @@ public enum RegionalSpecies {
                 ("RC", "Western redcedar"),
                 ("SS", "Sitka spruce"),
                 ("RA", "Red alder"),
+                ("GF", "Grand fir"),
                 ("BM", "Bigleaf maple"),
                 ("WW", "Western white pine"),
                 ("PSF", "Pacific silver fir"),
@@ -86,7 +107,7 @@ public enum RegionalSpecies {
         case .pnwEast:
             return [
                 ("PP", "Ponderosa pine"),
-                ("LP", "Lodgepole pine"),
+                ("US-LP-LODGEPOLE", "Lodgepole pine"),
                 ("GF", "Grand fir"),
                 ("ES", "Engelmann spruce"),
                 ("DF", "Douglas-fir"),
@@ -96,7 +117,7 @@ public enum RegionalSpecies {
         case .nRockies:
             return [
                 ("DF", "Douglas-fir"),
-                ("LP", "Lodgepole pine"),
+                ("US-LP-LODGEPOLE", "Lodgepole pine"),
                 ("PP", "Ponderosa pine"),
                 ("ES", "Engelmann spruce"),
                 ("SAF", "Subalpine fir"),
@@ -111,8 +132,8 @@ public enum RegionalSpecies {
                 ("IC", "Incense cedar"),
                 ("WF", "White fir"),
                 ("DF", "Douglas-fir"),
-                ("SP", "Sugar pine"),
-                ("BO", "California black oak"),
+                ("US-SP-SUGAR", "Sugar pine"),
+                ("US-BO-CA-BLACK", "California black oak"),
             ]
         case .sSierra:
             return [
@@ -122,7 +143,7 @@ public enum RegionalSpecies {
                 ("WF", "White fir"),
                 ("GS", "Giant sequoia"),
                 ("PP", "Ponderosa pine"),
-                ("SP", "Sugar pine"),
+                ("US-SP-SUGAR", "Sugar pine"),
             ]
         case .caCoast:
             return [
@@ -130,7 +151,7 @@ public enum RegionalSpecies {
                 ("DF", "Douglas-fir"),
                 ("TO", "Tanoak"),
                 ("MA", "Pacific madrone"),
-                ("BO", "California black oak"),
+                ("US-BO-CA-BLACK", "California black oak"),
                 ("LO", "Live oak"),
             ]
         case .southwest:
@@ -146,20 +167,20 @@ public enum RegionalSpecies {
         case .coastalPlain:
             return [
                 ("LL", "Longleaf pine"),
-                ("SP", "Slash pine"),
-                ("LP", "Loblolly pine"),
+                ("US-SP-SLASH", "Slash pine"),
+                ("US-LP-LOBLOLLY", "Loblolly pine"),
                 ("SG", "Sweetgum"),
-                ("BG", "Blackgum"),
+                ("US-BG-BLACKGUM", "Blackgum"),
                 ("RB", "River birch"),
-                ("WO", "Water oak"),
+                ("US-WO-WATER", "Water oak"),
             ]
         case .piedmont:
             return [
-                ("LP", "Loblolly pine"),
-                ("SP", "Shortleaf pine"),
+                ("US-LP-LOBLOLLY", "Loblolly pine"),
+                ("US-SP-SHORTLEAF", "Shortleaf pine"),
                 ("VP", "Virginia pine"),
                 ("RO", "Red oak"),
-                ("WO", "White oak"),
+                ("US-WO-WHITE", "White oak"),
                 ("YP", "Yellow-poplar"),
                 ("HI", "Hickory"),
                 ("SG", "Sweetgum"),
@@ -167,7 +188,7 @@ public enum RegionalSpecies {
         case .appalachian:
             return [
                 ("RO", "Red oak"),
-                ("WO", "White oak"),
+                ("US-WO-WHITE", "White oak"),
                 ("YP", "Yellow-poplar"),
                 ("RM", "Red maple"),
                 ("SM", "Sugar maple"),
@@ -178,12 +199,12 @@ public enum RegionalSpecies {
             ]
         case .bottomland:
             return [
-                ("BG", "Baldcypress"),
+                ("US-BG-BALDCYPRESS", "Baldcypress"),
                 ("RG", "Red gum"),
                 ("GA", "Green ash"),
                 ("SY", "Sycamore"),
                 ("OK", "Overcup oak"),
-                ("BO", "Bur oak"),
+                ("US-BO-BUR", "Bur oak"),
                 ("CO", "Cherrybark oak"),
             ]
         case .all:
@@ -191,21 +212,22 @@ public enum RegionalSpecies {
         }
     }
 
-    /// Resolves a stored FIA code to its human-readable common name,
+    /// Resolves a stored code to its human-readable common name,
     /// searching across every region's preset list so a code tallied in
     /// one region still reads correctly anywhere it's displayed. This is
     /// display-only: stored `speciesCode` values and CSV columns keep the
     /// code. Free-typed or otherwise unknown codes (not in any region,
-    /// e.g. "OT") fall back to the raw code so nothing is hidden.
+    /// e.g. "OT") fall back to the raw code so nothing is hidden. Old
+    /// ambiguous codes have no recorded region/name, so never infer one.
     public static func name(forCode code: String) -> String {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return code }
+        if isAmbiguousLegacyCode(trimmed) { return "\(trimmed.uppercased()) (legacy code)" }
         return SpeciesNameLookup.shared.record(trimmed)?.commonName ?? canonicalNames[trimmed.uppercased()] ?? code
     }
 
     /// Code → common name, built once from all regional presets. First
-    /// occurrence wins when a code appears in several regions (a handful
-    /// of FIA codes collide across regions).
+    /// occurrence wins across identical entries for the same species.
     private static let canonicalNames: [String: String] = {
         var map: [String: String] = [:]
         for region in Region.allCases {

@@ -39,9 +39,9 @@ import com.hcjeong.forestix.common.MeasurementFormatter
 import com.hcjeong.forestix.common.UnitSystem
 import com.hcjeong.forestix.common.Units
 import com.hcjeong.forestix.common.areaUnit
-import com.hcjeong.forestix.data.MeasureKind
 import com.hcjeong.forestix.data.QuickMeasureEntry
 import com.hcjeong.forestix.data.QuickMeasurePlot
+import com.hcjeong.forestix.data.QuickPlotAggregation
 import com.hcjeong.forestix.data.SettingsSnapshot
 import com.hcjeong.forestix.data.cruise.CruiseDesign
 import com.hcjeong.forestix.data.cruise.Plot
@@ -56,7 +56,6 @@ import com.hcjeong.forestix.ui.screens.stand.StandSummaryViewModel
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.PI
-import kotlin.math.max
 import kotlin.math.sqrt
 
 /// What the field log's summary card and its detail view render. Every string
@@ -277,8 +276,8 @@ object FieldLogSummaryBuilder {
                 } ?: "—"),
             FieldLogSummary.Cell(
                 "MEAN DBH",
-                stats?.let {
-                    MeasurementFormatter.diameter(it.qmdCm, settings.unitSystem)
+                stats?.qmdCm?.let {
+                    MeasurementFormatter.diameter(it, settings.unitSystem)
                 } ?: "—"))
 
         val computed = if (stats == null) emptyList() else listOf(
@@ -295,7 +294,7 @@ object FieldLogSummaryBuilder {
                     areaUnit.densitySuffix)),
             FieldLogSummary.Row(
                 "Quadratic mean diameter",
-                MeasurementFormatter.diameter(stats.qmdCm, settings.unitSystem)),
+                stats.qmdCm?.let { MeasurementFormatter.diameter(it, settings.unitSystem) } ?: "—"),
             FieldLogSummary.Row(
                 "Mean height",
                 stats.meanHeightM?.let {
@@ -673,71 +672,27 @@ object FieldLogSummaryBuilder {
 
 // MARK: - Quick-measure plot statistics
 
-/// The quick world's plot math, lifted out of PlotSummaryCard when that card
-/// became a renderer. Unchanged: same grouping by tree number, same basal-area
-/// numerator rule, same invented tenth of an acre when no acreage was entered.
+/// Quick plot statistics. Enrollment, plot-area priority and mean-height
+/// math are shared with the downloadable calculations.
 data class QuickPlotStats(
     val treeCount: Int,
     val tpa: Double,
     val baPerAcre: Double,
-    val qmdCm: Double,
+    val qmdCm: Double?,
     val meanHeightM: Double?,
     val boardFeetPerAcre: Double?,
     val speciesMix: List<FieldLogSummary.Species>,
 ) {
     companion object {
-        /// The acreage a plot with none entered is divided by. Not a
-        /// measurement: see the note on FieldLogSummaryBuilder.quick.
-        const val ASSUMED_ACRES = 0.1
-        /// Floor under a typed acreage, so a plot entered as 0 cannot divide
-        /// by nothing.
-        const val MINIMUM_ACRES = 0.05
+        const val ASSUMED_ACRES = QuickPlotAggregation.ASSUMED_ACRES
 
-        /// The acreage the per-area figures are divided by: the cruiser's, or
-        /// the assumed tenth when they entered none, never below the floor.
-        ///
-        /// One place, because the card has to be able to ASK whether the
-        /// denominator is theirs — `divisorAcres(plot.acres) != plot.acres` is
-        /// exactly the question, and it stops being answerable the moment two
-        /// copies of this expression exist.
-        fun divisorAcres(acres: Double?): Double = max(acres ?: ASSUMED_ACRES, MINIMUM_ACRES)
+        fun divisorAcres(acres: Double?): Double = QuickPlotAggregation.divisorAcres(acres)
 
-        const val SQUARE_METRES_PER_ACRE = 4046.8564224
-
-        /// Acres per acre-basis figure, taking the plot's area from the best
-        /// source the app actually has.
-        ///
-        /// IT USUALLY HAS ONE. Placing the sampling ring writes a
-        /// SAMPLING_PLOT entry whose secondaryValue is that ring's area in
-        /// square metres (SamplingPlotScreen), so a cruiser who dropped an
-        /// 8 m ring has measured 201 m² — 0.0497 ac — and the app recorded
-        /// it. Reading only `plot.acres` ignored that, divided by an assumed
-        /// tenth of an acre, and then LABELLED the result as assumed: twice
-        /// the true density, stated with confidence. Being confidently wrong
-        /// is worse than the quiet guess it replaced.
-        ///
-        /// Order: what the cruiser typed, then what the ring measured, then
-        /// the assumption. The newest ring wins — resizing it is the cruiser
-        /// saying the earlier one was wrong.
-        ///
-        /// Mirrors iOS `QuickPlotStats.resolvedArea`.
+        /// The sampled ring area is available even without a typed acreage.
         fun resolvedArea(
             plot: QuickMeasurePlot,
             entries: List<QuickMeasureEntry>,
-        ): Pair<Double, Boolean> {
-            val typed = plot.acres
-            if (typed != null && typed > 0.0) {
-                return Pair(max(typed, MINIMUM_ACRES), false)
-            }
-            val m2 = entries
-                .filter { it.kind == MeasureKind.SAMPLING_PLOT && (it.secondaryValue ?: 0.0) > 0.0 }
-                .maxByOrNull { it.createdAt }
-                ?.secondaryValue
-            if (m2 != null && m2 > 0.0) {
-                return Pair(max(m2 / SQUARE_METRES_PER_ACRE, MINIMUM_ACRES), false)
-            }
-            return Pair(divisorAcres(null), true)
-        }
+        ): Pair<Double, Boolean> = QuickPlotAggregation.resolvedArea(plot, entries)
 
         fun compute(
             plot: QuickMeasurePlot,
@@ -745,21 +700,10 @@ data class QuickPlotStats(
             areaUnit: AreaUnit,
             logRule: LogRule,
         ): QuickPlotStats? {
-            if (entries.isEmpty()) return null
-
-            // Group by tree number; each tree contributes the first DBH it has
-            // and the first height it has.
-            data class TreeAgg(val dbhCm: Double?, val hM: Double?, val species: String)
-            val trees = entries.groupBy { it.treeNumber ?: -1 }.map { (_, group) ->
-                TreeAgg(
-                    dbhCm = group.firstOrNull { it.kind == MeasureKind.DBH }?.value,
-                    hM = group.firstOrNull { it.kind == MeasureKind.HEIGHT }?.value,
-                    species = group.firstOrNull { !it.speciesCode.isNullOrEmpty() }
-                        ?.speciesCode ?: "")
-            }
-
+            val trees = QuickPlotAggregation.numberedTrees(entries)
             val dbhTrees = trees.mapNotNull { it.dbhCm }
-            if (dbhTrees.isEmpty()) return null
+            val meanHeight = QuickPlotAggregation.meanHeight(trees)
+            if (dbhTrees.isEmpty() && meanHeight == null) return null
 
             // Basal area per tree in the unit that matches the displayed
             // basis: ft² for the per-acre card, m² for the per-hectare one.
@@ -775,14 +719,12 @@ data class QuickPlotStats(
                 }
             }
             val acres = resolvedArea(plot, entries).first
-            val qmdSqCm = dbhTrees.sumOf { it * it } / dbhTrees.size.toDouble()
-
-            val heights = trees.mapNotNull { it.hM }
+            val qmd = if (dbhTrees.isEmpty()) null else sqrt(dbhTrees.sumOf { it * it } / dbhTrees.size)
             var totalBF = 0.0
             var bfCount = 0
             for (t in trees) {
                 val dbh = t.dbhCm ?: continue
-                val h = t.hM ?: continue
+                val h = t.heightM ?: continue
                 val bf = VolumeConversion.boardFeet(
                     dbhCm = dbh, totalHeightM = h, rule = logRule) ?: continue
                 totalBF += bf
@@ -790,15 +732,14 @@ data class QuickPlotStats(
             }
 
             val counts = mutableMapOf<String, Int>()
-            for (t in trees) counts[t.species] = (counts[t.species] ?: 0) + 1
+            for (t in trees) counts[t.speciesCode] = (counts[t.speciesCode] ?: 0) + 1
 
             return QuickPlotStats(
                 treeCount = dbhTrees.size,
                 tpa = dbhTrees.size.toDouble() / acres,
                 baPerAcre = baPerTree.sum() / acres,
-                qmdCm = sqrt(qmdSqCm),
-                meanHeightM = if (heights.isEmpty()) null
-                else heights.sum() / heights.size.toDouble(),
+                qmdCm = qmd,
+                meanHeightM = meanHeight,
                 boardFeetPerAcre = if (bfCount > 0) totalBF / acres else null,
                 speciesMix = counts
                     .map {

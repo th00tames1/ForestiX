@@ -23,7 +23,10 @@ class SpeciesCatalogStore(private val repository: SpeciesConfigRepository, priva
             RegionalSpecies.defaultSpecies(region).forEach { (code, name) -> all.putIfAbsent(code, SpeciesRecord(code, name)) }
         }
         Country.entries.forEach { country -> CountrySpecies.defaultSpecies(country).forEach { (code, name) -> all[code] = SpeciesRecord(code, name) } }
-        (bundled + saved).forEach { all[it.code] = SpeciesRecord(it) }
+        // A saved config cannot disambiguate a bare code on a historical tree.
+        // Leave it untouched but don't offer it or publish a guessed name.
+        (bundled + saved).filterNot { RegionalSpecies.isAmbiguousLegacyCode(it.code) }
+            .forEach { all[it.code] = SpeciesRecord(it) }
         all["OT"] = SpeciesRecord("OT", "Other")
         val records = all.values.sortedWith(compareBy<SpeciesRecord> { it.commonName.lowercase(java.util.Locale.ROOT) }.thenBy { it.code })
         SpeciesNameLookup.replace(records)

@@ -131,6 +131,13 @@ class QuickMeasureHistory private constructor(
         }
     }
 
+    suspend fun saveTreeReadingEdit(original: QuickMeasureEntry, typedValue: Double?, note: String?,
+                                    changeSpecies: Boolean, speciesCode: String?) = withContext(Dispatchers.IO) {
+        dao.saveTreeReadingEdit(original, typedValue, note, changeSpecies, speciesCode)
+        _entries.value = dao.allEntries().map { it.toDomain() }
+        recomputeCapacity()
+    }
+
     /// Re-state WHEN one reading was measured, and put the log back in order.
     ///
     /// ONE READING AT A TIME, deliberately. The cruiser was offered a bulk

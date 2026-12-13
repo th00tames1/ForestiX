@@ -47,9 +47,82 @@ class RawInertialRecordingTest {
             val a=r.write("synthetic-tree",dir);val f=RawCaptureEvidence.proof(a["file"]!!.jsonObject)
             val stored=Json.parseToJsonElement(f.read(dir).toString(Charsets.UTF_8)).jsonObject
             assertEquals("synthetic-tree",stored["measurementId"]!!.jsonPrimitive.content)
-            java.io.File(dir,"imu.json").writeBytes(byteArrayOf(0))
+            f.verifyContents(dir)
+            assertThrows(IllegalArgumentException::class.java){r.write("synthetic-tree",dir)}
+            assertEquals(listOf("imu.json"),dir.list()!!.toList())
+            val damaged=f.read(dir).also { it[it.lastIndex]=0 }
+            java.io.File(dir,"imu.json").writeBytes(damaged)
             assertThrows(IllegalArgumentException::class.java){f.read(dir)}
+            assertThrows(IllegalArgumentException::class.java){f.verifyContents(dir)}
         }finally{dir.deleteRecursively()}}
+
+    @Test fun streamedBytesMatchLegacyJsonIncludingUnicodeAndInterleavedCadence(){
+        val b=buffer();begin(b);complete(b)
+        append(b,10_010_000_000);append(b,10_120_000_003,"gyroscope");append(b,10_113_000_002)
+        b.mark(RawIMUEvent("note","12000000000",note="바람 \"gust\"\n"))
+        b.observe(RawHeightObservation("10000000001","10010000000",List(16){1.25},null,"TRACKING",null,"nominal",null,null,null))
+        val first=b.finish()!!
+        val expected=buildJsonObject {
+            put("schema",1);put("measurementId",first.measurementId);put("platform","android");put("status",first.status)
+            put("sensorTimeUnit","nanoseconds");put("hostTimeUnit","nanoseconds")
+            put("sensorClock","SensorEvent.timestamp: BOOTTIME, same clock as elapsedRealtimeNanos")
+            put("hostClock","SystemClock.elapsedRealtimeNanos: BOOTTIME")
+            put("arTimeUnit","nanoseconds (ARCore Frame.timestamp); preserve native clock, do not assume same epoch as BOOTTIME")
+            put("axes","device-fixed: x right, y top, z out of screen; independent of display rotation")
+            put("includesCameraInInertialSamples",false);put("maximumDurationSeconds",first.maximumDurationSeconds)
+            put("streams",JsonArray(first.streams.map{it.json()}));put("samples",JsonArray(first.samples.map{it.json()}))
+            put("events",JsonArray(first.events.map{it.json()}));put("observations",JsonArray(first.observations.map{it.json()}))
+            put("droppedSamples",first.droppedSamples);put("capped",first.capped);put("interruptions",first.interruptions)
+            put("streamStatistics",buildJsonObject { first.streams.forEach { spec ->
+                val rows=first.samples.filter{it.stream==spec.name}
+                val delta=rows.zipWithNext{a,b->(b.timestamp.toLong()-a.timestamp.toLong())/1e9}
+                val positive=delta.filter{it>0}
+                put(spec.name,buildJsonObject {
+                    put("count",rows.size);rows.firstOrNull()?.let{put("firstTimestamp",it.timestamp)}
+                    rows.lastOrNull()?.let{put("lastTimestamp",it.timestamp)}
+                    if(positive.isNotEmpty()){put("meanIntervalSeconds",positive.average());put("maximumGapSeconds",positive.max())}
+                    put("nonIncreasingTimestamps",delta.count{it<=0})
+                })
+            } })
+        }.toString().toByteArray(Charsets.UTF_8)
+        val dir=Files.createTempDirectory("forestix-imu-byte-compat-").toFile()
+        try {
+            val proof=RawCaptureEvidence.proof(first.write(first.measurementId,dir)["file"]!!.jsonObject)
+            assertArrayEquals(expected,proof.read(dir))
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun maximumLengthStreamWritesValidProofWithoutDroppingSensorRows(){
+        val b=buffer();begin(b)
+        repeat(40_000){i -> append(b,10_000_000_001L+i*1_000_000L,if(i%2==0)"accelerometer" else "gyroscope")}
+        b.mark(RawIMUEvent("base","34000000000"));b.mark(RawIMUEvent("top","50000000000"))
+        val recording=b.finish()!!
+        val dir=Files.createTempDirectory("forestix-imu-long-synthetic-").toFile()
+        try {
+            val result=recording.write(recording.measurementId,dir)
+            assertEquals(40_000,result["sampleCount"]!!.jsonPrimitive.int)
+            assertEquals("captured",result["status"]!!.jsonPrimitive.content)
+            val proof=RawCaptureEvidence.proof(result["file"]!!.jsonObject)
+            assertTrue(proof.bytes>3_000_000)
+            proof.verifyContents(dir)
+            var rows=0
+            java.io.File(dir,"imu.json").inputStream().buffered().use { input ->
+                val marker="\"received\":\"".toByteArray()
+                var offset=0
+                while(true){
+                    val byte=input.read()
+                    if(byte<0)break
+                    offset=when {
+                        byte==marker[offset].toInt() -> offset+1
+                        byte==marker[0].toInt() -> 1
+                        else -> 0
+                    }
+                    if(offset==marker.size){rows++;offset=0}
+                }
+            }
+            assertEquals(40_000,rows)
+        } finally { dir.deleteRecursively() }
+    }
     @Test fun concurrentSensorsCannotOverflowBuffer(){val b=buffer(max=500);begin(b)
         val workers=(0..3).map{Thread{repeat(1000){append(b,10_010_000_000)}}.also{it.start()}}
         workers.forEach{it.join()};val r=b.finish()!!;assertEquals(500,r.samples.size);assertTrue(r.capped)}

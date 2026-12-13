@@ -11,10 +11,10 @@ final class FieldLogNavigationTests: XCTestCase {
         XCTAssertTrue(log.waitForExistence(timeout: 30))
         log.tap()
 
-        let picker = app.segmentedControls["fieldLog.source"]
-        XCTAssertTrue(picker.waitForExistence(timeout: 10))
-        let quick = picker.buttons["Quick Measure"]
-        let cruise = picker.buttons["Cruise Projects"]
+        let quick = app.buttons["fieldLog.source.quick"]
+        let cruise = app.buttons["fieldLog.source.cruise"]
+        XCTAssertTrue(quick.waitForExistence(timeout: 10))
+        XCTAssertTrue(cruise.exists)
         XCTAssertTrue(quick.isSelected)
         XCTAssertTrue(app.buttons["fieldLog.moreMenu"].exists)
         cruise.tap()

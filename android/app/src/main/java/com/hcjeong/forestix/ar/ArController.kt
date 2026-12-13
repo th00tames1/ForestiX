@@ -89,6 +89,7 @@ class ArController {
         val received = System.nanoTime()
         lastFrameReceivedNanos = received
         val camera = frame.camera
+        val tracking = camera.trackingState == TrackingState.TRACKING
         val pose = camera.pose
         val t = pose.translation
         val z = pose.zAxis
@@ -96,16 +97,17 @@ class ArController {
         val heightSample = HeightCameraSnapshot(
             Vec3(t[0], t[1], t[2]),
             kotlin.math.atan2(-z[1], sqrt(z[0]*z[0] + z[2]*z[2])),
-            camera.trackingState == TrackingState.TRACKING,
+            tracking,
             FloatArray(16).also { pose.toMatrix(it, 0) },
             // The base/top taps need this even when developer recording is off.
-            frame.timestamp, if (camera.trackingState == TrackingState.TRACKING) ArSessionHub.heightAnchorWorld(requireTracking = true) else null,
+            frame.timestamp, if (tracking) ArSessionHub.heightAnchorWorld(requireTracking = true) else null,
+            if (observer != null && !tracking) camera.trackingFailureReason.name else null,
         )
         val firstReceived = previousHeightFrame?.takeIf {
             it.first.timestampNanos == heightSample.timestampNanos
         }?.second ?: received
         heightFrame = heightSample to firstReceived
-        observer?.invoke(heightSample.takeIf { it.trackingNormal })
+        observer?.invoke(heightSample)
         if (frame.camera.trackingState != TrackingState.TRACKING) trackedNormalSinceWatch = false
     }
 
@@ -377,6 +379,7 @@ class ArController {
         return null
     }
 
+
     /// Project the camera-forward ray to a world point at exactly `d`
     /// metres of horizontal distance — fallback when no surface is hit
     /// (sky / canopy). Direct port of forwardPointAtHorizontalDistance.
@@ -412,6 +415,7 @@ class ArController {
         val trackingNormal: Boolean, val poseMatrix: FloatArray,
         val timestampNanos: Long,
         val trackedTrunk: Vec3? = null,
+        val trackingFailure: String? = null,
     )
 
     /** A sighting reads one copied AR frame, not separately advancing poses. */
@@ -429,8 +433,8 @@ class ArController {
     internal data class HeightAimSighting(
         val camera: HeightCameraSnapshot,
         private val direction: Vec3,
-        val source: String,
     ) {
+        val source: String get() = HeightReticleGeometry.SIGHTING_SOURCE
         val elevationRad: Float = HeightReticleGeometry.pitch(direction)
 
         fun markerAtHorizontalDistance(distanceM: Float): Vec3? =
@@ -438,32 +442,26 @@ class ArController {
     }
 
     internal fun heightAimSighting(): HeightAimSighting? {
+        if (viewWidthPx <= 1 || viewHeightPx <= 1) return null
         val f = frame ?: return null
         val sample = heightCameraSnapshot() ?: return null
         if (f.timestamp != sample.timestampNanos) return null
-        val reticle = if (viewWidthPx > 1 && viewHeightPx > 1) {
-            try {
-                val imageCenter = floatArrayOf(Float.NaN, Float.NaN)
-                f.transformCoordinates2d(Coordinates2d.VIEW_NORMALIZED, floatArrayOf(0.5f, 0.5f),
-                    Coordinates2d.IMAGE_PIXELS, imageCenter)
-                val intrinsics = f.camera.imageIntrinsics
-                val focal = intrinsics.focalLength
-                val principal = intrinsics.principalPoint
-                HeightReticleGeometry.worldDirectionForImagePixel(
-                    imageCenter[0], imageCenter[1], focal[0], focal[1], principal[0], principal[1], sample.poseMatrix,
-                )
-            } catch (_: Exception) {
-                null
-            }
-        } else null
+        val direction = try {
+            val imageCenter = floatArrayOf(Float.NaN, Float.NaN)
+            f.transformCoordinates2d(Coordinates2d.VIEW_NORMALIZED, floatArrayOf(0.5f, 0.5f),
+                Coordinates2d.IMAGE_PIXELS, imageCenter)
+            val intrinsics = f.camera.imageIntrinsics
+            val focal = intrinsics.focalLength
+            val principal = intrinsics.principalPoint
+            HeightReticleGeometry.worldDirectionForImagePixel(
+                imageCenter[0], imageCenter[1], focal[0], focal[1], principal[0], principal[1], sample.poseMatrix,
+            )
+        } catch (_: Exception) {
+            null
+        } ?: return null // No reticle projection: never substitute the optical axis.
         // Never mix another frame's view transform/intrinsics with the tap pose.
         if (frame !== f || f.timestamp != sample.timestampNanos) return null
-        // A missing view transform must not block a capture: retain the old
-        // optical angle and put the marker on that same saved ray as well.
-        val p = sample.poseMatrix
-        val sighting = if (reticle != null) HeightAimSighting(sample, reticle, "view_center")
-            else HeightAimSighting(sample, Vec3(-p[8], -p[9], -p[10]), "optical_axis_fallback")
-        return sighting.takeIf { it.elevationRad.isFinite() }
+        return HeightAimSighting(sample, direction).takeIf { it.elevationRad.isFinite() }
     }
 
     fun currentCameraPosition(): Vec3? {
@@ -472,10 +470,8 @@ class ArController {
         return Vec3(t[0], t[1], t[2])
     }
 
-    /// Elevation angle (radians) of the camera's forward aim ray above the
-    /// horizon — the sighting angle α the height walk-off tangent uses on
-    /// both platforms (iOS reads the same elevation from its ARKit camera
-    /// pose). Positive = aiming up. Forward = -zAxis.
+    /// Optical-axis elevation above the horizon, used for diagnostics (not
+    /// the base/top sighting angle). Positive = aiming up. Forward = -zAxis.
     fun cameraForwardElevationRad(): Float? {
         val f = trackingFrame() ?: return null
         val z = f.camera.pose.zAxis

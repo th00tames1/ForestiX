@@ -6,6 +6,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RawCapturePresentationTest {
+    @Test fun diagnosticOnlyRetakesCanBeExportedWithoutBeingMeasurementBundles() {
+        val noBundles = RawCaptureStore.Inventory(0, 0)
+        assertTrue(RawCaptureExportAvailability.canExportRaw(noBundles, false, heightTrackingCount = 1))
+        assertFalse(RawCaptureExportAvailability.canExportRaw(noBundles, true, heightTrackingCount = 1))
+        assertFalse(RawCaptureExportAvailability.canExportRaw(noBundles, false, heightTrackingCount = 0))
+    }
+
     @Test fun recoveryExportDoesNotRequireAReadableManifestAndCannotStartWhileBusy(){
         for(parsed in 0..3){
             val inventory=RawCaptureStore.Inventory(3,parsed)

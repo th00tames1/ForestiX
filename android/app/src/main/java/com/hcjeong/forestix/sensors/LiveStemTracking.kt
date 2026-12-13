@@ -138,11 +138,12 @@ class LiveStemMaskPreview {
     fun matchesMeasurement(extent: StemExtent?, time: Double): Boolean =
         current != null && guideExtent != null && extent != null && time.isFinite() && time == sourceTime && time == guideSourceTime &&
             guideExtent!!.leftFraction == extent.leftFraction && guideExtent!!.rightFraction == extent.rightFraction
-    fun guidance(measurementReady: Boolean): String? = when {
-        measurementReady -> null
+    /** AI guidance only. A stem found is not a depth error; the shutter
+     * reports a specific reason if the selected frame cannot be measured. */
+    fun guidance(): String? = when {
         current == null -> "Finding stem…"
         guideExtent == null -> "Aim at the trunk centre."
-        else -> "Stem found — checking depth…"
+        else -> null
     }
     fun update(observation: LiveStemObservation?, time: Double, receivedAt: Double = time): LiveStemMask? {
         if (!time.isFinite() || !receivedAt.isFinite() || receivedAt < time || receivedAt < lastSeen ||

@@ -150,8 +150,16 @@ final class RawInertialRecordingTests: XCTestCase {
         let r = try XCTUnwrap(b.finish()); XCTAssertEqual(r.samples.count,500); XCTAssertTrue(r.capped)
     }
     func testHeightWriterAttachesAnchorAndIMUWithoutChangingHeightReplay() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("raw-height-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try RawCaptureStore.$testingRootDirectory.withValue(root) {
+            try checkHeightWriterAndReplay()
+        }
+    }
+
+    private func checkHeightWriterAndReplay() throws {
         let id = UUID().uuidString, dir = RawCaptureStore.bundleDirectory(id: id)
-        defer { try? FileManager.default.removeItem(at: dir) }
         let b = buffer()
         b.begin(id: id,hostSeconds: 10,event: .init(event: "anchor",hostTimestamp: "10"))
         complete(b)
